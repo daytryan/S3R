@@ -540,7 +540,12 @@ impl Otl {
     }
     /// [`Self::objective_done`] landed at `at` (the skater's own challenge clock; None: now here).
     pub fn objective_at(&mut self, rt: &mut Rt<St>, p: usize, k: usize, scoring: i64, seq: i64, at: Option<f64>) {
-        let at = at.unwrap_or_else(|| self.elapsed(rt));
+        // Audit 11-09: a peer's clock bounded (-1e300 took every landed objective's credit). Audit 11-24: by what an honest
+        // console sends (its own run clock, 0 to the time limit), not by ours: runs begun 10 s apart credited apart.
+        let at = match at {
+            Some(at) => at.max(0.).min(self.time_limit),
+            None => self.elapsed(rt),
+        };
         let online = rt.online && rt.state == St::RunChallenge && p < self.n;
         // Not retail (user 10-12): online a Trick List objective goes to whoever landed it earliest (challenge clock,
         // then id), not to the relay that reached this console first, so every console credits the same skater.
@@ -600,10 +605,12 @@ impl Otl {
     /// [setup_common] stateenter, the online non-team path.
     fn setup_common(&mut self, rt: &mut Rt<St>) {
         self.closed_loading = false;
-        self.num_active = self.n as i64;
         for (i, s) in self.sk.iter_mut().enumerate() {
             *s = Sk { disconnected: rt.gone.get(i).copied().unwrap_or(true), finish: NOT_FINISHED, ..Sk::default() };
         }
+        // Not retail (audit 11-24): a skater already gone is not active (its leave never comes again): Gap / Tag's
+        // "everyone finished" stayed out of reach.
+        self.num_active = self.sk.iter().filter(|s| !s.disconnected).count() as i64;
         self.finish_reason = NOT_FINISHED;
         self.finish_time = -1.;
         self.setup_complete = true;
@@ -1488,6 +1495,7 @@ impl Play {
                 _ => {}
             }
         }
+        crate::match_core::bound(&mut self.pending, "Own the Lot events");
         match self.rt.state {
             St::RunChallenge => {
                 let judged = self.judged();
@@ -1638,13 +1646,14 @@ fn apply(play: &mut Play, points: Option<&ObjectiveDef>) {
 /// One skater's event into the graph.
 fn deliver(play: &mut Play, from: usize, r: &Relay) {
     let msg = match *r {
+        // Audit 11-09: scores a run can make (a huge negative one made the shared target unreachable, a huge one met it).
         Relay::Obj { k, scoring, seq, at } => {
-            play.g.objective_at(&mut play.rt, from, k, scoring, seq, Some(at));
+            play.g.objective_at(&mut play.rt, from, k, scoring.clamp(0, 10_000), seq.clamp(0, 10_000_000), Some(at));
             return;
         }
         Relay::End(_) | Relay::Ask(..) | Relay::Log { .. } | Relay::Tol(_) | Relay::Gone(_) | Relay::Sync { .. } => return,
         Relay::Begin => Msg::SequenceBegin(from),
-        Relay::Sequence { score } => Msg::Sequence { player: from, score, wiped: false },
+        Relay::Sequence { score } => Msg::Sequence { player: from, score: score.clamp(0, 10_000_000), wiped: false },
         Relay::Wipe => Msg::Wipeout(from),
         Relay::Board(on) => Msg::Board { player: from, on },
         Relay::Moving { moving, manual, sequence } => {
@@ -2681,6 +2690,46 @@ end
         g.surviving = true;
         skate3_modes::dispatch(&mut g, &mut rt, Msg::Moving { player: 1, moving: false });
         assert_eq!((g.seq.len(), g.manual.len(), g.in_sequence.len()), (2, 2, 2), "the short Sync left alone");
+    }
+
+    /// Audit 11-24: a relayed objective's time is bounded by what an honest console can send (its own run clock, 0 to
+    /// the time limit), not by this console's clock: consoles whose runs began more than 10 s apart credit it alike.
+    #[test]
+    fn a_relayed_objective_time_is_bounded_by_the_time_limit_not_this_clock() {
+        let mut g = Otl::new(row(Kind::GapTag, 3, 1, 1, false, 60., 0., 0.), 2, 0).unwrap();
+        let mut rt = Rt::new(St::Initial, 2, 0.);
+        rt.online = true;
+        skate3_modes::start(&mut g, &mut rt);
+        while rt.state != St::RunChallenge {
+            let t = rt.due().unwrap();
+            skate3_modes::advance(&mut g, &mut rt, t);
+        }
+        let t = rt.now + 30.;
+        skate3_modes::advance(&mut g, &mut rt, t);
+        assert_eq!(rt.state, St::RunChallenge);
+        for (k, at, want) in [(0, 5., 5.), (1, -1e300, 0.), (2, 1e300, g.time_limit)] {
+            g.objective_at(&mut rt, 1, k, 1, 500, Some(at));
+            assert_eq!(g.done_at[1], want, "sent {at}, 30 s into this console's run");
+        }
+    }
+
+    /// Audit 11-24: a Gap / Tag skater already gone before setup is not counted active, so the others finishing ends it.
+    #[test]
+    fn a_skater_gone_before_setup_does_not_hold_the_gap_tag_finish() {
+        let mut g = Otl::new(row(Kind::GapTag, 1, 1, 1, false, 60., 0., 0.), 3, 0).unwrap();
+        let mut rt = Rt::new(St::Initial, 3, 0.);
+        rt.gone[2] = true;
+        skate3_modes::start(&mut g, &mut rt);
+        while rt.state != St::RunChallenge {
+            let t = rt.due().unwrap();
+            skate3_modes::advance(&mut g, &mut rt, t);
+        }
+        for p in 0..2 {
+            g.objective_done(&mut rt, p, 0, 1, 500);
+        }
+        let t = rt.now;
+        skate3_modes::advance(&mut g, &mut rt, t);
+        assert_eq!((g.num_done, g.num_active, g.finish_reason), (2, 2, NORMAL));
     }
 
     /// A hostile judge's Sync (i64::MIN skaters and volumes, verdict number u64::MAX) and Log overflow nothing; a

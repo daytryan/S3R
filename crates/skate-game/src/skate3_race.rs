@@ -166,6 +166,10 @@ pub(crate) struct Row {
     /// RaceGateGreyRibbon / RaceFinalGateRibbon / RaceLegFinishGateRibbon (older rules.json: none, nothing drawn).
     #[serde(rename = "RaceGateGreyRibbon", default)]
     pub grey: Option<Look>,
+    /// MaxMiniMapIcons (3 on every row): the race's minimap group draws its nearest this many; after each gate only this
+    /// many past the last one passed stay shown (1450-1463).
+    #[serde(rename = "MaxMiniMapIcons", default)]
+    pub max_icons: Option<f64>,
     #[serde(rename = "RaceFinalGateRibbon", default)]
     pub last: Option<Look>,
     #[serde(rename = "RaceLegFinishGateRibbon", default)]
@@ -337,6 +341,10 @@ pub(crate) struct Race {
     pub replay_reset: bool,
     /// vars.VisualIndicatorGroup's trigger indicators: (volume, ribbon), the glue draws them.
     pub indicators: Vec<(String, Ribbon)>,
+    /// P16: the minimap's race objects: per gate vars.MapIconGatesID (its volume's centre and Icon.SetVisibility; None
+    /// never added or removed) and vars.MapIconFinishID.
+    map_gates: Vec<Option<(Vec3, bool)>>,
+    map_finish: Option<Vec3>,
     /// The row's VisualIndicators (setup_heat AddIndicator 569-574 .. cleanup_heat RemoveIndicator 733-738).
     pub chevrons: bool,
     /// Online, set by the glue around another console's relayed entry: that racer's own race clock when it entered
@@ -383,6 +391,8 @@ impl Race {
             team_standings: Default::default(),
             replay_reset: false,
             indicators: Vec::new(),
+            map_gates: Vec::new(),
+            map_finish: None,
             chevrons: false,
             stamp: None,
         }
@@ -440,6 +450,19 @@ impl Race {
         rt.note("indclear");
         self.indicators.clear();
     }
+    /// P16: the race's objects for skate3_minimap's challenge group in creation order, the gates (Map.AddRaceGate
+    /// 82849B78, default "race_gate") then the finish (AddRaceCheckPoint, DA9C220FBBBBC774), as (definition, centre,
+    /// shown); and the group's max (MaxMiniMapIcons; none: every one).
+    pub fn map_icons(&self) -> (usize, Vec<(&'static str, Vec3, bool)>) {
+        let max = self.row.max_icons.map_or(crate::skate3_minimap::ALL, |m| m as usize);
+        let gates = self.map_gates.iter().flatten().map(|&(at, shown)| (crate::skate3_minimap::RACE_GATE, at, shown));
+        (max, gates.chain(self.map_finish.map(|at| (crate::skate3_minimap::RACE_CHECKPOINT, at, true))).collect())
+    }
+    /// 450-460 / 740-750: Map.RemoveRaceObject on each.
+    fn clear_map(&mut self) {
+        self.map_gates.clear();
+        self.map_finish = None;
+    }
     /// [countdown] stateenter's gates and finish (834-882), the non-FollowMe path: ordered gates show the first in its
     /// own ribbon and the second grey; skippable ones all show their own; the finish shows when the gates can be
     /// skipped or there are fewer than 2, final on a one-leg heat.
@@ -459,6 +482,12 @@ impl Race {
         if skip || gates.len() < 2 {
             self.add_indicator(rt, &finish, if one_leg { Ribbon::Final } else { Ribbon::LegFinish });
         }
+        // 850-876 (P16): the gates on the map at their volumes' centres (ordered gates: the first two, the second in
+        // RaceGateGreyIcon, which no Skate 3 row has: the default), the finish as a checkpoint when it shows.
+        let heat = self.row.heat();
+        let centre = |v: &Option<RaceVolume>| v.as_ref().map(|v| (Vec3::from(v.min) + Vec3::from(v.max)) / 2.);
+        self.map_gates = heat.legs[0].gates.iter().enumerate().map(|(i, g)| centre(&g.volume).filter(|_| skip || i < 2).map(|at| (at, true))).collect();
+        self.map_finish = if skip || gates.len() < 2 { heat.legs[0].splits.last().and_then(centre) } else { None };
     }
 
     /// HeatGateFlags for a fresh leg: all open when the gates can be skipped, else only the first.
@@ -638,6 +667,11 @@ impl Race {
                     // 1420-1438: this gate's indicator off; ordered gates light the next and grey the one after.
                     let count = leg.gates.len() as i64;
                     self.remove_indicator(rt, &name(&g.volume));
+                    // 1422 (P16): its map icon too. ponytail: the ordered gates' map re-adds (1424-1436) are left out, as
+                    // their ribbons' grey: every Skate 3 race row's gates can be skipped (race/rules.json).
+                    if let Some(icon) = self.map_gates.get_mut(i) {
+                        *icon = None;
+                    }
                     if !row.skipable && (i as i64 + 1) < count - 1 {
                         let next = name(&leg.gates[i + 1].volume);
                         self.remove_indicator(rt, &next);
@@ -654,6 +688,20 @@ impl Race {
             }
             self.comps[p].flags[i] = true;
             self.comps[p].gates += 1;
+        }
+        // 1450-1463 (P16): the local racer in a gate: only gates lastcompleted + 1 ..= lastcompleted + MaxMiniMapIcons
+        // (1-based; lastcompleted the last gate passed, else 1) stay shown.
+        if p == self.me
+            && let Some(max) = self.row.max_icons.map(|m| m as usize)
+            && leg.gates.iter().any(|g| name(&g.volume) == vol)
+        {
+            let flags = &self.comps[p].flags;
+            let last = (0..leg.gates.len()).rev().find(|&i| flags.get(i) == Some(&true)).map_or(1, |i| i + 1);
+            for (i, icon) in self.map_gates.iter_mut().enumerate() {
+                if let Some((_, shown)) = icon {
+                    *shown = i >= last && i < last + max;
+                }
+            }
         }
         for t in heat.race_terminate_volumes.iter().map(name) {
             if t == vol {
@@ -919,6 +967,7 @@ impl Graph for Race {
             (St::DynamicCharacterNis, Msg::Enter | Msg::Nis) => rt.change(St::SetupChallenge),
             (St::SetupChallenge, Msg::Enter) => {
                 self.clear_indicators(rt); // 461-462
+                self.clear_map(); // 450-460
                 self.win_pos = 1;
                 self.finished_count = 0;
                 rt.change(St::SetupHeat);
@@ -979,6 +1028,7 @@ impl Graph for Race {
             (St::EndHeat, Msg::Enter) => self.end_heat(rt)?,
             (St::CleanupHeat, Msg::Enter) => {
                 self.clear_indicators(rt); // 731-732
+                self.clear_map(); // 740-750
                 self.chevrons = false;
                 rt.show(Component::LeaderboardHUD, false);
                 rt.show(Component::DPOHUD, false);
@@ -1232,6 +1282,7 @@ impl Play {
                 r => self.inbox.push((from, r)),
             }
         }
+        crate::match_core::bound(&mut self.inbox, "Race events");
         match self.rt.state {
             St::RunHeat => {
                 for (from, r) in std::mem::take(&mut self.inbox) {
@@ -1471,6 +1522,17 @@ fn step(world: &mut World, game: &mut RaceGame, data: &ModeData) {
         m.score = play.g.my_time().map_or(DNF, ms);
         m.finished = play.rt.left;
         (m.pause_disabled, m.trick_display_hidden) = (play.rt.pause_disabled, play.rt.hud.trick_hidden);
+        m.minimap = play.rt.hud.minimap;
+    }
+    // P16: the race's map objects in the minimap's challenge group.
+    if let Some(mut mm) = world.get_resource_mut::<crate::skate3_minimap::MiniMap>() {
+        let (max, objects) = play.g.map_icons();
+        let icons: Vec<_> = objects
+            .into_iter()
+            .filter_map(|(def, at, visible)| Some(crate::skate3_minimap::Icon { visible, ..mm.data.as_ref()?.icon(def, at)? }))
+            .collect();
+        mm.set_max(crate::skate3_minimap::Kind::Challenge, max);
+        mm.set(crate::skate3_minimap::Kind::Challenge, icons);
     }
     // Teams: the results rows are the two teams (0 / 1), this player's team the highlighted one; the leaderboard is
     // hidden then (cleanup_heat).
@@ -1522,7 +1584,7 @@ fn team_results(data: &ModeData, g: &Race, names: &[String], title: &str, online
         status: skate3_modes::team_int(data, 0),
         members: (g.team_standings[k].iter().enumerate())
             .map(|(i, s)| {
-                let name = format!("#{}", names.get(s.player).map_or("", String::as_str));
+                let name = crate::apt_text::literal(names.get(s.player).map_or("", String::as_str));
                 [skate3_modes::team_int(data, i as i64 + 1), name, skate3_modes::team_int(data, s.score), time(s.time)]
             })
             .collect(),
@@ -1610,6 +1672,7 @@ mod tests {
             intro_nis: Some("IntroNIS".into()),
             online_outro_nis: Some("OnlineOutroNIS".into()),
             grey: None,
+            max_icons: Some(3.),
             last: None,
             leg_finish: None,
             chevrons: Vec::new(),
@@ -1991,6 +2054,42 @@ end
         assert!(drawn(&r, &Race::new(r.clone(), vec![0.], 0., 1, 0)).is_empty(), "nothing before the countdown");
         assert!(matches!(shown[0].2, Spot::Locator(m) if m[3][0] == 7.));
         assert!(matches!(&shown[1].2, Spot::Gate(v, from) if v.name == "g1" && *from == Vec3::ZERO), "g1 faces the start");
+    }
+
+    /// P16 (race_shared 850-876, 1422, 1450-1463): the countdown maps every gate and the finish (a checkpoint, on the last
+    /// gate's volume); another racer's gate changes nothing; the local racer's leaves gates last + 1 ..= last + 3 shown
+    /// (1-based) and never the finish; a bonus gate's icon goes; the heat's cleanup clears them.
+    #[test]
+    fn the_minimap_shows_the_next_three_gates() {
+        use crate::skate3_minimap::{RACE_CHECKPOINT as FINISH, RACE_GATE as GATE};
+        let r = row(6, false, true, 0, 60, 30, false, 2, false);
+        let vols = r.volumes();
+        let index = |n: &str| vols.iter().position(|v| v.name == n).unwrap() as i64;
+        let mut g = Race::new(r.clone(), vec![0.; 2], 0., 2, 0);
+        let mut rt = Rt::new(St::Initial, 2, 0.);
+        skate3_modes::start(&mut g, &mut rt);
+        until(&mut g, &mut rt, St::RunHeat);
+        let shown = |g: &Race| g.map_icons().1.into_iter().map(|(d, _, s)| (d, s)).collect::<Vec<_>>();
+        let all = |s: [bool; 6]| s.into_iter().map(|s| (GATE, s)).chain([(FINISH, true)]).collect::<Vec<_>>();
+        assert_eq!(g.map_icons().0, 3);
+        assert_eq!(shown(&g), all([true; 6]));
+        assert_eq!(g.map_icons().1[0].1, Vec3::splat(0.5), "at the volume's centre");
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Trigger { player: 1, volume: index("g2"), inside: true });
+        assert_eq!(shown(&g), all([true; 6]), "another racer's gate");
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Trigger { player: 0, volume: index("g2"), inside: true });
+        assert_eq!(shown(&g), all([false, false, true, true, true, false]));
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Trigger { player: 0, volume: index("g5"), inside: true });
+        assert_eq!(shown(&g), all([false, false, false, false, false, true]), "skipped gates stay hidden");
+        until(&mut g, &mut rt, St::CleanupHeat);
+        assert!(g.map_icons().1.is_empty(), "cleanup_heat");
+        let r = row(3, false, true, 5, 60, 30, false, 1, false);
+        let first = r.volumes().iter().position(|v| v.name == "g1").unwrap() as i64;
+        let mut bonus = Race::new(r, vec![0.], 0., 1, 0);
+        let mut rt = Rt::new(St::Initial, 1, 0.);
+        skate3_modes::start(&mut bonus, &mut rt);
+        until(&mut bonus, &mut rt, St::RunHeat);
+        skate3_modes::dispatch(&mut bonus, &mut rt, Msg::Trigger { player: 0, volume: first, inside: true });
+        assert_eq!(shown(&bonus), [(GATE, true), (GATE, true), (FINISH, true)], "the passed bonus gate's icon is removed");
     }
 
     /// Review I7: driving the race into setup_heat resets the replay recording (race_shared's ResetReplayBuffer),

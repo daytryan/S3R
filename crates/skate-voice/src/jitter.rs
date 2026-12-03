@@ -86,6 +86,11 @@ impl Jitter {
         if due > now_ms {
             return None;
         }
+        // Audit 11-09: a packet that starts inside the one just played (a modified sender: 60 ms at 100, 20 ms at 102)
+        // sat behind `next` for good: concealment without end (dev builds: an underflow below).
+        while self.packets.first_key_value().is_some_and(|(&seq, _)| seq < next) {
+            self.packets.pop_first();
+        }
         let (audio, ticks) = if let Some((p, _)) = self.packets.remove(&next) {
             (self.decoder.decode(Some(&p.opus), u32::from(p.frame_ms), false), u32::from(p.frame_ms) / 10)
         } else if let Some((&later, (p, _))) = self.packets.iter().next() {
@@ -164,6 +169,20 @@ mod tests {
         let ms: usize = played.iter().map(|(_, f)| f.len() / 48).sum();
         assert_eq!(ms, 200, "the whole 200 ms, the lost 20 ms included");
         assert!(played.iter().all(|(_, f)| rms(f) > 0.3 * rms(&tones(0, 20, 0.3))), "no silent frame");
+    }
+
+    /// Audit 11-09: a 20 ms packet that starts inside a 60 ms one (only a modified sender overlaps them) stayed queued
+    /// behind the play position: concealment for as long as the sender liked (the game sound ducked, nobody shown
+    /// talking), and an underflow panic in dev builds.
+    #[test]
+    fn a_packet_inside_the_one_before_it_does_not_jam_the_stream() {
+        let mut encoder = Encoder::new();
+        let long = Packet { seq: 100, frame_ms: 60, opus: encoder.encode(&tones(0, 60, 0.3), 60, 24_000) };
+        let inside = Packet { seq: 102, frame_ms: 20, opus: encoder.encode(&tones(0, 20, 0.3), 20, 24_000) };
+        let mut jitter = Jitter::new();
+        let played = run(&mut jitter, &[(0, long), (1, inside)], 1000);
+        assert_eq!(played.iter().map(|(_, f)| f.len() / 48).sum::<usize>(), 60, "the 60 ms, then the stream ends");
+        assert!(jitter.next.is_none() && jitter.packets.is_empty());
     }
 
     #[test]

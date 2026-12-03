@@ -1171,7 +1171,8 @@ fn hear(run: &mut Run, items: Vec<(usize, String)>) {
     for (from, text) in items {
         // Only the turn's own player ends it and names its mean (a peer's word: a mean is 0..=3).
         if let Ok(TurnOver { hom_turn, best, voted }) = serde_json::from_str(&text) {
-            if hom_turn % run.players == from {
+            // Audit 11-09: `&& < 4096`: a rising turn number from a peer grew `over` and `turns` for ever.
+            if hom_turn % run.players == from && hom_turn < 4096 {
                 run.over.insert(hom_turn);
                 run.turns.insert(hom_turn, best);
                 if let Some(score) = voted.filter(|s| (0.0_f32..=3.0).contains(s)) {

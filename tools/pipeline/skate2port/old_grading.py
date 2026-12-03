@@ -11,14 +11,14 @@ How the games apply them (their final pixel shaders, disassembled from Xenia's s
 read from the live GPU command buffer of a Skate 2 frame):
   Skate 2  c = sqrt(tm/2) * 1.41 + bloom; lookup at c*31/32 + 0.5/32 (identity colour matrix).
   Skate 1  lookup at c directly (tint pass, g_bTint).
-Zones: both games switch preset by area and blend over 1.8 s (Skate 2 live state). The zone volumes
-weren't found, so each map is split by nearest district locator: Skate 2 = the names each
-data/big/globallocators.big DIST_* file lists, placed by BAM_Sim.loc; Skate 1 = BAM.loc categories.
-A Skate 2 preset is (fog, cc, sky, exp, bloom) vault rows; the ones marked live are what the running
-game used there, the rest are the district's own named rows. Sub-spots (Mega Compound, Library,
-Matrix, Slappy's) are circles round their locators. Per zone it carries the cube, bloom, exposure
-(rendering exp_*), fog (material_fog, as the Skate 3 pipeline derives its ramp) and sky (material_sky
-sun scale + multiplier relative to 'default', which the map's sky dome was built with).
+Zones: both games switch preset by area and blend over 1.8 s (Skate 2 live state). Skate 2 looks its presets up per
+channel in its WorldPainter layers at the camera (world_painter.py: 11 cube, 15 fog, 16 sky, 17 exposure, 18 bloom, 4
+district), so each 2 m cell carries its own 6-tuple; a channel nothing paints (or whose region has no row) takes the
+collection default ('default' fog and sky, 'auto_exposure', 'bloom', cc_financial; inferred), and zone 0 is all defaults.
+Skate 1 paints its cube layer the same way (world_painter.load_skate1: Skate 2's layer GUIDs in its one world stream, its
+own region words); it has no fog / sky / exposure / bloom layers, so a Skate 1 zone is a cube. A Skate 2 zone carries the
+cube, bloom, exposure (rendering exp_*), fog (material_fog, as the Skate 3 pipeline derives its ramp), sky (material_sky
+sun scale + multiplier relative to 'default', which the map's sky dome was built with) and district title.
 
 Bloom (Skate 2 only; per zone): bright pass saturate((x - t)*k), saturation matrix s, then
 b1*blur(L0) + b2*L1, with k = 1/(1 - t) and s = 1 + bloom_saturation (live captures: Mega Compound
@@ -30,40 +30,25 @@ Lens (Skate 2 only): its last pass upscales through a fisheye, uv' = .5 + (uv - 
 
 usage (numpy): py old_grading.py REPO SKATE2_ROOT SKATE1_ROOT ASSETS [s2|s1]
 """
-import json, re, struct, sys, tempfile
+import json, struct, sys, tempfile
 from pathlib import Path
 import numpy as np
 
 repo, s2game, s1game, assets = map(Path, sys.argv[1:5])
 here = Path(__file__).resolve().parent
-sys.path[:0] = [str(repo), str(repo/'tools/vendor/utt'), str(here)]
+sys.path[:0] = [str(repo), str(repo/'tools/vendor/utt'), str(repo/'tools/vendor/university/tools/vanilla_map_extraction/tools'), str(here)]
 from s2big import Big
+import world_painter as wp
 from tools.asset_pipeline.vlt import convert, hash64
 from tools.asset_pipeline.environment import Collections, field, floats, fog_parameters, sky_parameters
 
 OUT = assets/'private/colour-grading'
-CELL = 8.0  # metres per zone-grid cell
+CELL_S2 = 2.0  # both games' smallest painted leaf
 S2_DLC = ['Skate_2_Center', 'Skate_2_Factory', 'Skate_2_Maloof', 'Skate_2_Parkade', 'Skate_2_School']
-# globallocators.big file prefix -> (fog, cc, sky, exp, bloom, district title). Titles are each vault district
-# row's label (class 8B82A26453CFE8E2: district_financial -> ID_DISTRICT_FINANCIAL, ...); the engine's Skate 2 HUD
-# shows the title card when the zone's title changes.
-S2_DISTRICTS = {
-    'DIST_Downtow': ('fog_financial', 'cc_financial', 'sky_financial', 'exp_lessbright', 'bloom_financial', 'ID_DISTRICT_FINANCIAL'),  # live
-    'DIST_Old_Tow': ('fog_oldtown', 'cc_oldtown', 'sky_oldtown', 'exp_oldtown', 'bloom_oldtown', 'ID_DISTRICT_OLDTOWN'),  # live (memory)
-    'DIST_Project': ('fog_projects', 'cc_projects', 'sky_projects', 'exp_bkup2', 'bloom_projects', 'ID_DISTRICT_PROJECTS'),  # live (memory)
-    'DIST_UrbanRe': ('fog_rez', 'cc_urbanrez', 'sky_rez', 'exp_bkup1', 'bloom_res', 'ID_DISTRICT_URBAN_RED'),  # live (memory)
-    'DIST_SanVanM': ('fog_default', 'cc_svm', 'sky_svm', 'exp_default', 'bloom_svm', 'ID_DISTRICT_MOUNTAIN'),
-    'DIST_SoHo': ('fog_soho', 'cc_soho', 'sky_soho', 'exp_soho', 'bloom_soho', 'ID_DISTRICT_SOHO'),
-    'DIST_Waterfr': ('fog_waterfront', 'cc_waterfront', 'sky_waterfront', 'exp_bright', 'bloom_waterfront', 'ID_DISTRICT_WATERFRONT'),  # live
-    'DIST_BigEven': ('fog_bigevent', 'cc_bigevent', 'default', 'exp_bigevent', 'bloom_bigevent', 'ID_DISTRICT_X_GAMES')}
-# (centre x, z), radius, preset. ponytail: radii eyeballed from each spot's size; the real volumes are unknown.
-S2_SPOTS = [((1136.7, -1158.8), 150.0, ('fog_default', 'cc_danny', 'sky_danny', 'exp_default', 'bloom_danny', 'ID_DISTRICT_MOUNTAIN')),  # live
-            ((60.0, 760.0), 130.0, ('fog_financial', 'cc_bkup4', 'sky_financial', 'exp_lessbright', 'bloom_financial', 'ID_DISTRICT_FINANCIAL')),  # Library, live
-            ((430.0, 700.0), 110.0, ('fog_financial', 'cc_bkup4', 'sky_financial', 'exp_matrix', 'bloom_exp5', 'ID_DISTRICT_FINANCIAL')),  # Matrix, live
-            ((1665.0, -545.0), 90.0, ('fog_slappy', 'cc_slappy', 'sky_slappy', 'exp_slappy', 'bloom_slappy', 'ID_DISTRICT_PROJECTS'))]
-S1_DISTRICTS = {'DIST_financial': 'cc_financial', 'DIST_Suburbs': 'cc_suburbs', 'DIST_Old_Town': 'cc_oldtown',
-                'DIST_UrbanRes': 'cc_urbanrez', 'DIST_Outskirts': 'cc_outskirts', 'Financial_XGames': 'cc_xgames',
-                'Old_Town_PlanB': 'cc_planb'}
+# Skate 1's nine cubes (postfx 0x82743090 loads exactly these), cc_financial first: zone 0, which the engine gives every
+# point outside the painted tiles.
+S1_CUBES = ('cc_financial', 'cc_suburbs', 'cc_oldtown', 'cc_park', 'cc_urbanrez', 'cc_danny', 'cc_xgames', 'cc_planb',
+            'cc_outskirts')
 
 
 def untile(neutral):
@@ -79,33 +64,6 @@ def cube(raw, cell):
     out[cell, :3] = np.frombuffer(raw, np.uint8).reshape(-1, 3)
     out[:, 3] = 255
     return out.tobytes()
-
-
-def locations(xml):
-    for m in re.finditer(r'<Location>(.*?)</Location>', xml, re.S):
-        b = m.group(1)
-        n, t = re.search(r'<Name>(.*?)</Name>', b), re.search(r'<Transform>(.*?)</Transform>', b)
-        c = re.search(r'<Category>(.*?)</Category>', b)
-        if n and t:
-            v = [float(x) for x in t.group(1).split(',')]
-            yield n.group(1), (v[12], v[14]), c.group(1) if c else None
-
-
-def grid(points, labels, overrides=()):
-    """Nearest-labelled-point zone index per CELL-sized square (x, z), 300 m past the outermost points."""
-    p = np.array(points, np.float64)
-    x0, z0 = p.min(0) - 300
-    w, h = np.ceil((p.max(0) + 300 - (x0, z0))/CELL).astype(int)
-    xs, zs = x0 + (np.arange(w) + 0.5)*CELL, z0 + (np.arange(h) + 0.5)*CELL
-    out = np.zeros((h, w), np.uint8)
-    lab = np.array(labels, np.uint8)
-    for j, z in enumerate(zs):
-        d = (xs[:, None] - p[None, :, 0])**2 + (z - p[None, :, 1])**2
-        out[j] = lab[d.argmin(1)]
-    for (cx, cz), r, zone in overrides:
-        X, Z = np.meshgrid(xs, zs)
-        out[(X - cx)**2 + (Z - cz)**2 < r*r] = zone
-    return {'x0': float(x0), 'z0': float(z0), 'cell': CELL, 'width': int(w), 'height': int(h)}, out.tobytes()
 
 
 def write(name, cubes, zones, lookup, bloom, zone_grid=None, lens=None, film=None):
@@ -150,6 +108,57 @@ def skate2_preset(rows, fog, sky, exp, sky_default):
     return {'exposure': exposure, 'fog': fog, 'sky': [s['sun_scale'], s['multiplier']/sky_default]}
 
 
+# Per-channel misses (inferred): the collections' defaults, as the DLC parks' render location dlc_default names them.
+S2_DEFAULTS = {wp.FOG: 'default', wp.SKY: 'default', wp.EXPOSURE: 'auto_exposure', wp.BLOOM: 'bloom', wp.CUBE: 'cc_financial'}
+S2_LAYERS = (wp.FOG, wp.CUBE, wp.SKY, wp.EXPOSURE, wp.BLOOM, wp.DISTRICT)
+
+
+def district_title(rows, name):
+    """A layer-4 region's title label: its vault district row's text (district_financial -> ID_DISTRICT_FINANCIAL)."""
+    f, _ = rows.resolve(0x8B82A26453CFE8E2, name)
+    label = next(v['data'] for v in f.values() if v.get('type') == 'EA::Reflection::Text')
+    # Ruling (11-05): district_xgames names ID_DISTRICT_XGAMES, which the string table lacks; its X_GAMES label reads 'X GAMES'.
+    return {'ID_DISTRICT_XGAMES': 'ID_DISTRICT_X_GAMES'}.get(label, label)
+
+
+def skate2_zones(rows, raw, sky_default):
+    """New San Vanelona's painted layers -> cube names, one zone per distinct 6-tuple (zone 0 all defaults), 2 m grid."""
+    world = Big(s2game/'data/content/worldbam.big')
+    with tempfile.TemporaryDirectory(prefix='skate2-sim-') as work:
+        for e in world.entries:
+            p = e.path.lower()
+            if p.startswith('data/content/world/stream/bam/') and 'sim' in Path(p).name:
+                (Path(work)/Path(e.path).name).write_bytes(world.read(e))
+        x0, z0, grids = wp.raster(wp.load(work), S2_LAYERS, CELL_S2)
+
+    def usable(L, name):
+        try:
+            if L == wp.CUBE:
+                return name in raw
+            if L == wp.DISTRICT:
+                return bool(district_title(rows, name))
+            if L == wp.SKY:
+                return bool(sky_parameters(rows, 'sky.' + name))
+            rows.resolve({wp.FOG: 'material_fog', wp.EXPOSURE: 'Hash_1FFDC8E3ACA07C1F', wp.BLOOM: 'Hash_C57D67ABB410B966'}[L], name)
+            return True
+        except Exception:
+            return False  # no row (exposure wf_main / dt_matrix): the channel's default
+    for L, g in grids.items():
+        for word in np.unique(g):
+            name = wp.REGIONS.get(int(word))
+            if word and not (name and usable(L, name)):
+                print('layer %d region %#x (%s): default' % (L, word, name))
+                g[g == word] = 0
+    tuples, index = wp.combos([grids[L] for L in S2_LAYERS])
+    names = [[wp.REGIONS[w] if w else S2_DEFAULTS.get(L) for L, w in zip(S2_LAYERS, t)] for t in tuples.tolist()]
+    cubes = list(dict.fromkeys(['cc_financial', *(n[1] for n in names)]))
+    zones = [{'name': '/'.join((c, e, b)), 'cube': cubes.index(c), 'bloom': skate2_bloom(rows, b),
+              'district': district_title(rows, d) if d else None, **skate2_preset(rows, f, s, e, sky_default)}
+             for f, c, s, e, b, d in names]
+    h, w = index.shape
+    return cubes, zones, ({'x0': x0, 'z0': z0, 'cell': CELL_S2, 'width': w, 'height': h}, index.tobytes())
+
+
 def skate2():
     big = Big(s2game/'data/big/colourcubes.big')
     raw = {Path(e.path).stem: big.read(e) for e in big.entries}
@@ -162,22 +171,8 @@ def skate2():
         names = (repo/'tools/asset_pipeline/names.txt').read_text(encoding='utf-8').splitlines()
         rows = Collections(convert(Path(work)/'skater', Path(work)/'skater', names))
 
-    presets = list(dict.fromkeys([*S2_DISTRICTS.values(), *(p for _, _, p in S2_SPOTS)]))
-    cubes = list(dict.fromkeys(c for _, c, _, _, _, _ in presets))
     sky_default = sky_parameters(rows, 'sky.default')['multiplier']
-    zones = [{'name': '/'.join((c, e, b)), 'cube': cubes.index(c), 'bloom': skate2_bloom(rows, b), 'district': d,
-              **skate2_preset(rows, f, s, e, sky_default)} for f, c, s, e, b, d in presets]
-    world = Big(s2game/'data/content/worldbam.big')
-    placed = {n: xz for n, xz, _ in locations(world.read(next(e for e in world.entries if e.path.endswith('BAM_Sim.loc'))).decode('latin-1'))}
-    glob = Big(s2game/'data/big/globallocators.big')
-    points, labels = [], []
-    for e in glob.entries:
-        district = Path(e.path).name.split('_[')[0]
-        if district not in S2_DISTRICTS:
-            continue
-        for n in sorted({m.group().decode() for m in re.finditer(rb'[A-Za-z0-9_:]{6,}', glob.read(e))} & placed.keys()):
-            points.append(placed[n]); labels.append(presets.index(S2_DISTRICTS[district]))
-    city = grid(points, labels, [(xz, r, presets.index(p)) for xz, r, p in S2_SPOTS])
+    cubes, zones, city = skate2_zones(rows, raw, sky_default)
     lookup = {'scale': 31/32, 'offset': 0.5/32}
     lens = {'warp': [0.9, 0.72], 'vignette': vignette().hex()}
     write('New_San_Vanelona', [(c, cube(raw[c], cell)) for c in cubes], zones, lookup, True, city, lens)
@@ -194,14 +189,24 @@ def skate2():
 def skate1(cell):
     big = Big(s1game/'data/big/miscboot.big')
     raw = {Path(e.path).stem: big.read(e) for e in big.entries if '/colourcubes/' in e.path}
-    cubes = list(dict.fromkeys(S1_DISTRICTS.values()))
-    points, labels = [], []
-    for n, xz, cat in locations((s1game/'data/content/world/stream/BAM.loc').read_text(encoding='latin-1')):
-        if cat in S1_DISTRICTS:
-            points.append(xz); labels.append(cubes.index(S1_DISTRICTS[cat]))
-    zones = [{'name': c.removeprefix('cc_'), 'cube': i, 'bloom': S1_BLOOM} for i, c in enumerate(cubes)]
-    write('Skate_1_San_Vanelona', [(c, cube(raw[c], cell)) for c in cubes], zones, {'scale': 1.0, 'offset': 0.0}, True,
-          grid(points, labels), film=skate1_film('Skate_1_San_Vanelona'))
+    zones = [{'name': c.removeprefix('cc_'), 'cube': i, 'bloom': S1_BLOOM} for i, c in enumerate(S1_CUBES)]
+    write('Skate_1_San_Vanelona', [(c, cube(raw[c], cell)) for c in S1_CUBES], zones, {'scale': 1.0, 'offset': 0.0}, True,
+          skate1_zones(), film=skate1_film('Skate_1_San_Vanelona'))
+
+
+def skate1_zones():
+    """The painted cube layer at 2 m as S1_CUBES indices. Retail's rule for a point no region covers is UNTRACED (its
+    per-frame cube pick past 0x82743090 isn't decoded); every unpainted cell joins the open area outside the city, so it
+    takes its nearest painted cell's cube, the one the camera arrived with."""
+    x0, z0, grids = wp.raster(wp.load_skate1(s1game/'data/content/world/stream'), (wp.CUBE,), CELL_S2)
+    words = wp.fill(grids[wp.CUBE])
+    index = np.zeros(words.shape, np.uint8)
+    for word in np.unique(words):
+        name = wp.S1_REGIONS.get(int(word))
+        assert name in S1_CUBES, 'cube layer word %#x (%s)' % (word, name)
+        index[words == word] = S1_CUBES.index(name)
+    h, w = index.shape
+    return {'x0': x0, 'z0': z0, 'cell': CELL_S2, 'width': w, 'height': h}, index.tobytes()
 
 
 # Skate 1's final pass (shader B699240D, disassembled in Xenia's cache) draws the frame through a fisheye it

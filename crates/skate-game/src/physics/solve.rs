@@ -36,12 +36,27 @@ pub(super) fn advance(
     // shared values. Do not let the second query overwrite the first's rows.
     // The surface table's rows are VolumeData212: the board's group, each skeleton part's Part92.
     let (water, board_group) = (physics.water, physics.board.collision_group());
+    // Skate 1/2 maps: the end of the rail ahead of a grind, where the board must not catch (rail_end_lips, bug 11-07).
+    let end = if physics.lip_step { super::rail_end_lips::ahead(physics, skater) } else { None };
     let mut contacts = physics
         .world
-        .query_primitives_culled(&board_volumes, physics.query, physics.retention, |_, surface| {
-            water && surface_culled(board_group, surface)
-        })
+        .query_primitives_kept(
+            &board_volumes,
+            physics.query,
+            physics.retention,
+            |_, surface| water && surface_culled(board_group, surface),
+            |_, face, contact| end.is_none_or(|end| !super::rail_end_lips::phantom(end, face.vertices, contact)),
+        )
         .to_vec();
+    if let Some(end) = end {
+        let parts = physics.board.part_transforms();
+        let r = physics.settings.wheel_radius;
+        let bottoms = std::array::from_fn(|k| parts[k].translation.y - r);
+        let world = &physics.world;
+        super::rail_end_lips::step_over(&mut contacts, end, bottoms, |at| {
+            super::rail_end_lips::lip_top(world, at, end)
+        });
+    }
     let mut skeleton_query = physics.query;
     skeleton_query.edge_cos_bend_normal_threshold = -1.0;
     let mut skeleton_world_volumes = skeleton_volumes.clone();

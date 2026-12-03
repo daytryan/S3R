@@ -106,14 +106,14 @@ mod tests {
 
     /// Endpoint 2's voice datagram (seq 5, `payload`) to endpoint 1.
     fn from_two_to_one(s: &[Session], payload: &[u8]) -> Vec<u8> {
-        datagrams(&s[1].voice_route(|_| false), 5, payload).into_iter().find(|(peer, _)| *peer == 1).unwrap().1
+        datagrams(&s[1].voice_route(|_, _| false), 5, payload).into_iter().find(|(peer, _)| *peer == 1).unwrap().1
     }
 
     #[test]
     fn voice_reaches_every_verified_member() {
         let (s, now) = three();
         for (i, sender) in s.iter().enumerate() {
-            let route = sender.voice_route(|_| false);
+            let route = sender.voice_route(|_, _| false);
             assert_eq!(route.peers.len(), 2, "member {i} reaches both others");
             for (peer, data) in datagrams(&route, 5, b"\x14opus") {
                 let receiver = &s[peer as usize - 1];
@@ -126,8 +126,11 @@ mod tests {
     #[test]
     fn a_blocked_endpoint_gets_no_voice() {
         let (s, _) = three();
-        let route = s[0].voice_route(|endpoint| endpoint == 2);
+        let route = s[0].voice_route(|endpoint, _| endpoint == 2);
         assert_eq!(route.peers.iter().map(|p| p.0).collect::<Vec<_>>(), [3]);
+        // Audit 11-09: or by the actor at it.
+        let route = s[0].voice_route(|_, actor| actor == 12);
+        assert_eq!(route.peers.iter().map(|p| p.0).collect::<Vec<_>>(), [2]);
     }
 
     #[test]
@@ -177,7 +180,7 @@ mod tests {
     fn limits_forget_endpoints_that_left() {
         let (mut s, mut now) = three();
         let mut limits = Limits::default();
-        for (from, data) in [(2, from_two_to_one(&s, b"\x14opus")), (3, datagrams(&s[2].voice_route(|_| false), 5, b"\x14opus").into_iter().find(|p| p.0 == 1).unwrap().1)] {
+        for (from, data) in [(2, from_two_to_one(&s, b"\x14opus")), (3, datagrams(&s[2].voice_route(|_, _| false), 5, b"\x14opus").into_iter().find(|p| p.0 == 1).unwrap().1)] {
             assert!(accept(&s[0].voice_listen(), &mut limits, from, &data, now).is_some());
         }
         assert_eq!(limits.len(), 2);

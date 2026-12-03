@@ -83,6 +83,45 @@ pub(crate) struct ObjectiveDef {
     pub groups: ObjectiveGroups,
 }
 
+/// SetStatus's HUD countdown (+0x4fc = 60, 0x82c73fc8): updates an objective counts as changed.
+pub(crate) const CHANGED_FOR: u32 = 60;
+
+/// P13a: a group's objective-HUD list rule (rows/<row>.json `objective_hud`): the local-data fields MakeObjectives /
+/// MakeObjectivesFromGroup hand the group ctor 0x82c6cd28 (+0x68 `listed`, +0x6c `changed`, +0x70 `all`).
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HudMasks {
+    /// The statuses whose objectives are listed (0x82c5fde0; absent: every status).
+    pub listed: u32,
+    /// The statuses whose objectives are listed once their status has changed (0x82c5fd60; absent: every status).
+    pub changed: u32,
+    /// Set: no recent-change rule (0x82c6d5e8 skips its first pass; absent: off).
+    pub all: bool,
+}
+impl Default for HudMasks {
+    fn default() -> Self {
+        HudMasks { listed: u32::MAX, changed: u32::MAX, all: false }
+    }
+}
+impl HudMasks {
+    /// 0x82c6d5e8 over (status, changed in the last 60 updates (+0x4fc), DisplayInHUD, the points objective) per
+    /// objective: the indices the objective HUD lists, at most 4 (the component's fill 0x82664cc8). Shown in the HUD,
+    /// never the points objective, the status in `listed` (+0x68) or, while changed, in `changed` (+0x6c). Without `all`
+    /// (+0x70) a first pass looks for a shown objective changed into a `changed` status; while there is one, the Enabled
+    /// and Active objectives are left out (status & 6).
+    pub fn list(&self, objectives: &[(u8, bool, bool, bool)]) -> Vec<usize> {
+        let within = |status: u8, mask: u32| u32::from(status) & mask == u32::from(status);
+        let changed_in = |&(status, changed, ..): &(u8, bool, bool, bool)| changed && within(status, self.changed);
+        let finished_only = !self.all && objectives.iter().any(|o| o.2 && changed_in(o));
+        (0..objectives.len())
+            .filter(|&i| {
+                let o = &objectives[i];
+                o.2 && !o.3 && (!finished_only || o.0 & (ENABLED | ACTIVE) == 0) && (within(o.0, self.listed) || changed_in(o))
+            })
+            .take(4)
+            .collect()
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -632,6 +671,9 @@ struct Objective {
     fraction: i32,
     /// +1548: completed by ForceObjectiveComplete (0x82c61838).
     forced: bool,
+    /// +0x4fc: SetStatus (0x82c73fc8) sets it to 60 when the status changes; every per-frame update counts it down
+    /// (0x82c75d30 from 0x82c6f998). The HUD's list rule reads it (0x82c6d5e8).
+    changed: u32,
 }
 
 /// The evaluation parameters (0x82c752a8's second argument): +8 the event was a SequenceComplete (or AddPoints' flag),
@@ -750,6 +792,7 @@ impl Group {
                     tricks: Vec::new(),
                     fraction: 0,
                     forced: false,
+                    changed: 0,
                 })
             })
             .collect::<Result<_, String>>()?;
@@ -798,8 +841,28 @@ impl Group {
     pub fn status(&self, index: usize) -> u8 {
         self.objs[index].status
     }
+    /// The objective's record key (its VisualIndicators' objective in career.json).
+    pub fn key(&self, index: usize) -> &str {
+        &self.objs[index].def.key
+    }
     pub fn is_points(&self, index: usize) -> bool {
         self.points_index == Some(index)
+    }
+    /// The objective's definition (its text, DisplayInHUD, counting kind).
+    pub fn def(&self, index: usize) -> &ObjectiveDef {
+        &self.objs[index].def
+    }
+    /// +1288: ObjectiveGameInfo.SetFractionValue's count.
+    pub fn fraction(&self, index: usize) -> i32 {
+        self.objs[index].fraction
+    }
+
+    /// HUD2's objective list for SetupObjectiveHUDData's group ([`HudMasks::list`] over the objectives, the points
+    /// objective +0x48 never).
+    pub fn hud_list(&self, masks: &HudMasks) -> Vec<usize> {
+        let objectives: Vec<_> =
+            self.objs.iter().enumerate().map(|(i, o)| (o.status, o.changed > 0, o.def.display_in_hud, self.points_index == Some(i))).collect();
+        masks.list(&objectives)
     }
 
     /// GetAccumulatedPoints (0x82c61448) / GetGroupAccumulatedPoints (0x82c65188): the objectives' points summed.
@@ -811,6 +874,9 @@ impl Group {
     /// call, changed or not (stage1_traces 4.8). The indicators it adds and removes are the glue's.
     fn set_status(&mut self, i: usize, status: u8) {
         let o = &mut self.objs[i];
+        if o.status != status {
+            o.changed = CHANGED_FOR;
+        }
         o.status = status;
         let (kind, events) = match status {
             ACTIVE => ("intro", &o.def.groups.intro),
@@ -867,6 +933,10 @@ impl Group {
     fn wipe(&mut self, i: usize) {
         self.clear_progress(i);
         let o = &mut self.objs[i];
+        // Through SetStatus (0x82c6f484): a change starts the HUD's countdown.
+        if o.status != DISABLED {
+            o.changed = CHANGED_FOR;
+        }
         o.status = DISABLED;
         o.vars = Value::table();
         // ponytail: whether the reset clears +1548 is not traced; a reset objective reads as not forced.
@@ -1147,18 +1217,19 @@ impl Group {
         out
     }
 
-    /// The per-frame update (0x82c6f998): trigger byte 12, the second pass, then every objective's marker flags
-    /// cleared (0x82c73fb8). ponytail: byte 13 (Hall of Meat's groups, group+536) is not set.
+    /// The per-frame update (0x82c6f998): trigger byte 12, the second pass, then every objective's HUD countdown
+    /// (0x82c75d30) and marker flags cleared (0x82c73fb8). ponytail: byte 13 (Hall of Meat's groups, group+536) is not
+    /// set.
     pub fn tick(&mut self, skater: &mut dyn Skater) -> Vec<Out> {
         let mut out = Vec::new();
-        if !self.enabled {
-            return out;
-        }
-        let done = self.process(ON_TICK, Params::default(), skater, &mut out);
-        if !done.is_empty() {
-            self.process(SECOND_PASS, Params::default(), skater, &mut out);
+        if self.enabled {
+            let done = self.process(ON_TICK, Params::default(), skater, &mut out);
+            if !done.is_empty() {
+                self.process(SECOND_PASS, Params::default(), skater, &mut out);
+            }
         }
         for o in &mut self.objs {
+            o.changed = o.changed.saturating_sub(1);
             (o.marker_used, o.marker_set) = (false, false);
         }
         out
@@ -1394,6 +1465,55 @@ pub(crate) mod tests {
             hints: vec![],
             groups: ObjectiveGroups::default(),
         }
+    }
+
+    /// P13a / SI4: HUD2's objective list (0x82c6d5e8, at most 4 from the component's fill 0x82664cc8): the objectives
+    /// shown in the HUD, never the points objective (+0x48), whose status is in `listed` (+0x68) or, once changed
+    /// (+0x4fc), in `changed` (+0x6c). Without `all` (+0x70: the lessons) a shown objective that changed into a `changed`
+    /// status leaves out every Enabled / Active one (status & 6), so the list holds the finished ones.
+    #[test]
+    fn the_objective_hud_lists_as_retail_selects() {
+        let film = HudMasks { listed: 0x1E, changed: 0x1E, all: true };
+        let lesson = HudMasks { listed: 0x0E, changed: 0x0E, all: false };
+        let mut hidden = obj("h", 0, &[ON_TICK], answer(false), None);
+        hidden.display_in_hud = false;
+        let five: Vec<ObjectiveDef> = ["a", "b", "c", "d", "e"].iter().map(|k| obj(k, u32::from(*k == "b"), &[ON_TICK], answer(false), None)).collect();
+        let defs = [vec![five[0].clone(), hidden], five[1..].to_vec()].concat();
+        // Flow type 0: every objective activates (b Enabled, its ActivationMode 1; the rest Active).
+        let mut g = flowed([0, 1], defs.clone());
+        assert_eq!(statuses(&g), [ACTIVE, ACTIVE, ENABLED, ACTIVE, ACTIVE, ACTIVE]);
+        assert_eq!(g.hud_list(&film), [0, 2, 3, 4], "shown, not Disabled, at most 4");
+        assert!(g.hud_list(&lesson).is_empty(), "a lesson's changed Active objective leaves the unfinished out");
+        g.set_status(3, COMPLETE);
+        assert_eq!(g.hud_list(&lesson), [3], "the finished one");
+        g.set_status(0, FAILED);
+        assert_eq!(g.hud_list(&film), [0, 2, 3, 4], "Failed is listed in 0x1E");
+        // Nothing changed yet (flow type 1, count 0: no activation): the listed mask alone decides.
+        let quiet = flowed([1, 0], defs);
+        assert_eq!(statuses(&quiet), [DISABLED; 6]);
+        assert!(quiet.hud_list(&lesson).is_empty(), "Disabled is not in 0x0E");
+        assert_eq!(quiet.hud_list(&HudMasks::default()), [0, 2, 3, 4], "every status listed, the change rule unarmed");
+        // The points objective (group+0x48) never.
+        let def = GroupDef { point_requirement: Some(10), objectives: vec![Some(obj("p", 0, &[ON_TICK], answer(false), None))] };
+        let pointed = Group::with_flow(0, &def, &points_objective(), [0, 1]).unwrap();
+        assert_eq!((pointed.len(), pointed.hud_list(&film)), (2, vec![0]));
+    }
+
+    /// The HUD's countdown (+0x4fc: 60 at a change, 0x82c75d30 from every per-frame update 0x82c6f998): the lessons'
+    /// rule keeps the unfinished objectives out for 60 updates after a change, then lists them again.
+    #[test]
+    fn a_change_holds_the_lesson_list_for_60_updates() {
+        let lesson = HudMasks { listed: 0x0E, changed: 0x0E, all: false };
+        let defs: Vec<ObjectiveDef> = ["a", "b"].iter().map(|k| obj(k, 0, &[ON_TICK], answer(false), None)).collect();
+        let mut g = flowed([0, 1], defs);
+        for _ in 0..59 {
+            g.tick(&mut NoSkater);
+        }
+        assert!(g.hud_list(&lesson).is_empty(), "59 updates after the activation");
+        g.tick(&mut NoSkater);
+        assert_eq!(g.hud_list(&lesson), [0, 1], "the 60th update ends it");
+        g.set_status(1, COMPLETE);
+        assert_eq!(g.hud_list(&lesson), [1], "a completion: the finished one alone again");
     }
 
     /// The global points objective as the disc has it (challengebanks `global_points_objective`, triggers bytes 1 and 4,

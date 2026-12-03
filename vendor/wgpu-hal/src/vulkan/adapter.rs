@@ -887,14 +887,15 @@ impl PhysicalDeviceFeatures {
             F::VULKAN_EXTERNAL_MEMORY_WIN32,
             caps.supports_extension(khr::external_memory_win32::NAME),
         );
-        features.set(
-            F::EXPERIMENTAL_MESH_SHADER,
-            caps.supports_extension(ext::mesh_shader::NAME),
-        );
+        // ENGINE PATCH (S3R 12-02): opening the device turns meshShader and taskShader on together, so the feature
+        // is offered only when the driver has both. Upstream offers it for the extension alone, and Bevy asks for
+        // every offered feature: an AMD Radeon 680M (driver 23.20, taskShader = false) failed vkCreateDevice at start.
         if let Some(ref mesh_shader) = self.mesh_shader {
+            let both = mesh_shader.mesh_shader != 0 && mesh_shader.task_shader != 0;
+            features.set(F::EXPERIMENTAL_MESH_SHADER, both);
             features.set(
                 F::EXPERIMENTAL_MESH_SHADER_MULTIVIEW,
-                mesh_shader.multiview_mesh_shader != 0,
+                both && mesh_shader.multiview_mesh_shader != 0,
             );
         }
         (features, dl_flags)

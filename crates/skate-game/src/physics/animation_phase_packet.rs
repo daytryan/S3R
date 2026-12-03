@@ -71,6 +71,9 @@ pub(crate) struct AnimationPhaseOutput {
     mirrored: u8,
     weight_forwards: u8,
     flags: u32,
+    /// Packet 10688 / 10689 (0x825937EC): a record sent this tick, a brain.
+    use_external: u8,
+    controller: u8,
     // Actor825938FC/393C consumes these request bits after publication.
 }
 impl AnimationPhaseOutput {
@@ -115,6 +118,8 @@ impl AnimationPhaseOutput {
             mirrored: 0,
             weight_forwards: 0,
             flags: 0,
+            use_external: 0,
+            controller: 0,
         }
     }
     pub(super) fn publish(
@@ -155,6 +160,19 @@ impl AnimationPhaseOutput {
             flag_10371: u8::from(pose.riding_switch),
         };
     }
+    /// 0x825937EC: the controller's record to packet 10512 (0x82592810: its vectors and high seven flag bits), actor
+    /// bit 27 to 10688, a brain to 10689. Only a Skate 3 leader's controls carry either.
+    pub(super) fn publish_controller(
+        &mut self,
+        record: Option<&ExternalPhysicsInput>,
+        controller: bool,
+    ) {
+        if let Some(record) = record {
+            self.external.copy_from(record);
+        }
+        self.use_external = u8::from(record.is_some());
+        self.controller = u8::from(controller);
+    }
     ///Actor825926F8 reply ->10704/10768/10784, then82DB5BE0 maps physical input.
     pub(super) fn publish_external_reset(
         &mut self,
@@ -174,8 +192,8 @@ impl AnimationPhaseOutput {
             flag_10370: self.mirrored,
             flag_10373: self.weight_forwards,
             suppress_transition_10376: u8::from(r.actor_flag_1908_bit2),
-            use_external_physics_10688: 0,
-            external_physics_flag_10689: 0,
+            use_external_physics_10688: self.use_external,
+            external_physics_flag_10689: self.controller,
             flag_10786: u8::from(r.prevent_manual_respawn),
             flag_10787: r.ignore_respawn_reset_button,
             force_braking_10796: u8::from(r.force_braking),
@@ -190,5 +208,29 @@ impl AnimationPhaseOutput {
             state_variant_10928: r.requested_physics_mode,
             flags_10932: self.flags,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P10r-105 (0x825937EC): a Skate 3 leader's controller record reaches packet 10512 (its vectors and high seven
+    /// flag bits) with 10688 and 10689 set; the player's (no record, no brain) stays empty with both clear.
+    #[test]
+    fn the_controller_record_reaches_the_packet_for_a_leader_only() {
+        let empty = ExternalPhysicsInput { vectors: [[0; 4]; 10], flags: 0 };
+        let mut player = AnimationPhaseOutput::new();
+        player.publish_controller(None, false);
+        let p = player.packet();
+        assert_eq!((p.use_external_physics_10688, p.external_physics_flag_10689), (0, 0));
+        assert_eq!(*p.external_physics_10512, empty);
+        let record = ExternalPhysicsInput { vectors: [[7; 4]; 10], flags: 0xF000_1234 };
+        let mut leader = AnimationPhaseOutput::new();
+        leader.publish_controller(Some(&record), true);
+        let p = leader.packet();
+        assert_eq!((p.use_external_physics_10688, p.external_physics_flag_10689), (1, 1));
+        assert_eq!(p.external_physics_10512.vectors, record.vectors);
+        assert_eq!(p.external_physics_10512.flags, 0xF000_0000, "only the high seven bits");
     }
 }

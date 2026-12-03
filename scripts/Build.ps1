@@ -7,7 +7,9 @@ Push-Location $ProjectRoot
 try {
     if (-not $StageOnly) {
         $profileArguments = if ($Fast) { @('--release', '--no-default-features') } else { @() }
-        & cargo build -p skate-game -p skate-steam-relay --locked --target-dir $TargetDirectory @profileArguments
+        # Only the two programs staged below: the package's other programs aren't needed here, and skate3-audio-check
+        # has not compiled since before build 12 (its player_audio module needs the whole game's modules).
+        & cargo build -p skate-game -p skate-steam-relay --bin skate3rust --bin skate-steam-relay --locked --target-dir $TargetDirectory @profileArguments
         if ($LASTEXITCODE -ne 0) { throw 'Build failed; see the compiler output above.' }
     }
     $debugDirectory = Join-Path $TargetDirectory $(if ($Fast) { 'release' } else { 'debug' })

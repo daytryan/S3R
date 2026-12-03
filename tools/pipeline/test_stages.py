@@ -49,13 +49,8 @@ class Table(unittest.TestCase):
 
 
     def test_part2_constants_agree(self):
-        maps = [m[0] for m in stages.MOD_MAPS]
-        self.assertEqual(len(maps), len(set(maps)))
-        self.assertEqual(len(maps), 6)
-        for name, pres, sim, downscale, loc, spawn in stages.MOD_MAPS:
-            self.assertTrue(pres.startswith('DIST_') and downscale in (1, 2), name)
-            self.assertTrue(loc == '-' or loc.endswith('_Sim.loc'), name)
-            self.assertTrue(spawn is None or loc != '-', name)  # '-' has no locators to spawn at
+        self.assertEqual(stages.SKATE2_PARKS, ('Skate_2_Maloof',))  # New San Van: the Skate 2 disc; Maloof: its pack
+        maps = ['New_San_Vanelona', *stages.SKATE2_PARKS]
         self.assertEqual(len(stages.LOCATION_PHOTOS), 39)
         self.assertEqual(len(set(stages.LOCATION_PHOTOS)), 39)
         # every map a stage claims under maps/ is converted by that stage: no stray names
@@ -211,21 +206,64 @@ class Part3(unittest.TestCase):
             with self.subTest(name):
                 self.check_argv(self.run_stage(name))
 
-    def test_skate1_map_points_convert_ps3_at_the_archive_pst(self):
-        # the converter reads <--pres>/<district>_Pres.pst; it must be the path the Skate1Map archive really holds
+    def test_skate1_map_reads_only_the_disc(self):
+        # User 11-03: the Skate 1 map comes from the Skate 1 disc, never the Skate1Map mod: convert_s1.py on the extracted
+        # disc, its load check under the 4.5 GB reserve, then the teleports from the disc's own BAM.loc
         from unittest import mock
-        from tools.owned_game import big
-        archive = mock.Mock(entries=[])
-        with mock.patch.object(big, 'BigArchive', return_value=archive), \
-                mock.patch.object(stages, 'catalog_map'):
+        skate1 = next(s for s in stages.STAGES if s.name == 'skate1-map')
+        self.assertEqual(skate1.inputs, ('s1-disc',))
+        self.assertFalse([s.name for s in stages.STAGES if 'mod-skate1map' in s.inputs])
+        with mock.patch.object(stages, 'catalog_map'):
             ctx = self.run_stage('skate1-map')
-        args = next(a for _, rel, a in ctx.calls if rel.endswith('convert_ps3.py'))
-        rels = [rel for _, rel, _ in ctx.calls]  # the load check holds its 4.5 GB peak back from new stages
-        self.assertEqual((ctx.calls[rels.index('reserve')][2], ctx.calls[rels.index('reserve') + 1][2][-1]), (['4.5'], '--check'))
-        pres = Path(args[args.index('--pres') + 1])
-        extracted = ctx.work/'skate1map'
-        self.assertEqual((pres/f'{pres.name}_Pres.pst').relative_to(extracted).as_posix(),
-                         'data/content/world/stream/DIST_SanVanelona/DIST_SanVanelona_Pres.pst')
+        calls = [(rel, args) for _, rel, args in ctx.calls]
+        convert = [args for rel, args in calls if rel.endswith('convert_s1.py')]
+        disc = ctx.disc('s1-disc')
+        self.assertEqual(len(convert), 2)
+        self.assertEqual(convert[0][convert[0].index('--disc') + 1], str(disc))
+        self.assertEqual(convert[1][-1], '--check')
+        rels = [rel for rel, _ in calls]
+        self.assertEqual(calls[rels.index('reserve')][1], ['4.5'])
+        teleports = next(args for rel, args in calls if rel.endswith('add_teleports.py'))
+        self.assertEqual(teleports[1:], ['Skate_1_San_Vanelona', str(disc/'data/content/world/stream/BAM.loc'),
+                                         stages.SKATE1_SPAWN])
+        self.assertFalse([rel for rel, _ in calls if rel.endswith('convert_ps3.py')])
+
+    def test_no_stage_reads_the_rpcs3_mod(self):
+        # User 11-04: drop the RPCS3 New San Van mod. Its four online parks are Skate 1 spots the Skate 1 map has (Rob's
+        # Warehouse aside) and the game draws its own PlayStation buttons, so neither the parks nor pad-glyphs remain.
+        from tools.pipeline import sources
+        self.assertFalse([s.name for s in stages.STAGES if 'mod-newsanvan' in s.inputs])
+        self.assertNotIn('pad-glyphs', [s.name for s in stages.STAGES])
+        self.assertNotIn('mod-newsanvan', [i[0] for i in sources.ITEMS])
+
+    def test_skate2_city_and_maloof_come_from_skate2_itself(self):
+        # User 11-04: New San Vanelona from the Skate 2 disc (its BAM district plus the two mission streams the mod's copy
+        # carried), Maloof from the Skate 2 Maloof pack.
+        from unittest import mock
+        inputs = {s.name: s.inputs for s in stages.STAGES}
+        self.assertEqual(inputs['mod-maps'], ('s2-disc',))
+        self.assertEqual(inputs['skate2-parks'], ('s2-dlc-maloof',))
+        with mock.patch.object(stages, 'catalog_map'):
+            city = self.run_stage('mod-maps')
+            parks = self.run_stage('skate2-parks')
+        calls = [(rel, args) for _, rel, args in city.calls]
+        convert = [args for rel, args in calls if rel.endswith('convert_s2.py')]
+        disc = city.disc('s2-disc')
+        self.assertEqual((len(convert), convert[1][-1]), (2, '--check'))
+        arg = lambda flag, args=convert[0]: [args[i + 1] for i, a in enumerate(args) if a == flag]
+        self.assertEqual((arg('--big'), arg('--district'), arg('--missions'), arg('--mission'), arg('--lightmap-downscale')),
+                         ([str(disc/'data/content/worldbam.big')], ['BAM'], [str(disc/'data/content/missions.big')],
+                          ['GVR', 'TrainingFacilityExteriorNew_10'], ['2']))
+        rels = [rel for rel, _ in calls]
+        self.assertEqual(calls[rels.index('reserve')][1], ['5.5'])
+        teleports = next(args for rel, args in calls if rel.endswith('add_teleports.py'))
+        self.assertEqual(teleports[1:], ['New_San_Vanelona', arg('--locators')[0], 'A_StartWaterFront_SeaWall'])
+        self.assertFalse([rel for rel, _ in calls if rel.endswith('convert_ps3.py')])
+        calls = [(rel, args) for _, rel, args in parks.calls]
+        maloof = [args for rel, args in calls if rel.endswith('convert_s2.py')]
+        self.assertEqual((len(maloof), arg('--big', maloof[0]), arg('--district', maloof[0]), arg('--name', maloof[0])),
+                         (2, [str(parks.package('s2-dlc-maloof')/stages.S2_MALOOF_BIG)], ['DLC_MaloofMoneyCup'], ['Skate_2_Maloof']))
+        self.assertFalse([rel for rel, _ in calls if rel.endswith('convert_ps3.py')])
 
     def test_weather_audio_installs_every_file_its_manifest_names(self):
         import json
@@ -479,21 +517,6 @@ class Part3(unittest.TestCase):
         for node in ast.walk(ast.parse(Path(stages.__file__).read_text(encoding='utf-8'))):
             self.assertFalse(isinstance(node, ast.Attribute) and node.attr == 'exit', 'in-process code raises, never exits')
             self.assertFalse(isinstance(node, ast.Name) and node.id == 'SystemExit', 'in-process code raises, never exits')
-
-
-class PadGlyphs(unittest.TestCase):
-    MOD = Path(os.environ.get('SKATE_SOURCES') or 'unset', '07 - RPCS3 New San Van Mod (Skate 2 maps for Skate 3 PS3)')
-
-    def test_the_ps3_glyphs_install_under_their_xbox_names(self):
-        if not (self.MOD/stages.PAD_GLYPHS_BIG).is_file():
-            self.skipTest('the New San Van mod is not here')
-        from types import SimpleNamespace
-        with tempfile.TemporaryDirectory() as tmp:
-            stages.pad_glyphs(SimpleNamespace(item=lambda _: self.MOD, install=Path(tmp)))
-            out = Path(tmp)/'assets/private/pad-glyphs'
-            names = {p.stem for p in out.glob('*.png')}
-            self.assertTrue({'A', 'B', 'X', 'Y', 'Start', 'Back', 'DPad_Up', 'Stick_Left'} <= names, names)
-            self.assertTrue((out/'A.png').read_bytes().startswith(b'\x89PNG'))
 
 
 class StoryModeSwitch(unittest.TestCase):

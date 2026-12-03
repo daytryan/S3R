@@ -1,8 +1,7 @@
 # Source files guide
 
-Skate 3 Remaster ships no game data. The launcher builds the game from your own copies of the Skate games, their
-downloadable content and three community mods. This page explains, item by item, what each one is and where it comes
-from. The launcher's Source files page links to the matching section here ("How do I get this?").
+Skate 3 Remaster ships no game data. The launcher builds the game from your own copies of the Skate games and their
+downloadable content. This page explains, item by item, what each one is and where it comes from. The launcher's Source files page links to the matching section here ("How do I get this?").
 
 Use only copies you own: discs you bought and content your Xbox Live account bought or downloaded. This project
 doesn't provide download links for game files.
@@ -10,11 +9,11 @@ doesn't provide download links for game files.
 ## How the launcher finds your files
 
 - Put everything in one folder, for example `Skate Source Files`. Subfolders are fine. The suggested layout numbers
-  them `01` to `09`, as in each section below, but any layout works: the launcher identifies each file by what's inside
+  them `01` to `06`, as in each section below, but any layout works: the launcher identifies each file by what's inside
   it, not by its name or folder.
 - Discs must be ISO images (`.iso`, plain or XGD). An extracted disc folder, a Games on Demand copy, a split ISO or a
   `default.xex` on its own is not accepted and shows as Missing. Downloadable content and title updates are Xbox 360
-  content packages (no file extension, a name like `5841122D...`). Mods are folders.
+  content packages (no file extension, a name like `5841122D...`).
 - Files that OneDrive or Dropbox keep only online show as Missing. Right-click the folder and choose **Always keep on
   this device** first.
 - Before the first build the launcher checks every file in full. A file that doesn't match what the build expects
@@ -104,14 +103,14 @@ Skate 3 downloadable content. A small unlock package (about 120 KB). Found under
 <a id="s2-disc"></a>
 ## Skate 2 disc (04)
 
-The Skate 2 game disc, European release, as one ISO image. The Skate 2 career, tutorial, clothing and online modes
-come from it (its maps come from the New San Van mod below). A disc from another region, such as the US disc, shows
-as Not usable: "a different region or revision".
+The Skate 2 game disc, European release, as one ISO image. The New San Vanelona map and the Skate 2 career, tutorial,
+clothing and online modes come from it. A disc from another region, such as the US disc, shows as Not usable: "a
+different region or revision".
 
 <a id="s2-dlc-maloof"></a>
 ## Skate 2 Maloof Money Cup Pack (05)
 
-Skate 2 downloadable content (`Content\0000000000000000\4541087F\00000002\`).
+Skate 2 downloadable content (`Content\0000000000000000\4541087F\00000002\`). The Skate 2 Maloof park comes from it.
 
 <a id="s2-dlc-filmer"></a>
 ## Skate 2 Filmer Pack (05)
@@ -126,22 +125,5 @@ Skate 2 downloadable content (`Content\0000000000000000\4541087F\00000002\`). A 
 <a id="s1-disc"></a>
 ## Skate disc (06)
 
-The first Skate game ("Skate."), European release, as one ISO image. The Skate 1 challenges, clothing and HUD come from
-it. A disc from another region, such as the US disc, shows as Not usable: "a different region or revision".
-
-<a id="mod-newsanvan"></a>
-## RPCS3 New San Van mod (07)
-
-A community mod for the PlayStation 3 version of Skate 3, as its release folder. It contains the New San Vanelona and
-Skate 2 park streams the build converts into maps. The launcher finds it by
-`PS3_GAME/USRDIR/data/content/world/stream/DIST_Factory_Proxy/cPres_Global.psf` (about 55 MB; the whole mod is about
-2 GB). Keep the folder as it was released: the build checks every file in it. The release the build expects has
-2,510 files, 2,198,703,124 bytes in all: 2,504 under `PS3_GAME/USRDIR` and 6 under `dev_hdd0/game`.
-
-<a id="mod-skate1map"></a>
-## Skate1Map mod (08)
-
-A community mod that brings Skate 1's San Vanelona to the PlayStation 3 version of Skate 3. The launcher finds it by
-`CUSTOMM000000000/custom_00000000.big.edat` (about 3.2 GB). Keep the folder as it was released. The release the
-build expects has two files: that one (3,457,139,328 bytes) and `README.txt` (248 bytes), which must be there
-unchanged too.
+The first Skate game ("Skate."), European release, as one ISO image. The Skate 1 map, challenges, clothing and HUD come
+from it. A disc from another region, such as the US disc, shows as Not usable: "a different region or revision".

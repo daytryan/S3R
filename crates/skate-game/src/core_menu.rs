@@ -72,6 +72,8 @@ pub(crate) enum Action {
     TeamManagement,
     /// Not retail (user 10-16): the online Create tab's Edit Skater, the CAS with the session running on underneath.
     EditSkater,
+    /// Not retail (user 11-04): the Custom Models menu, online too.
+    CustomModels,
     /// Learn > On Screen Help: toggle the Trick Analyzer (choice 0) or the Manual Meter (1), crate::hud_meters.
     OnScreenHelp,
     /// The host's End Own the Spot Session (crate::skate3_ots).
@@ -126,12 +128,12 @@ pub(crate) struct OnlineMenu {
 
 /// Not retail (user 10-16: retail made you leave the session to edit your skater). Edit Skater online is greyed while
 /// a match is under way (the skater is held still while editing, so it would sit out the run) and while a custom
-/// model is worn (the CAS edits the stock skater, and a swapped model can't change online).
+/// model is worn (the CAS edits the stock skater; Custom Models puts it back on, online too since 11-04).
 pub(crate) fn edit_blocked(match_active: bool, custom_model: bool) -> Option<&'static str> {
     if match_active {
         Some("#Edit your skater between challenges")
     } else if custom_model {
-        Some("#Switch back to your own skater to edit it (custom models can't be changed online)")
+        Some("#Switch back to your own skater in Custom Models to edit it")
     } else {
         None
     }
@@ -218,6 +220,8 @@ pub(crate) struct Crossbar {
     last: Option<(String, (usize, usize))>,
     /// What each page's GetProgressionData answers (the career's, else the welcome panel).
     progression: [f64; 6],
+    /// SI9: what the booted movie's constructor read (its progression panel); another value loads it again.
+    booted_with: [f64; 6],
 }
 
 impl Crossbar {
@@ -466,26 +470,33 @@ fn with_unlocks(mut categories: Vec<Category<Action>>, everything: Option<bool>)
     categories
 }
 
-/// Story mode Task 35 (not tested in play): with the Skate 3 career on (`career`: its mode, and whether a challenge or
-/// lesson runs), Single Player's Free Play row (item 27) is live, and absent in a challenge or lesson. In Free Play the
-/// tab trades it for Resume Career (item 32), drops My Career Team, Skate Feed and Party Play, and Multiplayer goes,
-/// under Free Play's title. shortcut: Go Skate! keeps the skater and the default settings (no spawnskater screen yet,
-/// Task 36); add the screen when the skater swap lands.
+/// Story mode Tasks 35-36 (not tested in play): with the Skate 3 career on (`career`: its mode, and whether a challenge
+/// or lesson runs), Single Player's Free Play row (item 27) is live, and absent in a challenge or lesson. In Free Play
+/// (crossbar 0, rows 0x82205FE0) the tab is Challenge Map, Resume Career (item 32), Free Play (item 28, "Change skater
+/// and options": the same SpawnSkater list), Call Skater (37), Skate Profile (10); My Career Team, Skate Feed and Party
+/// Play go, and so does Multiplayer, under Free Play's title.
 fn with_free_play(mut categories: Vec<Category<Action>>, career: Option<(GameMode, bool)>) -> (Vec<Category<Action>>, &'static str) {
     let Some((mode, busy)) = career else { return (categories, MAIN_TITLE) };
     let free = mode == GameMode::ProfileFreeSkate;
     if let Some(main) = categories.iter_mut().find(|c| c.name == "ID_CROSSBAR_SINGLE_PLAYER") {
-        if let Some(at) = main.items.iter().position(|i| i.name == "ID_CROSSBAR_SOLO_FREESKATE") {
-            if free {
-                main.items[at] = item("ID_CROSSBAR_RESUME_CAREER", "resumecareer", "#", Action::ResumeCareer);
-            } else if busy {
+        if free {
+            let row = |name: &str| main.items.iter().find(|i| i.name == name).cloned();
+            let maps = main.items.iter().filter(|i| matches!(i.action, Action::ChallengeMap | Action::Teleport | Action::LoadMap)).cloned();
+            let rows: Vec<Item<Action>> = maps
+                .chain([
+                    item("ID_CROSSBAR_RESUME_CAREER", "resumecareer", "ID_CROSSBAR_RESUME_CAREER_HELPER_TEXT", Action::ResumeCareer),
+                    item("ID_CROSSBAR_SOLO_FREESKATE", "solofreesakte", "ID_CROSSBAR_SOLO_FREESKATE_OPTIONS_HELPER_TEXT", Action::FreePlay),
+                ])
+                .chain(row("ID_CROSSBAR_SKATE_WITH"))
+                .chain(row("ID_CROSSBAR_PROFILE_CAREER"))
+                .collect();
+            main.items = rows;
+        } else if let Some(at) = main.items.iter().position(|i| i.name == "ID_CROSSBAR_SOLO_FREESKATE") {
+            if busy {
                 main.items.remove(at);
             } else {
                 main.items[at] = item("ID_CROSSBAR_SOLO_FREESKATE", "solofreesakte", "ID_CROSSBAR_SOLO_FREESKATE_HELPER_TEXT", Action::FreePlay);
             }
-        }
-        if free {
-            main.items.retain(|i| !matches!(i.name.as_str(), "ID_CROSSBAR_MY_CAREER_TEAM" | "ID_CROSSBAR_SKATE_FEED" | PARTY_PLAY_ROW));
         }
     }
     if free {
@@ -693,11 +704,18 @@ pub(crate) fn online_categories(menu: &OnlineMenu, online_map: bool) -> (Vec<Cat
         None => item("#Edit Skater", "mycareerteam", "#Edit your skater; the others see it once you save", Action::EditSkater),
         Some(why) => off("#Edit Skater", "mycareerteam", why),
     };
+    // Extra: Custom Models works online (user 11-04); as Edit Skater, not while a match is under way.
+    let models = if menu.active {
+        off("#Custom Models", "profile", "#Change models between challenges")
+    } else {
+        item("#Custom Models", "profile", "#Swap in imported character models", Action::CustomModels)
+    };
     match menu.challenge {
         // Not retail (user 10-25: Edit Skater went missing in challenge lobbies): retail's three tabs and a Create tab
-        // with Edit Skater alone, as in freeskate.
+        // with Edit Skater and Custom Models, as in freeskate (audit 11-07: Edit Skater's greyed help sends a player
+        // wearing a model there).
         Some(team) => (
-            vec![multiplayer, Category { name: "ID_CROSSBAR_CREATE".into(), icon: "create", items: vec![edit] }, learn, options],
+            vec![multiplayer, Category { name: "ID_CROSSBAR_CREATE".into(), icon: "create", items: vec![edit, models] }, learn, options],
             if team { "ID_CROSSBAR_ONLINE_TEAM_CHALLENGE_MODE_TITLE" } else { "ID_CROSSBAR_ONLINE_CHALLENGE_MODE_TITLE" },
         ),
         None => (
@@ -713,11 +731,10 @@ pub(crate) fn online_categories(menu: &OnlineMenu, online_map: bool) -> (Vec<Cat
                     icon: "create",
                     // Retail's row is Replay Editor (0x83027558; audit 10-27 7b) over its online state 20, view and photo
                     // only; ours opens the whole editor (user 10-27), the session running on underneath (research Q7).
-                    // Extra, greyed: a swapped model would desync what other players see.
                     items: vec![
                         item("ID_START_HUB_SKATE_REPLAY_EDITOR", "replay", "ID_CROSSBAR_REPLAY_EDITOR_HELPER_TEXT", Action::Replay),
                         edit,
-                        off("#Custom Models", "profile", "#Custom models can't be changed in an online session"),
+                        models,
                     ],
                 },
                 learn,
@@ -821,6 +838,8 @@ fn settings_categories(menu: &Menu) -> Vec<Category<Action>> {
         page("Gameplay", "singleplayer", difficulty.into_iter().chain([
             set("HUD", "players", "Show or hide the on-screen display", Setting::Hud),
             set("HUD Style", "freeskate", "One game's HUD at a time: the map's own, or Skate 3's, 2's or 1's everywhere", Setting::HudStyle),
+            // Retail Game Settings > Minimap (ID_GAMESETTINGS_MINIMAP_TOGGLE): ignored in the career, off in Party Play (0x82665278).
+            set("Minimap", "map", "Skate 3's minimap outside the career; the career always shows it, Party Play never", Setting::Minimap),
             // Retail Units (ID_GAMESETTINGS_UNITS_TOGGLE): Skate 1 shows it on Settings > Display; Skate 2 and 3 have
             // the option but no page lists it. No retail help line.
             set("Units", "map", "Distances and speeds on the HUD: metres and Km/h, or feet and MPH", Setting::Units),
@@ -831,7 +850,7 @@ fn settings_categories(menu: &Menu) -> Vec<Category<Action>> {
             // Moved from Graphics for its Preset row.
             item("ID_GAMESETTINGS_VIDEO_CALIBRATION", "view", "#Contrast and brightness test screens for your display", Action::Retail(crate::retail_ui::Panel::VideoCalibration)),
         ]).chain([physics]).chain([
-            // Not retail (user 11-02): the page's ninth row, so it scrolls (as Video's).
+            // Not retail (user 11-02): the page's last row, so it scrolls (as Video's).
             set("Skip Intro", "start", "Start straight into the game: no legal screen, EA logo or Press Start. Applies when the game restarts", Setting::SkipIntro),
         ]).collect()),
         page("Controls", "options", vec![
@@ -1221,6 +1240,19 @@ const MANIFEST: &str = "runtime/core_menu.json";
 fn root(asset_root: &std::path::Path) -> PathBuf {
     std::env::var_os("SKATE_CORE_MENU_ROOT").map(PathBuf::from).unwrap_or_else(|| asset_root.join("private/core-menu"))
 }
+/// The core menu's manifest under `root` (the startup prefetch's, else read now), checked.
+fn read_manifest(root: &std::path::Path) -> Result<serde_json::Value, String> {
+    let source: serde_json::Value = match crate::apt_canvas::prefetched_json(&root.join(MANIFEST)) {
+        Some(json) => json,
+        None => serde_json::from_slice(&std::fs::read(root.join(MANIFEST)).map_err(|e| format!("{}: {e}", root.display()))?)
+            .map_err(|e| e.to_string())?,
+    };
+    if source["format"] != "skate3-core-menu" || source["version"] != 1 {
+        return Err("Unsupported core menu manifest".into());
+    }
+    Ok(source)
+}
+
 /// What setup reads, for the startup prefetch (apt_canvas::prefetch).
 pub(crate) fn manifest(asset_root: &std::path::Path) -> PathBuf {
     root(asset_root).join(MANIFEST)
@@ -1243,16 +1275,7 @@ fn setup(
     let root = root(&config.asset_root);
     let mut canvas = Canvas::new(&mut commands, &mut images, &mut composites, &window, root.clone(), LAYER, -2);
     let result = (|| -> Result<(Runtime<Action>, Handle<Image>), String> {
-        let source: serde_json::Value = match crate::apt_canvas::prefetched_json(&root.join(MANIFEST)) {
-            Some(json) => json,
-            None => serde_json::from_slice(
-                &std::fs::read(root.join(MANIFEST)).map_err(|e| format!("{}: {e}", root.display()))?,
-            )
-            .map_err(|e| e.to_string())?,
-        };
-        if source["format"] != "skate3-core-menu" || source["version"] != 1 {
-            return Err("Unsupported core menu manifest".into());
-        }
+        let source = read_manifest(&root)?;
         // Execute the movie once now, so a defective install falls back before anyone presses Start; each page is a
         // copy of this load.
         let booted = Runtime::load(&source, crate::core_menu_runtime::boot_probe(Action::Resume), String::new())?;
@@ -1260,11 +1283,13 @@ fn setup(
             canvas.preload(&mut images, &path, size)?;
         }
         let backdrop = &source["backdrop"];
-        let vignette = canvas.preload(
-            &mut images,
+        // Shown by a native image node (the dimmer), so in the sRGB format whatever the canvas's (APT-GAMMA).
+        let vignette = images.add(crate::apt_canvas::load_image(
+            &root,
             backdrop["rgba"].as_str().ok_or("Core menu backdrop missing")?,
             [backdrop["width"].as_u64().unwrap_or(0) as u32, backdrop["height"].as_u64().unwrap_or(0) as u32],
-        )?;
+            bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+        )?);
         Ok((booted, vignette))
     })();
     let (booted, vignette) = match result {
@@ -1342,6 +1367,7 @@ fn setup(
         sounds: Vec::new(),
         last: None,
         progression: crate::core_menu_runtime::NO_PROGRESSION,
+        booted_with: crate::core_menu_runtime::NO_PROGRESSION,
     });
     info!("Original Start menu loaded from {}", root.display());
 }
@@ -1506,10 +1532,10 @@ pub(crate) fn interact(
         Res<crate::match_core::Match>,
         Option<ResMut<crate::skate3_ots::EndSession>>,
     ),
-    (mut travel, mut customiser, custom_models, mods, transition, mut net): (
+    (mut travel, mut customiser, mut custom_models, mods, transition, mut net): (
         ResMut<crate::teleport_menu::Travel>,
         ResMut<crate::customiser::Customiser>,
-        Res<crate::custom_models::CustomModels>,
+        ResMut<crate::custom_models::CustomModels>,
         Res<crate::modding::ModMenu>,
         Res<crate::map_transition::MapTransition>,
         ResMut<crate::multiplayer::Multiplayer>,
@@ -1543,11 +1569,7 @@ pub(crate) fn interact(
     (mut spectate, mut marker): (ResMut<crate::match_core::Spectate>, Option<ResMut<crate::session_marker::SessionMarker>>),
     mut intro_nav: Local<Option<Key>>,
     mut career: Option<ResMut<crate::skate3_career::glue::Career>>,
-    (mut game_mode, mut free_play, mut cheats): (
-        Option<ResMut<GameMode>>,
-        Option<ResMut<crate::skate3_career::freeplay::FreePlay>>,
-        Option<ResMut<crate::skate3_career::cheats::Cheats>>,
-    ),
+    (game_mode, mut free_play): (Option<Res<GameMode>>, Option<ResMut<crate::skate3_career::freeplay::FreePlay>>),
 ) {
     let in_lesson = lesson.as_ref().is_some_and(|l| l.active);
     let tutorial_available = tutorial.as_ref().is_some_and(|t| t.available);
@@ -1571,6 +1593,17 @@ pub(crate) fn interact(
         .as_ref()
         .and_then(|c| c.state.as_ref())
         .map_or(crate::core_menu_runtime::NO_PROGRESSION, crate::skate3_career::screens::progression_data);
+    // SI9: core_menu's constructor reads GetProgressionData once, into its progression panel, and retail loads the Start
+    // menu fresh on each open: a changed progression loads the movie again, on the worker, for the next page.
+    if crossbar.progression != crossbar.booted_with {
+        let (root, progression) = (crossbar.canvas.root().to_owned(), crossbar.progression);
+        if let Some(booted) = crossbar.booted.as_mut() {
+            booted.reload(move || {
+                Runtime::load_with(&read_manifest(&root)?, crate::core_menu_runtime::boot_probe(Action::Resume), String::new(), progression)
+            });
+        }
+        crossbar.booted_with = progression;
+    }
     for id in crossbar.sounds.drain(..) {
         sounds.write(crate::skate_audio::FrontEndSoundRequest(id));
     }
@@ -1593,7 +1626,21 @@ pub(crate) fn interact(
             return;
         }
         if let Some(spot) = challenge.picked.take() {
-            travel_to_spot(spot, &mut crossbar, &mut menu, &mut travel, &mut skater, &current, None);
+            let id = spot.id.clone();
+            // N7 (review 11-08): a load to a career location is a teleport arrival: its locator becomes the career's place.
+            if travel_to_spot(spot, &mut crossbar, &mut menu, &mut travel, &mut skater, &current, None) == Some(true)
+                && let (Some(career), Some(id)) = (career.as_mut(), id)
+            {
+                crate::skate3_career::glue::locations_pick(career, &id);
+            }
+            return;
+        }
+        // Task 29: a career row's Sign up / Teleport is the career's (it moves the player and starts the row).
+        if let Some(pick) = challenge.picked_career.take() {
+            if let Some(career) = career.as_mut() {
+                career.map_pick = Some(pick);
+            }
+            begin_close(&mut crossbar);
             return;
         }
         // The Challenge Map owns input while open, and the press that closed it.
@@ -1672,7 +1719,8 @@ pub(crate) fn interact(
             let challenge = roster.state.challenge.as_ref().map(|c| c.team);
             let s = &roster.state;
             let can_start = crate::match_core::startable(s, &playable).is_some();
-            let end_ots = crate::skate3_ots::host_can_end(&matched, host);
+            let session_mode = s.game.as_ref().map(|g| g.mode.as_str());
+            let end_ots = crate::skate3_ots::host_can_end(&matched, host) || crate::skate3_ots::observer_can_end(&matched, host, session_mode);
             let lot = s.challenge.as_ref().and_then(|c| c.row.as_ref()).map(|r| r.id.as_str());
             let activities = (lots.as_deref().zip(lot).and_then(|(l, lot)| l.0.get(lot)))
                 .map_or_else(Vec::new, |a| a.iter().map(|(_, title)| format!("#{title}")).collect());
@@ -1689,8 +1737,9 @@ pub(crate) fn interact(
     if crossbar.runtime.is_none() {
         *intro_nav = None;
         let blocked = menu.open || transition.busy() || travel.open || travel.closed_this_frame
-            || customiser.open || custom_models.open || mods.open || tutorial.as_ref().is_some_and(|t| t.busy)
-            || start_blocked_by_mode(matched.pause_blocked(), net.active());
+            || customiser.in_room() || custom_models.open || mods.open || tutorial.as_ref().is_some_and(|t| t.busy)
+            || start_blocked_by_mode(matched.pause_blocked(), net.active())
+            || crate::skate3_career::glue::start_blocked(career.as_deref());
         if !(start || players) || blocked {
             return;
         }
@@ -1888,19 +1937,12 @@ pub(crate) fn interact(
                 begin_close(&mut crossbar);
                 return;
             }
-            Ok(Some(Outcome::Activate(Action::FreePlay))) => {
-                if let (Some(mode), Some(fp)) = (game_mode.as_mut(), free_play.as_mut()) {
-                    let screen = fp.settings;
-                    **mode = crate::skate3_career::freeplay::go_skate(fp, &screen, "", true).mode;
-                }
-                begin_close(&mut crossbar);
-                return;
-            }
-            Ok(Some(Outcome::Activate(Action::ResumeCareer))) => {
-                if let (Some(mode), Some(fp)) = (game_mode.as_mut(), free_play.as_mut()) {
-                    let mut none = crate::skate3_career::cheats::Cheats::default();
-                    let cheats = cheats.as_deref_mut().unwrap_or(&mut none);
-                    **mode = crate::skate3_career::freeplay::resume_career(fp, cheats).mode;
+            // Items 27 / 28 (0x8261C48C): the crossbar closes and the SpawnSkater list opens in mode 200; Item 32
+            // (0x8261C6DC): Resume Career. skate3_career::freeplay::run does both.
+            Ok(Some(Outcome::Activate(action @ (Action::FreePlay | Action::ResumeCareer)))) => {
+                if let Some(fp) = free_play.as_mut() {
+                    use crate::skate3_career::freeplay::Request;
+                    fp.request = Some(if action == Action::FreePlay { Request::Open } else { Request::Resume });
                 }
                 begin_close(&mut crossbar);
                 return;
@@ -2001,6 +2043,18 @@ pub(crate) fn interact(
                 }
                 return;
             }
+            // User 11-04: Custom Models online opens as Edit Skater does (the crossbar closes, the skater stands still).
+            Ok(Some(Outcome::Activate(Action::CustomModels))) => {
+                if net.active() && matched.phase == crate::match_core::Phase::Idle {
+                    let here = skater.animated_skeleton.roots.animation_to_world;
+                    if let Err(error) = skater.travel_to_as(here, false) {
+                        warn!("Custom Models: the skater could not stop ({error})");
+                    }
+                    begin_close(&mut crossbar);
+                    crate::custom_models::open_menu(&mut custom_models, &mut customiser);
+                }
+                return;
+            }
             // 0x8261c57c: push the setup (FE slot 31) over the crossbar.
             Ok(Some(Outcome::Activate(Action::PartyPlay))) => {
                 party.open_setup = true;
@@ -2060,7 +2114,19 @@ pub(crate) fn interact(
                 return;
             }
             Ok(Some(Outcome::Activate(Action::ChallengeMap))) => {
-                if let Some(Err(error)) = challenge.as_mut().map(|c| c.open(&menu.map_labels())) {
+                // Task 29: the career's map has its Challenges / Completed tabs before Locations.
+                let tabs = career
+                    .as_ref()
+                    .filter(|c| c.runs())
+                    .and_then(|c| c.state.as_ref().map(|s| crate::skate3_career::map::tabs(&s.data, &s.rules, &|r| c.built.hides(&s.data, r))));
+                // The career and its Free Play list only the places they have unlocked (minors, 11-08).
+                let mode = game_mode.as_deref().copied().unwrap_or_default();
+                let hidden = career.as_ref().and_then(|c| c.hidden_locations(mode)).unwrap_or_default();
+                let opened = challenge.as_mut().map(|c| match tabs {
+                    Some(tabs) => c.open_career(&menu.map_labels(), tabs, &hidden),
+                    None => c.open(&menu.map_labels(), &hidden),
+                });
+                if let Some(Err(error)) = opened {
                     warn!("Challenge Map: {error}");
                 }
                 return;
@@ -2424,6 +2490,7 @@ mod tests {
             sounds: Vec::new(),
             last: None,
             progression: crate::core_menu_runtime::NO_PROGRESSION,
+            booted_with: crate::core_menu_runtime::NO_PROGRESSION,
         }
     }
     #[test]
@@ -2507,11 +2574,14 @@ mod tests {
         assert_eq!((others[1].items[3].enabled, &others[1].items[3].choices[..]), (true, &["#Sam".to_string(), "#Kai".to_string()][..]));
         assert_eq!(names(&guest[2]), ["ID_START_HUB_SKATE_REPLAY_EDITOR", "#Edit Skater", "#Custom Models"], "the Replay Editor (retail's label), then the extras");
         assert!(guest[2].items[1].enabled && guest[2].items[1].action == Action::EditSkater);
+        // User 11-04: Custom Models opens online too.
+        assert!(guest[2].items[2].enabled && guest[2].items[2].action == Action::CustomModels);
         let (during, _) = online_categories(&OnlineMenu { edit: edit_blocked(true, false), ..menu(false, true, false, None) }, true);
         assert!(!during[2].items[1].enabled, "greyed while a match is under way");
+        let (match_on, _) = online_categories(&OnlineMenu { active: true, ..menu(false, true, false, None) }, true);
+        assert!(!match_on[2].items[2].enabled, "models change between challenges, as Edit Skater does");
         assert!(edit_blocked(false, true).is_some() && edit_blocked(false, false).is_none(), "and while a custom model is worn");
         assert_eq!((guest[2].items[0].enabled, &guest[2].items[0].action), (true, &Action::Replay));
-        assert!(!guest[2].items[2].enabled, "no model swaps in a session");
         assert_eq!(names(&guest[3]), ["ID_START_HUB_TRICK_GUIDE", "ID_CROSSBAR_ON_SCREEN_HELP"]);
         assert_eq!(names(&guest[4]), ["ID_START_HUB_GAME_SETTINGS", "ID_CROSSBAR_MUSIC_PLAYER", "#Sign out of Steam", "#Quit"]);
         let (host, _) = online_categories(&menu(true, true, false, None), true);
@@ -2543,8 +2613,10 @@ mod tests {
         assert_eq!(team_host.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["#Multiplayer", "ID_CROSSBAR_CREATE", "ID_CROSSBAR_LEARN", "ID_CROSSBAR_OPTIONS"]);
         assert_eq!(names(&team_host[0]), ["ID_ONLINE_HUB_START_CHALLENGE", "ID_CROSSBAR_ONLINE_CHALLENGE_MAP", "ID_ONLINE_HUB_PLAYER_LIST",
             "ID_ONLINE_HUB_SWITCH_TEAM", "ID_ONLINE_HUB_HOST_OPTIONS", "ID_CROSSBAR_CONTACTS", "ID_ONLINE_HUB_VIEW_INVITES", "ID_CROSSBAR_QUIT_SESSION"]);
-        assert_eq!(names(&team_host[1]), ["#Edit Skater"]);
+        // Audit 11-07: and Custom Models, where Edit Skater's greyed help sends a player wearing a model.
+        assert_eq!(names(&team_host[1]), ["#Edit Skater", "#Custom Models"]);
         assert!(team_host[1].items[0].enabled && team_host[1].items[0].action == Action::EditSkater);
+        assert!(team_host[1].items[1].enabled && team_host[1].items[1].action == Action::CustomModels);
         let (between, _) = online_categories(&OnlineMenu { edit: edit_blocked(true, false), ..menu(false, false) }, true);
         assert!(!between[1].items[0].enabled, "greyed while a match is under way");
         assert_eq!(names(&team_host[2]), ["ID_START_HUB_TRICK_GUIDE", "ID_CROSSBAR_ON_SCREEN_HELP"]);
@@ -2572,6 +2644,7 @@ mod tests {
         assert_eq!(names(&ots[0]), ["ID_CROSSBAR_OTS_RETURN_TO_LOBBY", "ID_ONLINE_HUB_PLAYER_LIST", "ID_CROSSBAR_CONTACTS", "ID_CROSSBAR_QUIT_SESSION"]);
         let (running, _) = online_categories(&OnlineMenu { active: true, ..menu(false, false) }, true);
         assert_eq!(names(&running[0]), ["ID_ONLINE_HUB_PLAYER_LIST", "ID_CROSSBAR_CONTACTS", "ID_CROSSBAR_QUIT_SESSION"]);
+        assert!(!running[1].items[1].enabled, "models change between challenges, as in freeskate");
     }
     #[test]
     fn offline_multiplayer_tab_gains_the_friends_row() {
@@ -2689,17 +2762,28 @@ mod tests {
         assert!(busy.iter().all(|i| i.name != "ID_CROSSBAR_SOLO_FREESKATE"));
     }
 
+    /// freeplay 6.1 (crossbar 0, rows 0x82205FE0): Single Player is Challenge Map, Resume Career (32), Free Play (28,
+    /// "Change skater and options"), Call Skater (37), Skate Profile (10); no My Career Team, Skate Feed, Party Play or
+    /// Multiplayer.
     #[test]
-    fn the_free_play_crossbar_trades_rows_and_title() {
+    fn the_free_play_crossbar_has_retails_rows_and_title() {
         let menu = crate::graphics_menu::test_menu();
         let (page, title) = with_free_play(categories(&menu, &[], true, false, false, true, false), Some((GameMode::ProfileFreeSkate, false)));
         assert_eq!(title, FREE_PLAY_TITLE);
         assert!(page.iter().all(|c| c.name != "#Multiplayer"));
-        let rows = &page[0].items;
-        assert!(rows.iter().any(|i| i.action == Action::ResumeCareer));
-        for gone in ["ID_CROSSBAR_MY_CAREER_TEAM", "ID_CROSSBAR_SKATE_FEED", PARTY_PLAY_ROW, "ID_CROSSBAR_SOLO_FREESKATE"] {
-            assert!(rows.iter().all(|i| i.name != gone), "{gone}");
-        }
+        let rows: Vec<(&str, &str, bool)> = page[0].items.iter().map(|i| (i.name.as_str(), i.help.as_str(), i.enabled)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("ID_START_HUB_CHALLENGE_MAP", "ID_CROSSBAR_CHALLENGE_MAP_HELPER_TEXT", true),
+                ("ID_CROSSBAR_RESUME_CAREER", "ID_CROSSBAR_RESUME_CAREER_HELPER_TEXT", true),
+                ("ID_CROSSBAR_SOLO_FREESKATE", "ID_CROSSBAR_SOLO_FREESKATE_OPTIONS_HELPER_TEXT", true),
+                ("ID_CROSSBAR_SKATE_WITH", "ID_CROSSBAR_SKATE_WITH_HELPER_TEXT", false),
+                ("ID_CROSSBAR_PROFILE_CAREER", "ID_CROSSBAR_SKATE_PROFILE_OFFLINE_HELPER_TEXT", false),
+            ]
+        );
+        assert_eq!(page[0].items[1].action, Action::ResumeCareer);
+        assert_eq!(page[0].items[2].action, Action::FreePlay, "item 28 opens the same list as 27");
     }
 
     #[test]
@@ -2731,19 +2815,19 @@ mod tests {
     /// Skate 2 physics (user 10-20, not tested in play): Gameplay's eighth row offline. Online the host's Difficulty row
     /// takes the free slot. User 10-28: online too, the host's (spec 2026-10-20 P4). User 11-02: Skip Intro after it.
     #[test]
-    fn the_physics_row_is_gameplays_eighth_offline() {
+    fn the_physics_row_is_gameplays_ninth_offline() {
         use crate::skate2_physics::settings::Physics;
         let gameplay = |menu: &Menu| settings_categories(menu).swap_remove(0).items;
         let mut menu = crate::graphics_menu::test_menu();
         let rows = gameplay(&menu);
-        assert_eq!(rows.len(), 9);
-        let last = &rows[7];
+        assert_eq!(rows.len(), 10, "with Minimap (P16)");
+        let last = &rows[8];
         assert_eq!(last.name, "#Physics: Skate 3");
         assert_eq!(last.choices, ["Skate 3", "Skate 2"]);
         assert_eq!(last.action, Action::Physics);
-        assert_eq!((rows[8].name.as_str(), &rows[8].action), ("#Skip Intro: Off", &Action::Setting(Setting::SkipIntro)));
+        assert_eq!((rows[9].name.as_str(), &rows[9].action), ("#Skip Intro: Off", &Action::Setting(Setting::SkipIntro)));
         menu.choose(Setting::SkipIntro, 1);
-        assert_eq!(gameplay(&menu)[8].name, "#Skip Intro: On");
+        assert_eq!(gameplay(&menu)[9].name, "#Skip Intro: On");
         menu.choose(Setting::SkipIntro, 0);
         // The pick is saved and shown.
         let dir = std::env::temp_dir().join(format!("sk8-physics-row-{}", std::process::id()));
@@ -2751,24 +2835,24 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         menu.set_physics(Physics::Skate2, &root).unwrap();
         assert_eq!(menu.status(), "Physics saved");
-        assert_eq!(gameplay(&menu)[7].name, "#Physics: Skate 2");
+        assert_eq!(gameplay(&menu)[8].name, "#Physics: Skate 2");
         assert_eq!(crate::skate2_physics::settings::Gameplay::load(&root).physics, Physics::Skate2);
         let _ = std::fs::remove_dir_all(&dir);
-        // User 10-28: in a session the host's Difficulty row, the seven retail ones, the host's Physics and Skip Intro
+        // User 10-28: in a session the host's Difficulty row, the eight retail ones, the host's Physics and Skip Intro
         // (the page scrolls); another guest sees the host's greyed.
         menu.set_session_world(Some([0, 0]));
         menu.on_nsv = true;
         let rows = gameplay(&menu);
-        assert_eq!(rows.len(), 10);
-        assert_eq!((&rows[0].action, &rows[8].action), (&Action::Difficulty, &Action::Physics));
-        assert!(rows[8].enabled, "the host's");
-        assert_eq!(rows[8].help, "#This session's physics: everyone in it gets yours");
+        assert_eq!(rows.len(), 11);
+        assert_eq!((&rows[0].action, &rows[9].action), (&Action::Difficulty, &Action::Physics));
+        assert!(rows[9].enabled, "the host's");
+        assert_eq!(rows[9].help, "#This session's physics: everyone in it gets yours");
         menu.guest = true;
-        let row = gameplay(&menu).swap_remove(8);
+        let row = gameplay(&menu).swap_remove(9);
         assert!(!row.enabled);
         assert_eq!(row.help, "#The host sets the physics in an online session");
         menu.cohost = true;
-        assert!(!gameplay(&menu)[8].enabled, "a co-host sets the world, not the physics");
+        assert!(!gameplay(&menu)[9].enabled, "a co-host sets the world, not the physics");
     }
 
     /// Skate 2 physics runs only on New San Vanelona in this build: the row greys elsewhere.
@@ -3033,6 +3117,78 @@ mod tests {
         assert!(right(&mic_meter(-120., -38.)[1]) <= left(&quiet[1]) + 0.5, "silence fills nothing");
         assert_eq!(left(&quiet[2]), left(&loud[2]), "the line stays put");
         assert!(left(&mic_meter(-50., -18.)[2]) > left(&quiet[2]), "a higher Sensitivity line sits further right");
+    }
+
+    /// SI9-HELP (lead 11-09): the Start menu the career opens (main_page with the career on: Single Player's Challenge
+    /// Map row first) under its progression panel. Retail's UpdateHelperText puts the selected row's
+    /// GetOptionHelperDescription into mSubcat<i>.mHelptext (every row's is shown at the option level, all hidden under
+    /// a submenu); ours answers each row with its retail *_HELPER_TEXT id, and every page's names and helps are strings
+    /// the movie has (a missing one would draw as its raw id). core_menu_runtime's fixture rows ("<name> help text") are
+    /// test rows only. PNGs in SKATE_CORE_MENU_OUT: si9-welcome.png, si9-board-sales.png.
+    #[test]
+    #[ignore = "requires the prepared original core menu"]
+    fn the_careers_start_menu_shows_retails_row_help_under_its_panel() {
+        let root = PathBuf::from(std::env::var("SKATE_CORE_MENU_ROOT").unwrap());
+        let out = std::env::var_os("SKATE_CORE_MENU_OUT").map(PathBuf::from);
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("runtime/core_menu.json")).unwrap()).unwrap();
+        let menu = crate::graphics_menu::test_menu();
+        let (page, title) = with_free_play(categories(&menu, &[], true, false, false, true, false), Some((GameMode::SinglePlayer, false)));
+        let page = with_unlocks(page, Some(false));
+        // The texts the screen draws: shown clips under shown parents, alpha above zero (apt_scene's walk). The movie's
+        // authored placeholder help ("Hello this is help text") stays in fields retail never shows.
+        fn drawn(rt: &Runtime<Action>, id: usize, out: &mut Vec<String>) {
+            let color = rt.bindings.movie.instances[&id].placement.as_ref().map_or([255, 0], |p| [p.color[0], p.color[4]]);
+            if !rt.vm.get_ref(id, "_visible").is_some_and(crate::apt_vm::Value::truth) || rt.vm.get(id, "_alpha").number() <= 0. || color == [0, 0] {
+                return;
+            }
+            if let crate::apt_vm::Value::Text(t) = rt.vm.get(id, "_displayText")
+                && !t.is_empty()
+            {
+                out.push(t);
+            }
+            let instance = &rt.bindings.movie.instances[&id];
+            for &child in instance.children.values().chain(instance.dynamic.values()) {
+                drawn(rt, child, out);
+            }
+        }
+        let texts = |rt: &Runtime<Action>| {
+            let mut out = Vec::new();
+            drawn(rt, rt.bindings.movie.root, &mut out);
+            out
+        };
+        for (progression, name) in [([-2., 6., 0., 15_000., 0., 0.], "si9-welcome"), ([0., 6., 0., 15_000., 9_375., 0.], "si9-board-sales")] {
+            let rt = Runtime::load_with(&json, crate::core_menu_runtime::boot_probe(Action::Resume), String::new(), progression).unwrap();
+            let mut rt = rt.with(page.clone(), title.into()).unwrap();
+            (0..30).for_each(|_| rt.advance().unwrap());
+            rt.show().unwrap();
+            (0..40).for_each(|_| rt.advance().unwrap());
+            let help = rt.bindings.movie.text_assets.localize("ID_CROSSBAR_CHALLENGE_MAP_HELPER_TEXT");
+            let shown = texts(&rt);
+            assert!(help != "ID_CROSSBAR_CHALLENGE_MAP_HELPER_TEXT" && shown.contains(&help), "{name}: {help} not in {shown:?}");
+            assert!(!shown.iter().any(|t| t.ends_with(" help text")), "{name}: {shown:?}");
+            if let Some(out) = &out {
+                let draws = crate::apt_scene::draw(&rt.bindings.movie, &rt.vm, &rt.bindings.shapes).unwrap();
+                raster_draws(&draws, &root, &out.join(format!("{name}.png")));
+            }
+        }
+        // Every row of every page reads a string the movie has: none draws as its raw id.
+        let rt = Runtime::load(&json, crate::core_menu_runtime::boot_probe(Action::Resume), String::new()).unwrap();
+        let raw = |id: &String| !id.is_empty() && !id.starts_with('#') && rt.bindings.movie.text_assets.localize(id) == *id;
+        let pages = [
+            page,
+            categories(&menu, &[], true, true, true, true, true),
+            categories(&menu, &[], false, false, false, false, false),
+            with_free_play(categories(&menu, &[], true, false, false, true, false), Some((GameMode::ProfileFreeSkate, false))).0,
+            with_replay(with_unlocks(with_party(with_lesson(categories(&menu, &[], true, false, false, true, false), true), true), Some(true)), true),
+            settings_categories(&menu),
+            gesture_categories(&menu),
+            voice_categories(&menu),
+            party_categories(true).0,
+            party_categories(false).0,
+        ];
+        let words = pages.iter().flatten().flat_map(|c| std::iter::once(&c.name).chain(c.items.iter().flat_map(|i| [&i.name, &i.help])));
+        let missing: Vec<&String> = words.filter(|id| raw(*id)).collect();
+        assert!(missing.is_empty(), "drawn as raw ids: {missing:?}");
     }
 
     /// Visual check of the Game Settings page against the owned, prepared menu

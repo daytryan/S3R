@@ -116,6 +116,22 @@ fn host_hooks_run_natively_and_return_to_the_caller() {
     assert_eq!(i.call(&mut g, &mut Double, CODE, &[21]).unwrap(), 42);
 }
 
+/// The native port's measurement (user 11-05): each call is credited only its own instructions.
+#[test]
+fn the_profile_counts_each_calls_own_instructions() {
+    // The hooked-call program above, its target now a leaf: addi r3,r3,1 ; addi r3,r3,1 ; blr.
+    let words = [
+        0x7D88_02A6, 0x9181_FFF8, 0x9421_FFF0, 0x4800_0015, 0x3821_0010, 0x8181_FFF8, 0x7D88_03A6,
+        BLR, 0x3863_0001, 0x3863_0001, BLR,
+    ];
+    let (mut i, mut g) = machine(&words);
+    i.trace = Some(CallTrace { count: true, ..Default::default() });
+    assert_eq!(i.call(&mut g, &mut NoHost, CODE, &[40]).unwrap(), 42);
+    let counted = &i.trace.as_ref().unwrap().instructions;
+    assert_eq!(counted.get(&CODE), Some(&8), "the caller's own 8, its bl and blr included");
+    assert_eq!(counted.get(&(CODE + 32)), Some(&3), "the leaf's 3");
+}
+
 // ------------------------------------------------------------------ differential against ports
 
 /// The TU3 audio runtime image (`g_XXXX.bin` files), from `SKATE_AUDIO_IMAGE`.

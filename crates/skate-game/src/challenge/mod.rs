@@ -303,7 +303,12 @@ impl Machine {
                 self.globalvars.clone(),
             ))
         };
-        run().map_err(|e| format!("{} [{step}] {event}: {e}", self.name))
+        // Audit 11-24: a handler that failed after asking for a state change leaves none behind (a caller that
+        // drops the error and goes on, skate1_online's peer events, had it applied by the next event).
+        run().map_err(|e| {
+            self.control.lock().unwrap().next = None;
+            format!("{} [{step}] {event}: {e}", self.name)
+        })
     }
 }
 

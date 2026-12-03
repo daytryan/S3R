@@ -215,6 +215,15 @@ fn skate1(uv: vec2<f32>) -> vec3<f32> {
     return g*(1.0-saturate(grunge*textureSampleLevel(vignette,grade_sampler,at,0.0).rgb));
 }
 
+// Skate 2's NIS grade (composite 0x205320: g_FxMatrix{R,G,B}_A far [7..10), _B near [12..15), lerped by depth through
+// g_NISLerp; retail_grading.rs nis_params): near at nisFarStart ([17].x) to far at nisFarEnd ([17].y).
+fn nis_grade(c: vec3<f32>, px: vec2<i32>) -> vec3<f32> {
+    let z = view_near.x/skate1_depth(px);
+    let far = vec3<f32>(dot(grade[7].xyz,c)+grade[7].w,dot(grade[8].xyz,c)+grade[8].w,dot(grade[9].xyz,c)+grade[9].w);
+    let near = vec3<f32>(dot(grade[12].xyz,c)+grade[12].w,dot(grade[13].xyz,c)+grade[13].w,dot(grade[14].xyz,c)+grade[14].w);
+    return saturate(mix(near,far,saturate((z-grade[17].x)/(grade[17].y-grade[17].x))));
+}
+
 // Bevy's final output attachment performs sRGB encoding. The retail curve already includes gamma; invert sRGB here
 // to avoid encoding twice. The reference's final tone pass is opaque. Material coverage has already been resolved;
 // carrying it into the presentation blit would composite foliage a second time against the window's clear colour.
@@ -245,9 +254,11 @@ fn fragment(i: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var gamma = saturate((sqrt(max(tm*0.5,vec3<f32>(0.0)))+godray_at(uv))*1.41);
     if grade[0].x > 0.0 {
         // The old games' final pass: display value plus bloom, looked up in the zone's colour cube.
-        let g = saturate(gamma+textureSampleLevel(bloom,grade_sampler,uv,0.0).rgb*grade[3].w);
+        var g = saturate(gamma+textureSampleLevel(bloom,grade_sampler,uv,0.0).rgb*grade[3].w);
+        // A Skate 2 scene's grade, before the zone's cube (Colour Grading off: neither); a Skate 3 photo's ([17].z 2) has no cube.
+        if grade[17].z > 0.0 && grade[3].z > 0.0 { g = nis_grade(g,vec2<i32>(uv*size)); }
         let at = g*grade[0].w+grade[1].x;
-        gamma = select(g,mix(textureSampleLevel(cube_from,grade_sampler,at,0.0).rgb,textureSampleLevel(cube_to,grade_sampler,at,0.0).rgb,grade[0].z),grade[3].z > 0.0);
+        gamma = select(g,mix(textureSampleLevel(cube_from,grade_sampler,at,0.0).rgb,textureSampleLevel(cube_to,grade_sampler,at,0.0).rgb,grade[0].z),grade[3].z > 0.0 && grade[17].z < 1.5);
         if grade[1].y > 0.5 {
             // Vignette gradient at 1 - (distance from the centre, x scaled by 9D5F41FC's literal 16/9 whatever
             // the window's aspect); corners go dark. Skate 3's scene lens (flag 0.25) has the warp alone.

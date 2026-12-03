@@ -145,7 +145,23 @@ pub fn into_state(save: CareerSave, d: Arc<CareerData>) -> CareerState {
 }
 
 pub fn load(settings: &Path) -> Loaded<CareerSave> {
-    saves::load_json(&settings.join(FILE))
+    match saves::load_json(&settings.join(FILE)) {
+        // Review 11-07: a save set aside as damaged (`.bad-<unix>`, no good backup) keeps the career off on later
+        // launches too, until Start a New Career moves it to the backups; the career never silently starts again.
+        Loaded::Missing => set_aside(settings, FILE).map_or(Loaded::Missing, Loaded::Damaged),
+        other => other,
+    }
+}
+
+/// The newest `.bad-<unix>` copy `saves::set_aside` kept of `file` (the career save, the unlock store), if any.
+pub(super) fn set_aside(settings: &Path, file: &str) -> Option<std::path::PathBuf> {
+    let prefix = format!("{file}.bad-");
+    std::fs::read_dir(settings)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix)))
+        .max()
 }
 
 /// Writes whole, keeping the last good copy (`saves::write_atomic`).
@@ -271,6 +287,17 @@ mod tests {
         assert!(matches!(start(&boot(true, None), Loaded::Damaged("x.bad-1".into())), Start::Off(_)));
     }
 
+    /// Review 11-07: a damaged save with no `.last-good` keeps the career off on the launches after too (saves set it
+    /// aside as `.bad-<unix>`); it never silently starts a new career layer.
+    #[test]
+    fn a_damaged_save_keeps_the_career_off_on_later_launches() {
+        let dir = scratch("damaged-later");
+        std::fs::write(dir.join(FILE), "{ not json").unwrap();
+        assert!(matches!(start(&boot(true, Some(true)), load(&dir)), Start::Off(_)), "this launch");
+        assert!(!dir.join(FILE).exists(), "set aside");
+        assert!(matches!(start(&boot(true, Some(true)), load(&dir)), Start::Off(_)), "the next launch too");
+    }
+
     #[test]
     fn a_new_career_starts_new() {
         assert_eq!(start(&boot(false, None), Loaded::Missing), Start::New);
@@ -278,8 +305,9 @@ mod tests {
     }
 
     /// Review Focus 1: quitting at any point of the post-challenge sequence and relaunching strands nothing. Each cut
-    /// saves the state, rebuilds it (a fresh `Core`: the running graph and the sequence are not saved, as retail's)
-    /// and drives to idle.
+    /// writes the save to disk, relaunches from it (save::load, as Career::open does; a fresh `Core`: the running graph
+    /// and the sequence are not saved, as retail's) and drives to idle. I11 (review 11-07): through the file on disk, and
+    /// no step of the sequence comes more often across the cut than in the uncut run (a pay screen shown twice).
     #[test]
     fn quitting_anywhere_in_the_sequence_strands_nothing() {
         use crate::skate3_career::data::{Action, Event, Payout, Row, State, StateGraph};
@@ -361,16 +389,20 @@ mod tests {
             core.finished("row", Outcome::Owned, &mut s);
             let (before, stopped) = drive(&mut core, &mut s, Some(cut));
             assert!(stopped, "cut {cut} never came");
-            let save = serde_json::to_vec(&from_state(&s)).unwrap();
-            let mut s = into_state(serde_json::from_slice(&save).unwrap(), d.clone());
+            let dir = scratch(&format!("quit-{cut}"));
+            write(&dir, &from_state(&s)).unwrap();
+            let Loaded::Loaded(save) = load(&dir) else { panic!("cut {cut}: no save on disk") };
+            let mut s = into_state(save, d.clone());
             let mut core = Core::default();
             let (after, _) = drive(&mut core, &mut s, None);
             assert!(s.rules.active.contains(&"next_row".to_owned()), "cut {cut}: next_row lost its marker");
             assert_eq!(s.rules.stats, paid, "cut {cut}: paid once");
             assert_eq!(s.rules.actions_active, Vec::<String>::new(), "cut {cut}: the action fired once, not re-armed");
-            for step in &after {
-                assert!(!before.contains(step) || matches!(step, Step::Autosave), "cut {cut}: {step:?} came twice");
+            let count = |steps: &[Step], step: &Step| steps.iter().filter(|s| *s == step).count();
+            for step in before.iter().chain(&after).filter(|s| !matches!(s, Step::Autosave)) {
+                assert!(count(&before, step) + count(&after, step) <= count(&full_steps, step), "cut {cut}: {step:?} came twice");
             }
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

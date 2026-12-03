@@ -114,7 +114,7 @@ pub fn enter(text: &str, mode: GameMode, cheats: &mut Cheats, store: &mut Store,
 #[cfg(test)]
 mod tests {
     use super::super::data::{CareerData, Character};
-    use super::super::freeplay::{self, Entry, FreePlay};
+    use super::super::freeplay::{self, Entry, FreePlay, Pick};
     use super::*;
 
     const FREE: GameMode = GameMode::ProfileFreeSkate;
@@ -203,7 +203,7 @@ mod tests {
             active: 0,
         };
         let mut store = Store::default();
-        assert!(!freeplay::list("Me", &team, &d, &store).0.contains(&Entry::Skater("isaak".into())));
+        assert!(!freeplay::list(&team, &d, &store, &super::super::stage::Built::everything()).0.contains(&Entry::Skater(Pick::Roster("isaak".into()))));
 
         let mut saves = 0;
         enter("deadspacetoo", GameMode::SinglePlayer, &mut Cheats::default(), &mut store, |s| {
@@ -211,7 +211,7 @@ mod tests {
             saves += 1;
         });
         assert_eq!(saves, 1);
-        assert!(freeplay::list("Me", &team, &d, &store).0.contains(&Entry::Skater("isaak".into())));
+        assert!(freeplay::list(&team, &d, &store, &super::super::stage::Built::everything()).0.contains(&Entry::Skater(Pick::Roster("isaak".into()))));
         enter("deadspacetoo", GameMode::SinglePlayer, &mut Cheats::default(), &mut store, |_| panic!("nothing new"));
     }
 

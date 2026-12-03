@@ -41,11 +41,20 @@ impl Plugin for CameraPlugin {
                     .after(FrameSet::Animation)
                     .before(FrameSet::Verification),
             ),
-        );
+        )
+        .add_systems(Last, keep_world_targets);
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render.add_systems(bevy::render::Render, pipelines_ready.in_set(bevy::render::RenderSystems::Cleanup));
         }
     }
+}
+
+/// While the world camera is off (a held Start menu, a loading screen) the engine keeps its unused render targets
+/// (vendor/README.md, 12-02). User 12-02, RTX 2050 4 GB, New San Vanelona at 1440p: resuming made them again while the
+/// card was over its budget, Windows put them in shared memory, and the game ran at 14-30 fps from then on.
+fn keep_world_targets(cameras: Query<&Camera, With<GameplayCamera>>) {
+    let off = cameras.iter().any(|camera| !camera.is_active);
+    bevy::render::texture::KEEP_UNUSED.store(off, std::sync::atomic::Ordering::Relaxed);
 }
 /// Camera Style setting: rebuild the camera from the chosen game's data. The next
 /// completed physics tick starts it fresh, as after a map load.
@@ -160,15 +169,17 @@ pub(crate) fn present(
     mut editor_view: Local<Option<(f32, f32, f32)>>,
     mut skate2_view: Local<Option<(Vec3, Vec3, Vec3, f32)>>,
     mut cameras: Query<(&mut Camera, &mut Transform, &mut Projection), With<GameplayCamera>>,
-    (menu, creator, replay_hud, skate2): (
+    (menu, creator, replay_hud, skate2, port, riders): (
         Option<Res<crate::graphics_menu::Menu>>,
         Option<Res<crate::graphic_creator::Creator>>,
         Option<Res<crate::replay::hud::ReplayHud>>,
         Option<Res<crate::cas_room::Skate2Cas>>,
+        Option<Res<crate::skate2_physics::Skate2Physics>>,
+        Option<Res<crate::physics::riders::Riders>>,
     ),
     mut hold: Local<Hold>,
 ) {
-    if customiser.as_ref().is_none_or(|c| !c.open) {
+    if customiser.as_ref().is_none_or(|c| !c.in_room()) {
         *editor_view = None;
         *skate2_view = None;
     }
@@ -190,7 +201,7 @@ pub(crate) fn present(
     let still = held_still(
         menu.as_ref().is_some_and(|m| m.crossbar),
         virtual_time.is_paused(),
-        customiser.as_ref().is_some_and(|c| c.open),
+        customiser.as_ref().is_some_and(|c| c.in_room()),
         replay.active,
     );
     let key = (menu.as_ref().map_or(0, |m| m.revision), windows.single().map_or(UVec2::ZERO, Window::physical_size));
@@ -198,7 +209,11 @@ pub(crate) fn present(
     // Render speed (10-27): an export's own camera draws the same view (replay/hud.rs shows its frames meanwhile).
     let draw = !held && !replay_hud.is_some_and(|h| h.exporting());
     // Field of View setting; the customiser and cutscenes still set their own.
-    let fov_offset = menu.as_ref().map_or(0., |m| m.fov_offset());
+    let fov_offset = crate::skate2_physics::camera::fov_offset(
+        menu.as_ref().map_or(0., |m| m.fov_offset()),
+        port.as_deref(),
+        riders.as_deref().is_some_and(crate::physics::riders::Riders::watching),
+    );
     for (mut camera, mut transform, mut projection) in &mut cameras {
         *transform = crate::presentation::blend(previous.camera, current.camera, alpha);
         if replay.active {
@@ -215,7 +230,7 @@ pub(crate) fn present(
                 p.fov = fov;
             }
         }
-        if let Some(customiser) = customiser.as_ref().filter(|c| c.open) {
+        if let Some(customiser) = customiser.as_ref().filter(|c| c.in_room()) {
             // Ease between editor framings (real time: gameplay is paused).
             let target = customiser.preview_camera();
             let eased = editor_view.get_or_insert(target);

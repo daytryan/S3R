@@ -134,7 +134,24 @@ pub fn biquad(
              count must be a nonzero multiple of 8",
         ));
     }
+    if std::arch::is_x86_feature_detected!("fma") {
+        unsafe { biquad_fma(g, history, output, input, coeffs, count) }
+    } else {
+        biquad_body(g, history, output, input, coeffs, count)
+    }
+}
 
+/// [`biquad_body`] built with the FMA instruction, so its four fused operations a sample are the
+/// instruction rather than calls into the runtime's `fma` (the filters' main cost, 11-06): the same
+/// fused results.
+#[target_feature(enable = "fma")]
+unsafe fn biquad_fma(g: &mut Guest, history: u32, output: u32, input: u32, coeffs: u32, count: u32) -> Result<()> {
+    biquad_body(g, history, output, input, coeffs, count)
+}
+
+/// [`biquad`] after its count check.
+#[inline(always)]
+fn biquad_body(g: &mut Guest, history: u32, output: u32, input: u32, coeffs: u32, count: u32) -> Result<()> {
     // rlwinm r11,r7,2,0,29 ; add r11,r11,r5 — the byte span, and one past the last input word.
     let span = (count << 2) & 0xFFFF_FFFC;
     let in_end = span.wrapping_add(input);
@@ -635,5 +652,45 @@ mod tests {
         let before = crate::vmx::get_mxcsr();
         biquad(&mut g, HISTORY, DST, SRC, COEFFS, 16).unwrap();
         assert_eq!(crate::vmx::get_mxcsr(), before);
+    }
+
+    /// The body built with the FMA instruction leaves every byte the one calling the runtime's
+    /// `fma` does: one fused result either way, on doubles widened from singles (denormal inputs and
+    /// a real-sized bias included).
+    #[test]
+    fn the_fma_build_matches_the_runtime_fma() {
+        if !std::arch::is_x86_feature_detected!("fma") {
+            return; // no instruction to compare on this CPU
+        }
+        let run = |fma: bool| {
+            let mut g = Guest::single(BASE, 0x800);
+            g.put(DENORM_BIAS, 1.0e-18f32.to_bits().to_be_bytes().to_vec());
+            let mut x = 0x2545_F491u32;
+            let mut next = move || {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x
+            };
+            let spread = |w: u32, scale: f32| ((w % 20_000) as f32 / 10_000.0 - 1.0) * scale;
+            for i in 0..5 {
+                g.set_u32(COEFFS + 4 * i, spread(next(), 1.9).to_bits()).unwrap();
+            }
+            for i in 0..4 {
+                g.set_u32(HISTORY + 4 * i, spread(next(), 1.0).to_bits()).unwrap();
+            }
+            for i in 0..64 {
+                let w = next();
+                let word = if w % 5 == 0 { w & 0x807F_FFFF } else { spread(w, 1.0).to_bits() };
+                g.set_u32(SRC + 4 * i, word).unwrap();
+            }
+            if fma {
+                unsafe { biquad_fma(&mut g, HISTORY, DST, SRC, COEFFS, 64) }.unwrap();
+            } else {
+                biquad_body(&mut g, HISTORY, DST, SRC, COEFFS, 64).unwrap();
+            }
+            g.span(BASE, 0x800).unwrap().to_vec()
+        };
+        assert!(run(true) == run(false));
     }
 }

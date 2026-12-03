@@ -251,6 +251,34 @@ fn water_is_culled_only_for_the_surface_tables_groups() {
 }
 
 #[test]
+fn a_kept_query_drops_the_contacts_its_filter_refuses_and_shows_it_their_triangle() {
+    let volume = BoardWorldVolume {
+        body: CollisionBody::Attached(0),
+        primitive: ContactPrimitive::Sphere(Sphere {
+            center: Vector3::new(0.0, RETAIL_WHEEL_RADIUS, 0.0),
+            radius: RETAIL_WHEEL_RADIUS,
+        }),
+        linear_velocity: Vector3::new(0.0, -1.0, 0.0),
+        material: material(0.0, 0.0, 0.0),
+    };
+    let ground = WorldTriangle { tag: 0x80, ..triangle() };
+    let config = config();
+    let mut world = BoardWorld::new(vec![ground]);
+    let all = world.query_primitives_culled(&[volume], config.query, config.retention, |_, _| false).to_vec();
+    assert_eq!(all.len(), 1);
+    let seen = std::cell::Cell::new(0);
+    let kept = world.query_primitives_kept(&[volume], config.query, config.retention, |_, _| false, |_, t, c| {
+        assert_eq!((t.tag, *c), (0x80, all[0].contact));
+        seen.set(seen.get() + 1);
+        true
+    });
+    assert_eq!(kept.len(), 1);
+    assert_eq!(seen.get(), 1);
+    let refused = world.query_primitives_kept(&[volume], config.query, config.retention, |_, _| false, |_, _, _| false);
+    assert!(refused.is_empty());
+}
+
+#[test]
 fn attached_volume_contact_reaches_its_actual_solver_body() {
     use crate::physics::board_step::AttachedStep;
     let mut board = board(0.0, Vector3::ZERO);

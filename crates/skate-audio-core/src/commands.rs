@@ -119,6 +119,12 @@ pub fn dispatch<H: Heap, C: CommandHost + ?Sized>(
         device::COMMAND_SEND_NAME => host.send_name(g, record)?,
         device::COMMAND_SEND_2 => host.send_2(g, record)?,
         crate::play::COMMAND_STOP => crate::play::stop(g, record)?,
+        device::COMMAND_SEEK => crate::play::seek(g, record)?,
+        // A bank leaving the sound engine (`sub_82B1DC00`).
+        #[cfg(target_arch = "x86_64")]
+        crate::scheduler::RELEASE_BY_KEY => crate::environment::command_port(g, heap, handler, record, |g| {
+            Ok(crate::scheduler::release_by_key(g, record)? as u32)
+        })?,
         // Any other handler (e.g. SndPlayer1's stop, `sub_82B33210`): the original, interpreted.
         #[cfg(target_arch = "x86_64")]
         other => crate::environment::interpret_command(g, heap, other, record)?,

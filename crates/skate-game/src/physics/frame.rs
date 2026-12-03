@@ -260,6 +260,8 @@ pub(super) fn advance_as(
         skate_core::player::state::PhysicalStateId::WipeoutGround => {
             super::wipeout_states::advance(physics, skater)?
         }
+        // VT 0x82328650 slot 8 = 0x82D43118.
+        skate_core::player::state::PhysicalStateId::FollowPath => super::follow_path::update(physics, skater)?,
         skate_core::player::state::PhysicalStateId::Teleporting => {
             //VT823272FC slot8=82D431F0; slots12/40 are original empty leaves.
             if skater.teleport_state.update(&skater.player_input.processed) {

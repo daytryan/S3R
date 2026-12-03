@@ -67,6 +67,9 @@ struct SceneData {
     /// The scene's own `.sub` cues [from, to, text] in scene seconds (the Skate 3 career export, spec 15.5).
     #[serde(default)]
     subtitles: Vec<Cue>,
+    /// The record's kind byte (+4; the Skate 3 career export's `kind`): SceneManagerImpl's skip rule ([`Cutscene::skip`]).
+    #[serde(default)]
+    kind: Option<u8>,
 }
 #[derive(Deserialize, Clone)]
 #[serde(untagged)]
@@ -210,6 +213,14 @@ struct Camera {
     /// NEAR_CLIP / CLIPPING_FAR and AVATAR_EYE rows are left unread (spec 18 row 4).
     #[serde(default)]
     effects: Effects,
+    /// Skate 2's NIS grade channels (old_tutorial.py ice_grade) [t, near brightness, contrast, midpoint, saturate, colour
+    /// rgb, the same far, nisFarStart, nisFarEnd], where a take grades; absent: none.
+    #[serde(default)]
+    grade: Vec<[f32; 17]>,
+    /// Skate 1's fisheye h/v ratios [t, FISHEYE_HORIZONTAL, FISHEYE_VERTICAL] (old_tutorial.py scene_camera), where a
+    /// shot sets them; absent: 1.
+    #[serde(default)]
+    lens: Vec<[f32; 3]>,
 }
 #[derive(Deserialize, Default)]
 struct Effects {
@@ -236,6 +247,22 @@ impl Camera {
         let f = ((t - a[0]) / (b[0] - a[0])).clamp(0., 1.);
         std::array::from_fn(|k| a[k] + (b[k] - a[k]) * f)
     }
+    /// The NIS grade at `t` (linear between rows), None where the scene has none.
+    fn grade_at(&self, t: f32) -> Option<[f32; 16]> {
+        let i = self.grade.partition_point(|s| s[0] <= t).max(1) - 1;
+        let a = self.grade.get(i)?;
+        let f = self.grade.get(i + 1).filter(|b| b[0] > a[0]).map_or(0., |b| ((t - a[0]) / (b[0] - a[0])).clamp(0., 1.));
+        let b = self.grade.get(i + 1).unwrap_or(a);
+        Some(std::array::from_fn(|k| a[k + 1] + (b[k + 1] - a[k + 1]) * f))
+    }
+    /// Skate 1's fisheye h/v ratios at `t` (linear between rows), (1, 1) where the scene has none.
+    fn lens_at(&self, t: f32) -> Vec2 {
+        let i = self.lens.partition_point(|s| s[0] <= t).max(1) - 1;
+        let Some(a) = self.lens.get(i) else { return Vec2::ONE };
+        let b = self.lens.get(i + 1).filter(|b| b[0] > a[0]).unwrap_or(a);
+        let f = if b[0] > a[0] { ((t - a[0]) / (b[0] - a[0])).clamp(0., 1.) } else { 0. };
+        Vec2::new(a[1], a[2]).lerp(Vec2::new(b[1], b[2]), f)
+    }
     /// The take over `length` seconds instead (nis-clock.md 2, RETAIL: a replay scene's take duration is overwritten
     /// at sync start, S1 0x824b0048 at 0x824b0138): every key keeps its place in the take.
     fn stretch(&mut self, length: f32) {
@@ -245,6 +272,8 @@ impl Camera {
         self.overlay.iter_mut().for_each(|o| o.0 *= k);
         self.freeze.iter_mut().for_each(|f| f.0 *= k);
         self.shots.iter_mut().for_each(|s| s.0 *= k);
+        self.grade.iter_mut().for_each(|s| s[0] *= k);
+        self.lens.iter_mut().for_each(|s| s[0] *= k);
     }
 }
 
@@ -374,6 +403,47 @@ pub(crate) struct Cutscene {
     scaled: bool,
     /// A BloomToWhite transition holds the screen fade; back to 0 when it ends.
     bloomed: bool,
+    /// P13b: the photo view over a held photo scene (FE state 2), until [`Cutscene::stop`].
+    pub photo: Option<PhotoView>,
+}
+
+/// P13b: the NIS photo controller (vtable 0x823128F0, at the scene manager +0x30) as the photo view sets it: AvatarMove's turn
+/// (+4 yaw, +8 pitch; degrees, +-30), the lens (+0xC: degrees added to the camera's field of view, +-10; 0x828ED1A8 with
+/// 0x822F8F64) and the saturation, brightness and contrast (+0x14 / +0x18 / +0x1C) added to the scene's NIS grade. Its depth of
+/// field (+0x10, added to BLUR_INTENSITY by 0x826765C0) is not here: the engine has no Skate 3 depth-of-field pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PhotoView {
+    pub turn: Vec2,
+    pub lens: f32,
+    pub saturation: f32,
+    pub brightness: f32,
+    pub contrast: f32,
+}
+
+/// PostfxPresentation's NIS grade defaults (old_tutorial.py GRADE_DEFAULT; a scene's ICE grade channels at rest): near and far
+/// brightness 0, contrast 1 about 0.5, saturate 0, colour 1; nisFarStart 150, nisFarEnd 40.
+const GRADE_DEFAULT: [f32; 16] = [0., 1., 0.5, 0., 1., 1., 1., 0., 1., 0.5, 0., 1., 1., 1., 150., 40.];
+
+impl PhotoView {
+    /// The view direction `d` turned as 0x82673560 turns it about the eye: pitched about the horizontal axis up x d, then yawed
+    /// about up. INFERRED: the rotation's builder normalises that axis (retail hands it up x normalize(d), whose length is the
+    /// cosine of the view's pitch: about 1 at the photo scenes' level shots).
+    fn aim(&self, d: Vec3) -> Vec3 {
+        let axis = Vec3::Y.cross(d).normalize_or_zero();
+        let pitched = if axis == Vec3::ZERO { d } else { Quat::from_axis_angle(axis, self.turn.y.to_radians()) * d };
+        Quat::from_rotation_y(self.turn.x.to_radians()) * pitched
+    }
+    /// The scene's NIS grade with the photo's adjustments added: brightness to BRIGHTNESS_NEAR / FAR (0x82678F88), contrast to
+    /// CONTRAST_NEAR / FAR (their midpoints as they are, 0x82679D70), saturation to SATURATE_NEAR / FAR (0x8267A250).
+    fn grade(&self, scene: Option<[f32; 16]>) -> [f32; 16] {
+        let mut g = scene.unwrap_or(GRADE_DEFAULT);
+        for side in [0, 7] {
+            g[side] += self.brightness;
+            g[side + 1] += self.contrast;
+            g[side + 3] += self.saturation;
+        }
+        g
+    }
 }
 
 struct Request {
@@ -383,6 +453,8 @@ struct Request {
     audio: bool,
     /// The take's length when it is overwritten ([`Cutscene::stretch`]).
     length: Option<f32>,
+    /// The scene can be skipped ([`Cutscene::allow_skip`]).
+    skippable: bool,
 }
 
 struct Running {
@@ -412,6 +484,10 @@ struct Running {
     playing: Vec<Entity>,
     transition: Option<Transition>,
     subtitles: Vec<Cue>,
+    /// The record's kind, whether it was started skippable, and whether A skipped it ([`Cutscene::skip`]).
+    kind: Option<u8>,
+    skippable: bool,
+    skipped: bool,
 }
 
 struct Track {
@@ -457,7 +533,7 @@ impl Cutscene {
     /// Begin `scene` from `root`/tutorial.json (root: private/skate2-tutorial), until [`Cutscene::stop`].
     /// The scene's audio plays with it.
     pub(crate) fn start(&mut self, root: &Path, scene: &str) {
-        self.request = Some(Request { root: root.to_owned(), scene: scene.to_owned(), audio: true, length: None });
+        self.request = Some(Request { root: root.to_owned(), scene: scene.to_owned(), audio: true, length: None, skippable: false });
         self.stop = false;
     }
     /// [`Cutscene::start`] without the scene's audio, for a queue that plays it itself (the Skate 2 tutorial).
@@ -476,6 +552,36 @@ impl Cutscene {
     /// end) or, without a camera, its record's length (nis-clock.md 2). It holds there until [`Cutscene::stop`].
     pub(crate) fn ended(&self) -> bool {
         self.running.as_ref().filter(|_| !self.stop).is_some_and(|r| r.clock.time >= r.end)
+    }
+    /// NIS-SKIP-STORY (TU3, TRACED 11-09): the starting scene can be skipped (NISPlayer +0x4D, set by its play entry
+    /// 0x8285E968 / 0x8285EC08): a presentation's NIS (0x8257ACA0 plays it with r7 = 1), a lesson's Replay and a reel's
+    /// highlight (vt+0x14 with r9 = 1: 0x8257AD54, 0x82BCE3A8), offline only. Any other scene is not.
+    pub(crate) fn allow_skip(&mut self) {
+        if let Some(request) = self.request.as_mut() {
+            request.skippable = true;
+        }
+    }
+    /// NIS-SKIP-STORY (TU3, TRACED 11-09): A's skip. The in-game state answers AptNext with NISPlayer::Skip (0x825EFF98 ->
+    /// 0x8285F0E8: a scene started skippable and playing); SceneManagerImpl takes its cMsgNISSkip (0x82822D88) unless
+    /// 0x82820068 refuses it: a record kind 6 (the scene db, 0x82823368), a kind 12 / 15 / 18 in its first 2 s on its
+    /// clock (+0x10, 0x8282BB0C), a scene the db lacks (no kind), online (never started skippable here). A skip that takes
+    /// ends the scene through the natural end's path (0x82820978, reason 3): its clock at its end with no FREEZE key left,
+    /// and NISSkipped ([`Cutscene::skipped`]: cMsgNISComplete's +0x4D && +0x260). True when it took.
+    pub(crate) fn skip(&mut self) -> bool {
+        let Some(running) = self.running.as_mut().filter(|_| !self.stop) else { return false };
+        let early = matches!(running.kind, Some(12 | 15 | 18)) && running.clock.time < 2.;
+        if !running.skippable || running.skipped || running.clock.time >= running.end || early || matches!(running.kind, None | Some(6)) {
+            return false;
+        }
+        let keys = running.camera.as_ref().map_or(&[][..], |c| &c.freeze[..]);
+        let snaps = keys.iter().filter(|f| matches!(f.1 as u8, 4 | 5)).count();
+        (running.clock.time, running.clock.hold, running.clock.keys, running.frozen) = (running.end, 0., keys.len(), snaps);
+        running.skipped = true;
+        true
+    }
+    /// NISSkipped: the running scene ended by A's skip ([`Cutscene::skip`]).
+    pub(crate) fn skipped(&self) -> bool {
+        self.running.as_ref().filter(|_| !self.stop).is_some_and(|r| r.skipped)
     }
     /// For tests outside this file: what [`play`] does to the clock, without a world (no actors, audio or ground).
     #[cfg(test)]
@@ -497,6 +603,7 @@ impl Cutscene {
     pub(crate) fn stop(&mut self) {
         self.request = None;
         self.stop = true;
+        self.photo = None;
     }
     /// The cast keys the running scene animates, with the matrix to spawn one at that isn't already placed
     /// (row-major, translation in row 3, as the locators): the scene's base, which its clip moves the actor from.
@@ -547,6 +654,21 @@ impl Cutscene {
         let taken = due > running.frozen;
         running.frozen += taken as usize;
         taken
+    }
+    /// P13b: the running scene's PhotoShot times: its FREEZE_CMD 4 keys (as stretched), which NIS.GetPhotoNISCount counts
+    /// (0x828496C8 -> 0x8285F220) and GetTimeAtPhotoShot reads.
+    pub(crate) fn shots(&self) -> Vec<f32> {
+        let camera = self.running.as_ref().filter(|_| !self.stop).and_then(|r| r.camera.as_ref());
+        camera.map_or_else(Vec::new, |c| c.freeze.iter().filter(|f| f.1 as u8 == 4).map(|f| f.0).collect())
+    }
+    /// P13b: the photo view at shot `time` (cMsgNISPhotoSelect, 0x82822E88: the photo scene's time set to
+    /// GetTimeAtPhotoShot(i)): the scene held there, its FREEZE keys up to it spent.
+    pub(crate) fn hold_at(&mut self, time: f32) {
+        let Some(running) = self.running.as_mut().filter(|_| !self.stop) else { return };
+        let keys = running.camera.as_ref().map_or(&[][..], |c| &c.freeze[..]);
+        let passed = keys.iter().filter(|f| f.0 <= time).count();
+        let snaps = keys.iter().filter(|f| f.0 <= time && matches!(f.1 as u8, 4 | 5)).count();
+        (running.clock.time, running.clock.hold, running.clock.keys, running.frozen) = (time, f32::INFINITY, passed, snaps);
     }
     /// The running scene's time on its clock (subtitle cues are tenths of it: nis-clock.md 3).
     pub(crate) fn time(&self) -> f32 {
@@ -681,6 +803,9 @@ fn load(request: &Request, bones: &[String], female: bool, face: &[(String, Mat4
         playing: Vec::new(),
         transition: data.transition,
         subtitles: data.subtitles.clone(),
+        kind: data.kind,
+        skippable: request.skippable,
+        skipped: false,
     })
 }
 
@@ -925,17 +1050,22 @@ fn frame(
     };
     let s = camera.at(running.clock.time);
     let (eye, look) = running.eye_look(camera, &s);
+    // P13b: the photo view turns the look about the eye, adds its lens to the field of view and its grade to the scene's.
+    let photo = cutscene.photo;
+    let look = photo.map_or(look, |p| eye + p.aim(look - eye));
     for (mut transform, mut projection) in &mut cameras {
         *transform = Transform::from_translation(eye).looking_at(look, Vec3::Y);
         transform.rotate_local_z(s[7]);
         if let Projection::Perspective(p) = &mut *projection {
-            p.fov = s[8];
+            p.fov = s[8] + photo.map_or(0., |p| p.lens.to_radians());
         }
     }
     // The shot's post overrides over the map's (Skate 2 maps' grading draws them).
     if let Some(mut post) = post {
+        let grade = camera.grade_at(running.clock.time);
         post.set_if_neq(crate::retail_render::ShotPost { lens: s[10], exposure: s[11], bloom: Vec2::new(s[12], s[13]),
-            sun: Vec3::new(s[14], s[15], s[16]), scene: true });
+            sun: Vec3::new(s[14], s[15], s[16]), grade: photo.map_or(grade, |p| Some(p.grade(grade))), scene: true,
+            adjust: camera.lens_at(running.clock.time), photo: photo.is_some() });
     }
     let speed = running.clock.game.speed(&s);
     if speed != 1. || cutscene.scaled {
@@ -970,6 +1100,42 @@ mod tests {
     fn samples(poser: &Poser, clip: &str) -> Vec<f32> {
         let length = poser.length(clip).unwrap();
         (0..=120).map(|k| length * k as f32 / 120.).collect()
+    }
+
+    /// NIS-SKIP-STORY (TU3, TRACED 11-09): A's skip (NISPlayer::Skip 0x8285F0E8, then SceneManagerImpl's check 0x82820068)
+    /// takes a scene started skippable (+0x4D) and ends it as its natural end does, NISSkipped: not a record kind 6 (the
+    /// scene db's 0x82823368), not a kind 12 / 15 / 18 in its first 2 s, not a scene of no known kind; once.
+    #[test]
+    fn a_skippable_scene_skips_by_its_record_kind() {
+        let dir = std::env::temp_dir().join(format!("cutscene-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cam.json"), r#"{"space":0,"samples":[[0,0,0,0,0,0,1,0,1,1],[10,0,0,0,0,0,1,0,1,1]]}"#).unwrap();
+        let scenes = r#"{"scenes":{"tut":{"origin":[0,0,0],"tracks":[],"camera":"cam.json","kind":19},
+            "reda":{"origin":[0,0,0],"tracks":[],"camera":"cam.json","kind":18},
+            "photo":{"origin":[0,0,0],"tracks":[],"camera":"cam.json","kind":6},
+            "old":{"origin":[0,0,0],"tracks":[],"camera":"cam.json"}}}"#;
+        std::fs::write(dir.join("tutorial.json"), scenes).unwrap();
+        let mut cutscene = Cutscene::default();
+        let mut at = |scene: &str, time: f32, skippable: bool| {
+            cutscene.start(&dir, scene);
+            if skippable {
+                cutscene.allow_skip();
+            }
+            let mut running = load(cutscene.request.take().as_ref().unwrap(), &[], false, &[]).unwrap();
+            running.clock.time = time;
+            cutscene.running = Some(running);
+            let took = cutscene.skip();
+            (took, cutscene.ended(), cutscene.skipped())
+        };
+        assert_eq!(at("tut", 0.5, true), (true, true, true), "a story scene, at once");
+        assert_eq!(at("tut", 0.5, false), (false, false, false), "not started skippable");
+        assert_eq!(at("reda", 1.9, true), (false, false, false), "kind 18 in its first 2 s");
+        assert_eq!(at("reda", 2., true), (true, true, true));
+        assert_eq!(at("photo", 5., true), (false, false, false), "kind 6");
+        assert_eq!(at("old", 5., true), (false, false, false), "no kind: the scene db lacks it");
+        at("tut", 0.5, true);
+        assert!(!cutscene.skip(), "once");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Bug 10-09 #10: an online NIS opens out of SceneManagerImpl's transition (black, or BloomToWhite), 1 s.
@@ -1015,6 +1181,20 @@ mod tests {
         cutscene.start(&dir, "quiet");
         assert!(audio(&cutscene).is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 1.2: a Skate 1 shot's fisheye h/v ratios (scene_camera's `lens` [t, h, v]) between rows, (1, 1) without the
+    /// table; a stretch moves the rows with the take.
+    #[test]
+    fn a_shots_fisheye_ratios_follow_its_lens_rows() {
+        let json = |lens: &str| format!(r#"{{"space":1,"samples":[[0,0,0,0,0,0,1,0,1,1],[2,0,0,0,0,0,1,0,1,1]]{lens}}}"#);
+        let plain: Camera = serde_json::from_str(&json("")).unwrap();
+        assert_eq!(plain.lens_at(1.), Vec2::ONE);
+        let mut camera: Camera = serde_json::from_str(&json(r#","lens":[[0,0.9,0.92],[2,1,1]]"#)).unwrap();
+        assert!(camera.lens_at(1.).distance(Vec2::new(0.95, 0.96)) < 1e-6, "{}", camera.lens_at(1.));
+        assert_eq!(camera.lens_at(5.), Vec2::ONE, "the last row after the end");
+        camera.stretch(4.);
+        assert!(camera.lens_at(2.).distance(Vec2::new(0.95, 0.96)) < 1e-6, "{}", camera.lens_at(2.));
     }
 
     /// Item 10: a Skate 1 scene's OVERLAY track (`s1_overlay`, kept out of its camera) keys the overlays as a camera's.
@@ -1727,5 +1907,39 @@ mod tests {
         let at = bones.iter().position(|b| b == "TRAJECTORY").unwrap();
         let trajectory = anim.pose(0., &[]).unwrap()[at].w_axis.truncate();
         assert!(trajectory.abs_diff_eq(Vec3::new(-485.65, 194.80, -1973.15), 0.01), "{trajectory}");
+    }
+
+    /// P13b: a photo scene's shots are its FREEZE_CMD 4 keys as stretched (NIS.GetPhotoNISCount, 0x8285F220); hold_at puts the
+    /// scene at one and holds it there with no snap left to hand out (cMsgNISPhotoSelect, 0x82822E88); the photo view yaws
+    /// the look about the eye, adds its lens to the field of view and its grade to the scene's (PhotoView), and stop ends it.
+    #[test]
+    fn a_photo_scene_holds_at_its_shots_under_the_photo_view() {
+        let camera = r#"{"space":1,"samples":[[0,0,0,0,0,0,1,0,1,1],[5,0,0,0,0,0,1,0,1,1]],"freeze":[[1,4,10],[2,1,10],[3,4,10]]}"#;
+        let dir = clock_scene("photo", ONE_SCENE, camera, "skate3-career");
+        let mut cutscene = Cutscene::default();
+        cutscene.start(&dir, "s");
+        cutscene.stretch(2.5);
+        cutscene.run_for_test(0.);
+        assert_eq!(cutscene.shots(), [0.5, 1.5], "the CMD 4 keys, the take stretched by half");
+        cutscene.hold_at(1.5);
+        cutscene.run_for_test(1.);
+        assert_eq!((cutscene.time(), cutscene.rate(), cutscene.take_freeze()), (1.5, 0., false), "held at the shot");
+        cutscene.photo = Some(PhotoView { turn: Vec2::new(90., 0.), lens: 10., brightness: 0.1, ..default() });
+        let mut app = App::new();
+        app.insert_resource(cutscene).init_resource::<Time<Virtual>>().insert_resource(crate::retail_render::ShotPost::default());
+        let eye = app.world_mut().spawn((crate::camera::GameplayCamera, Transform::default(), Projection::Perspective(default()))).id();
+        app.add_systems(Update, frame);
+        app.update();
+        let forward = *app.world().get::<Transform>(eye).unwrap().forward();
+        assert!(forward.abs_diff_eq(Vec3::X, 1e-4), "looking down +z, yawed 90 degrees: {forward}");
+        let Projection::Perspective(p) = app.world().get::<Projection>(eye).unwrap() else { panic!() };
+        assert!((p.fov - (1. + 10_f32.to_radians())).abs() < 1e-5, "{}", p.fov);
+        let post = *app.world().resource::<crate::retail_render::ShotPost>();
+        let mut graded = GRADE_DEFAULT;
+        (graded[0], graded[7]) = (0.1, 0.1);
+        assert_eq!((post.grade, post.photo), (Some(graded), true));
+        app.world_mut().resource_mut::<Cutscene>().stop();
+        assert_eq!(app.world().resource::<Cutscene>().photo, None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

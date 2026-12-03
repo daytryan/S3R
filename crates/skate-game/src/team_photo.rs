@@ -546,6 +546,85 @@ fn shoot(
     }
 }
 
+/// Tests: the clothing library as the game loads it (the install's library-v3.json).
+#[cfg(test)]
+pub(crate) fn test_parts(assets: &std::path::Path) -> Parts {
+    let path = crate::customiser_parts::asset_directory(assets).join("library-v3.json");
+    let library: crate::customiser_parts::Library = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    Parts::for_assets(library, assets.to_path_buf())
+}
+
+/// Tests: a windowless app on the GPU with the engine's photo render (PhotoPlugin: an offscreen camera into an Image
+/// target per job, read back into the photo cache) and what it draws with; nothing of the game is started.
+#[cfg(test)]
+pub(crate) fn gpu_app(assets: &std::path::Path, parts: Parts) -> App {
+    use bevy::{
+        render::{
+            RenderPlugin,
+            pipelined_rendering::PipelinedRenderingPlugin,
+            settings::{Backends, RenderCreation, WgpuSettings},
+        },
+        window::{ExitCondition, WindowPlugin},
+        winit::WinitPlugin,
+    };
+    // A photo that is not drawn says why with warn!; LogPlugin is off here, so a plain subscriber shows it.
+    let _ = bevy::log::tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
+    let mut app = App::new();
+    app.add_plugins(
+        crate::app::without_dlss(DefaultPlugins
+            .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, close_when_requested: false, ..default() })
+            .set(RenderPlugin {
+                render_creation: RenderCreation::Automatic(WgpuSettings { backends: Some(Backends::VULKAN | Backends::DX12), ..default() }),
+                ..default()
+            })
+            .set(AssetPlugin { file_path: assets.to_string_lossy().into_owned(), ..default() })
+            .disable::<WinitPlugin>()
+            .disable::<bevy::log::LogPlugin>()
+            .disable::<PipelinedRenderingPlugin>()
+            .disable::<bevy::gilrs::GilrsPlugin>()),
+    );
+    crate::customiser_material::register(&mut app);
+    crate::retail_character::lighting_for_tests(&mut app);
+    #[derive(Resource)]
+    struct Keep(#[allow(dead_code)] Handle<Shader>);
+    let common = Shader::from_wgsl(include_str!("retail_character_common.wgsl"), "retail_character_common.wgsl");
+    let handle = app.world_mut().resource_mut::<Assets<Shader>>().add(common);
+    app.insert_resource(Keep(handle));
+    let config = crate::config::Config {
+        asset_root: assets.to_path_buf(),
+        verification_capture: None,
+        hero_clip: None,
+        skate2_physics_dir: None,
+        physics_override: None,
+        map: None,
+        map_path: None,
+        difficulty: default(),
+        check_assets: false,
+        start_paused: false,
+        multiplayer: default(),
+        map_fingerprint: 0,
+        teleport: None,
+    };
+    app.insert_resource(parts).insert_resource(config).add_plugins(PhotoPlugin);
+    app.finish();
+    app.cleanup();
+    app
+}
+
+/// Tests: `jobs` drawn (or found in the cache) by `app` within 300 s; the finished ones.
+#[cfg(test)]
+pub(crate) fn draw_for_tests(app: &mut App, jobs: &[PhotoJob]) -> Vec<PhotoDone> {
+    let started = std::time::Instant::now();
+    for job in jobs {
+        app.world_mut().resource_mut::<Photos>().request(job.clone());
+    }
+    while !app.world().resource::<Photos>().idle() && started.elapsed().as_secs() < 300 {
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    std::mem::take(&mut app.world_mut().resource_mut::<Photos>().finished)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,59 +757,10 @@ mod tests {
     #[test]
     #[ignore]
     fn the_card_photos_draw_full_body_and_come_back_from_the_cache() {
-        use bevy::{
-            render::{
-                RenderPlugin,
-                pipelined_rendering::PipelinedRenderingPlugin,
-                settings::{Backends, RenderCreation, WgpuSettings},
-            },
-            window::{ExitCondition, WindowPlugin},
-            winit::WinitPlugin,
-        };
-        // A photo that is not drawn says why with warn!; LogPlugin is off here, so a plain subscriber shows it.
-        let _ = bevy::log::tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
         let assets = PathBuf::from(std::env::var("SKATE3_ASSET_ROOT").expect("SKATE3_ASSET_ROOT"));
         let boot = PathBuf::from(std::env::var("SKATE_BOOT_ROOT").expect("SKATE_BOOT_ROOT"));
         let team: crate::team_select::TeamFile = serde_json::from_slice(&std::fs::read(boot.join("runtime/team.json")).unwrap()).unwrap();
-        let library_path = crate::customiser_parts::asset_directory(&assets).join("library-v3.json");
-        let library: crate::customiser_parts::Library = serde_json::from_slice(&std::fs::read(&library_path).unwrap()).unwrap();
-        let mut app = App::new();
-        app.add_plugins(
-            crate::app::without_dlss(DefaultPlugins
-                .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, close_when_requested: false, ..default() })
-                .set(RenderPlugin {
-                    render_creation: RenderCreation::Automatic(WgpuSettings { backends: Some(Backends::VULKAN | Backends::DX12), ..default() }),
-                    ..default()
-                })
-                .set(AssetPlugin { file_path: assets.to_string_lossy().into_owned(), ..default() })
-                .disable::<WinitPlugin>()
-                .disable::<bevy::log::LogPlugin>()
-                .disable::<PipelinedRenderingPlugin>()
-                .disable::<bevy::gilrs::GilrsPlugin>()),
-        );
-        crate::customiser_material::register(&mut app);
-        crate::retail_character::lighting_for_tests(&mut app);
-        #[derive(Resource)]
-        struct Keep(#[allow(dead_code)] Handle<Shader>);
-        let common = Shader::from_wgsl(include_str!("retail_character_common.wgsl"), "retail_character_common.wgsl");
-        let handle = app.world_mut().resource_mut::<Assets<Shader>>().add(common);
-        app.insert_resource(Keep(handle));
-        let parts = Parts::for_assets(library, assets.clone());
-        let config = crate::config::Config {
-            asset_root: assets.clone(),
-            verification_capture: None,
-            hero_clip: None,
-            skate2_physics_dir: None,
-            physics_override: None,
-            map: None,
-            map_path: None,
-            difficulty: default(),
-            check_assets: false,
-            start_paused: false,
-            multiplayer: default(),
-            map_fingerprint: 0,
-            teleport: None,
-        };
+        let parts = test_parts(&assets);
         // The presets as the library resolves them (the boot data's converted recipes, preset 03's female-flagged
         // socks included; one it refuses is reported, not drawn).
         let looks: Vec<Value> = team
@@ -751,19 +781,10 @@ mod tests {
             .collect();
         let dir = jobs[0].file.parent().unwrap().to_path_buf();
         let _ = std::fs::remove_dir_all(&dir);
-        app.insert_resource(parts).insert_resource(config).add_plugins(PhotoPlugin);
-        app.finish();
-        app.cleanup();
+        let mut app = gpu_app(&assets, parts);
         let started = std::time::Instant::now();
-        for job in &jobs {
-            app.world_mut().resource_mut::<Photos>().request(job.clone());
-        }
-        while !app.world().resource::<Photos>().idle() && started.elapsed().as_secs() < 300 {
-            app.update();
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
+        let done = draw_for_tests(&mut app, &jobs);
         let cold = started.elapsed();
-        let done = std::mem::take(&mut app.world_mut().resource_mut::<Photos>().finished);
         assert_eq!(done.len(), 5, "five photos");
         let undrawn: Vec<&str> = done.iter().filter(|d| d.file.is_none()).map(|d| d.key.as_str()).collect();
         assert!(undrawn.is_empty(), "not drawn: {undrawn:?}");

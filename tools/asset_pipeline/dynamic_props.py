@@ -179,6 +179,14 @@ def template_collision(raw, decode_mesh, wanted=None):
     return result
 
 
+def template_rows(raw):
+    """Per DMO template id, its livingworld_dynamicobject_characteristics row: the EB000D tInstance row's vault key
+    at +120 (+112 holds `default`). Its Mass weighs the DMO for the AI's ObstacleAvoider (TU3 0x82464448:
+    [X+0xD0]+0x130, the class layout's Mass)."""
+    return {f'{struct.unpack_from(">Q", raw, at+104)[0]:016X}': f'{struct.unpack_from(">Q", raw, at+120)[0]:016X}'
+            for _, at, _ in records(raw, 0xEB000D, 160)}
+
+
 def template_grabs(raw):
     """Template ids with GRABDATA: an EB001F among the records from the EB000D row's model (+128) to its EB000A (+132).
     INFERRED: grouping by that span; Skate 2's wood panel (no EB001F) is the one prop retail never lets you grab."""
@@ -228,6 +236,7 @@ def catalog(cache_roots):
             table.parse()
             roles = set(role for mesh in model['meshes'] for role in mesh['retail_texture_ids'])
             bindings = texture_groups(raw, table, roles)
+            rows = template_rows(raw)
             for key, definition in template_meshes(raw).items():
                 meshes = [copy.deepcopy(mesh) for mesh in model['meshes'] if mesh['source_offsets']['mesh_info'] in definition['mesh_info']]
                 for mesh in meshes:
@@ -240,7 +249,8 @@ def catalog(cache_roots):
                     raise ValueError('DMO model geometry omitted '+key)
                 if key in templates:
                     raise ValueError('Conflicting DMO template '+key)
-                templates[key] = dict(definition, meshes=meshes, npz=root/model['npz'], asset_id=model['asset_id'])
+                templates[key] = dict(definition, meshes=meshes, npz=root/model['npz'], asset_id=model['asset_id'],
+                                      characteristics=rows.get(key))
     return templates, textures
 
 
@@ -303,6 +313,7 @@ def write_package(map_name, district_name, placements, templates, textures, outp
             path = f'{number}.npz'; np.savez(root/path, **arrays)
             models.append(dict(asset_id=item['instance_id'], meshes=meshes, npz=path))
             report['instances'].append(dict(item, model_asset=template['asset_id'], meshes=len(meshes),
+                                            characteristics=template.get('characteristics'),
                                             **(annotate(item, transform) if annotate else {})))
         if models:
             manifest = dict(map_name=map_name, district_name=district_name,

@@ -50,6 +50,8 @@ fn the_game_side_boots_over_the_engine_runtime() {
         &read("skatercollections.bin"),
     )
     .unwrap();
+    // As the game's GameSide::build: the reverb network's wiring and modulators before the boot.
+    runtime.wire_environment().unwrap();
     let (result, traces) = runtime.game_boot(vault, title_files(roots(&assets)));
     for (i, trace) in traces.iter().enumerate() {
         eprintln!("step {i}: {} distinct calls", trace.calls.len());
@@ -113,6 +115,10 @@ fn the_game_side_boots_over_the_engine_runtime() {
     }
     let mut loudest = 0f32;
     let mut energy = 0f64;
+    // `SKATE_PCM_OUT`: every pumped sample (f32, little-endian) to that file, for comparing a native
+    // run (`SKATE_AUDIO_NATIVE`) with an interpreted one byte for byte.
+    let pcm_out = std::env::var_os("SKATE_PCM_OUT");
+    let mut pcm = Vec::new();
     for frame in 0..frames {
         if let Err(e) = runtime.game_publish(&skater) {
             panic!("frame {frame} record: {e}");
@@ -140,6 +146,9 @@ fn the_game_side_boots_over_the_engine_runtime() {
                     panic!("frame {frame} pump: {e} (in {near:?} +{:#x})", near.as_ref().map_or(0, |n| e.address - n.1));
                 }
             };
+            if pcm_out.is_some() {
+                pcm.extend(block.iter().flat_map(|v| v.to_le_bytes()));
+            }
             for v in block {
                 peak = peak.max(v.abs());
                 energy += f64::from(v) * f64::from(v);
@@ -201,7 +210,14 @@ fn the_game_side_boots_over_the_engine_runtime() {
         let v: Vec<f32> = (0..32).map(|i| g.f32(l + 4 * i).unwrap_or(f32::NAN)).collect();
         eprintln!("listener {l:08X}: {v:?}");
     }
+    if let Some(path) = pcm_out {
+        std::fs::write(path, &pcm).expect("PCM written");
+    }
     eprintln!("RAN {frames} frames; energy {energy} voices {:?}", runtime.stats());
+    // SKATE_AUDIO_SHADOW: every ported function the frames reached, checked against the original.
+    for (function, t) in skate_audio_core::shadow::totals() {
+        eprintln!("SHADOW {function:08X}: {} calls equal, {} bytes compared", t.calls, t.bytes);
+    }
 }
 
 /// A first play: the game side's boot on an empty PCM cache (run with LOCALAPPDATA pointed at an empty folder), with
@@ -791,6 +807,9 @@ fn front_end_sounds_play_through_the_original_code() {
         eprintln!("fe {id:016X}: queued {queued} peak {peak} (bed {quiet})");
         assert!(queued > 0 || peak > quiet * 1.5, "fe sound {id:016X} started nothing");
     }
+    // A key with no FE sound: the lookup misses and nothing plays.
+    runtime.game_fe_sound(crate::attrib_hash::hash("no_such_fe_sound")).unwrap();
+    step(&mut runtime, 5);
 }
 
 /// The traffic sounds as retail plays them (item 24c): the root loads the traffic banks (`sub_82487168`), the cars
@@ -1025,4 +1044,178 @@ fn the_held_wedge_drags_through_the_original_code() {
     assert_eq!(slide.len(), 1, "restarted on contact");
     let (_, seen) = run(&mut runtime, &[wedge(true, 0.2, true)], 2);
     assert!(released(&seen, slide[0].0), "no release at 0.2 m/s");
+}
+
+/// The game side booted as [`the_game_side_boots_over_the_engine_runtime`] boots it.
+fn booted(assets: &Path) -> AuthoredRuntime {
+    let cache = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|root| root.join("Skate3RustEngine/audio-pcm-cache"));
+    let catalog = PlayerAudioCatalog::from_assets(assets, cache.as_deref()).unwrap();
+    let mixmap = catalog.mixmap.clone().unwrap();
+    let mut runtime = AuthoredRuntime::new(catalog.guest, vec![], vec![]).unwrap();
+    runtime.load_mixmap(&mixmap).unwrap();
+    let db = assets.join("private/stock/data/db");
+    let read = |name: &str| std::fs::read(db.join(name)).unwrap();
+    let vault = skate_audio_core::attrib::Vault::parse(
+        &read("skaterschema.vlt"),
+        &read("skaterschema.bin"),
+        &read("skatercollections.vlt"),
+        &read("skatercollections.bin"),
+    )
+    .unwrap();
+    runtime.wire_environment().unwrap();
+    let (result, _) = runtime.game_boot(vault, title_files(roots(assets)));
+    result.unwrap();
+    runtime
+}
+
+/// The audio system's timed-event handlers run only on in-game events no test frame sends, so the
+/// boot and frame shadows never reach them: called here on random messages (and random values in
+/// the system fields they branch on), each port must leave the bytes its original leaves
+/// (`SKATE_AUDIO_SHADOW=1`; `SKATE_EVENT_ROUNDS`, default 200, calls per handler).
+#[test]
+#[ignore = "needs an installation (SKATE_ASSETS) and SKATE_AUDIO_SHADOW=1"]
+fn the_event_handlers_match_their_originals_on_random_messages() {
+    let Some(assets) = assets() else { return };
+    assert!(skate_audio_core::shadow::enabled(), "set SKATE_AUDIO_SHADOW=1");
+    const HANDLERS: [u32; 15] = [
+        0x8248_AA00, 0x8248_AA10, 0x8248_B178, 0x8248_B248, 0x8248_B918, 0x8248_BA20, 0x8248_BFC8, 0x8248_C000,
+        0x8248_C218, 0x8248_C268, 0x8248_C380, 0x8248_C398, 0x8248_C470, 0x8248_C988, 0x8248_CBD8,
+    ];
+    // Words the handlers compare against, and some raw ones.
+    const PICKS: [u32; 25] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 0xD, 0x23, 0x24, 0x27, 0x28, 0x29, 0x2E, 0x30, 0x68, 0x11F, 0x6006, 0x6008,
+        0x6038, 0x6047, 0x604A, 0x3F80_0000, 0xFFFF_FFFF,
+    ];
+    // System fields the handlers branch on (none of them a pointer).
+    const GATES: [u32; 9] = [0x354, 0x408, 0x3E8, 0x40C, 0x444, 0x45C, 0x4B0, 0x3E5, 0x3AC];
+    // Under every frame the calls make (the stack grows down from its top).
+    const MESSAGE: u32 = skate_audio_core::game::GAME_STACK + 0x1000;
+    let rounds: usize = std::env::var("SKATE_EVENT_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let mut runtime = booted(&assets);
+    let system = runtime.guest().u32(0x830C_FDC4).unwrap();
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (mut ran, mut faults, mut mismatches) = (0usize, 0usize, Vec::new());
+    for round in 0..rounds {
+        for target in HANDLERS {
+            let g = runtime.guest_mut();
+            for k in 0..0x28u32 {
+                let r = next();
+                let word = if r % 3 == 0 { (r >> 16) as u32 } else { PICKS[(r >> 8) as usize % PICKS.len()] };
+                g.set_u32(MESSAGE + 4 * k, word).unwrap();
+            }
+            for gate in GATES {
+                let r = next();
+                if r % 4 == 0 {
+                    let pick = PICKS[(r >> 8) as usize % PICKS.len()];
+                    if gate == 0x3E5 || gate == 0x3AC {
+                        g.set_u8(system + gate, pick as u8).unwrap();
+                    } else {
+                        g.set_u32(system + gate, pick).unwrap();
+                    }
+                }
+            }
+            match runtime.game_call(target, &[u64::from(system), u64::from(MESSAGE)]) {
+                Ok(_) => ran += 1,
+                Err(e) if e.to_string().contains("shadow:") => mismatches.push(format!("{target:08X} round {round}: {e}")),
+                Err(_) => faults += 1,
+            }
+        }
+    }
+    dump_profile();
+    eprintln!("event handlers: {ran} ran, {faults} stopped in both, {} mismatches", mismatches.len());
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+}
+
+/// The event mixes' envelope steps (`sub_82950D40` ADSR, `sub_82951148` attack-hold-release,
+/// `sub_82951440` attack-release) run only on event mixes no test frame starts: called here on random
+/// envelope states whose float fields include NaN, the infinities and the zeros (where `fcmpu` and
+/// `ble`/`bge` part ways with `<=`/`>=`), each port must leave the bytes its original leaves
+/// (`SKATE_AUDIO_SHADOW=1`; `SKATE_ENVELOPE_ROUNDS`, default 3000, states per step).
+#[test]
+#[ignore = "needs an installation (SKATE_ASSETS) and SKATE_AUDIO_SHADOW=1"]
+fn the_envelope_steps_match_their_originals_on_random_states() {
+    let Some(assets) = assets() else { return };
+    assert!(skate_audio_core::shadow::enabled(), "set SKATE_AUDIO_SHADOW=1");
+    const STEPS: [u32; 3] = [0x8295_0D40, 0x8295_1148, 0x8295_1440];
+    // Under every frame the calls make: the pair, its entry and record, the block and the trigger word.
+    const BASE: u32 = skate_audio_core::game::GAME_STACK + 0x1000;
+    let (pair, entry, record, block, trigger) = (BASE, BASE + 0x10, BASE + 0x20, BASE + 0x40, BASE + 0x80);
+    let rounds: usize = std::env::var("SKATE_ENVELOPE_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let mut runtime = booted(&assets);
+    // NaN of both signs, the infinities, the zeros, the short span (16.666) and times around it.
+    let short = runtime.guest().u32(0x822F_8ADC).unwrap();
+    let floats: [u32; 14] = [
+        0x7FC0_0000, 0xFFC0_0000, 0x7F80_0000, 0xFF80_0000, 0, 0x8000_0000, short, 0x4180_0000, 0x4188_0000,
+        0x3F80_0000, 0x40A0_0000, 0x4248_0000, 0x447A_0000, 0xC0A0_0000,
+    ];
+    let mut state = 0xD1B5_4A32_D192_ED03u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let (mut ran, mut faults, mut mismatches) = (0usize, 0usize, Vec::new());
+    for round in 0..rounds {
+        for target in STEPS {
+            let g = runtime.guest_mut();
+            g.set_u32(pair, entry).unwrap();
+            g.set_u32(pair + 4, block).unwrap();
+            g.set_u32(entry, record).unwrap();
+            // The hold (bit 8) and retrigger (bit 10) flags; curve kinds 0..15 at bits 12..15; the
+            // sustain in the high half of +0x14.
+            // A retriggering envelope whose trigger is on restarts its attack at the attack's end from
+            // the release, and the attack-release one bounces back forever (the original too, by
+            // design): the retrigger flag only with the trigger off.
+            let on = next() % 2 == 1;
+            let flags = (next() as u32) & if on { 0x100 } else { 0x500 };
+            g.set_u32(record, flags).unwrap();
+            for offset in [0xCu32, 0x10, 0x14] {
+                let r = next();
+                let mut word = ((r & 0xF) as u32) << 12;
+                if offset == 0x14 {
+                    word |= (((r >> 8) % 0x8000) as u32) << 16;
+                }
+                g.set_u32(record + offset, word).unwrap();
+            }
+            g.set_u32(block, (next() % 6) as u32).unwrap();
+            for offset in [4u32, 0xC, 0x20, 0x24, 0x28, 0x2C] {
+                let r = next();
+                let word = if r % 5 == 0 {
+                    (((r >> 8) % 100_000) as f32 / 10.0).to_bits()
+                } else {
+                    floats[(r >> 8) as usize % floats.len()]
+                };
+                g.set_u32(block + offset, word).unwrap();
+            }
+            g.set_u32(block + 8, (next() % 0x8000) as u32).unwrap();
+            g.set_u32(block + 0x1C, (next() % 0x8000) as u32).unwrap();
+            g.set_u32(block + 0x10, trigger).unwrap();
+            g.set_u32(trigger, u32::from(on)).unwrap();
+            match runtime.game_call(target, &[u64::from(pair)]) {
+                Ok(_) => ran += 1,
+                Err(e) if e.to_string().contains("shadow:") => mismatches.push(format!("{target:08X} round {round}: {e}")),
+                Err(_) => faults += 1,
+            }
+        }
+    }
+    eprintln!("envelope steps: {ran} ran, {faults} stopped in both, {} mismatches", mismatches.len());
+    assert!(ran > 0, "no step ran");
+    assert!(mismatches.is_empty(), "{} mismatches, first: {:#?}", mismatches.len(), &mismatches[..mismatches.len().min(5)]);
+}
+
+/// `SKATE_AUDIO_PROFILE_OUT` (with `SKATE_AUDIO_PROFILE`): every function interpreted so far in this
+/// process, the originals the shadow ran included, as TSV (address, calls, own instructions): what is unported.
+pub(super) fn dump_profile() {
+    if let Some(path) = std::env::var_os("SKATE_AUDIO_PROFILE_OUT").filter(|_| skate_audio_core::ppc::profiling()) {
+        let rows = skate_audio_core::ppc::profile();
+        let text: String = rows.iter().map(|(at, [calls, own])| format!("{at:08X}\t{calls}\t{own}\n")).collect();
+        std::fs::write(path, text).expect("profile written");
+    }
 }

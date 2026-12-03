@@ -438,6 +438,11 @@ pub fn decode_title_bank(
         return Ok(Vec::new());
     }
     let path = cache.map(|root| root.join(format!("{name}.{:016x}.v3.pcm", fingerprint(bytes))));
+    // A whole decode in the cache plays from the file where it lies, not a copy in memory: retail streams its beds from
+    // the disc, and a city's beds and banks held over 1 GB of PCM (RAM work 11-07).
+    if let Some(mapped) = path.as_deref().and_then(|path| map_cache_ranges(path, bytes, &ranges)) {
+        return Ok(sources(name, mapped));
+    }
     // A bank with samples that do not decode is cached as the ones that do, with their starts in
     // a `.idx` beside it (without it such a bank was decoded again on every boot: seconds each).
     // `v5p`: the samples ffmpeg cut short (a chunk's last byte left out, a flush frame ending a
@@ -453,7 +458,11 @@ pub fn decode_title_bank(
         None => match decode_ranges(name, bytes, &ranges) {
             Ok(decoded) => {
                 if let Some(path) = path.as_deref() {
-                    let _ = write_cache(path, bytes, &decoded);
+                    if write_cache(path, bytes, &decoded).is_ok() {
+                        if let Some(mapped) = map_cache_ranges(path, bytes, &ranges) {
+                            return Ok(sources(name, mapped));
+                        }
+                    }
                 }
                 decoded
             }
@@ -476,9 +485,22 @@ pub fn decode_title_bank(
             }
         },
     };
-    let mut out = Vec::with_capacity(decoded.len());
-    for (index, (offset, header, samples)) in decoded.into_iter().enumerate() {
-        let Ok(source) = PcmSource::new(Arc::from(samples), header.channels()) else {
+    let owned = decoded.into_iter().map(|(offset, header, samples)| {
+        let source = PcmSource::new(Arc::from(samples), header.channels());
+        (offset, header, source)
+    });
+    Ok(sources(name, owned))
+}
+
+/// Each decoded sample's source at its offset, looping where its header says; one that does not frame or loop is left
+/// out (it plays as silence).
+fn sources(
+    name: &str,
+    decoded: impl IntoIterator<Item = (u32, eaac::Header, skate_audio_core::Result<PcmSource>)>,
+) -> Vec<(u32, CachedPcm)> {
+    let mut out = Vec::new();
+    for (index, (offset, header, source)) in decoded.into_iter().enumerate() {
+        let Ok(source) = source else {
             continue;
         };
         let source = match header.loop_start {
@@ -493,7 +515,43 @@ pub fn decode_title_bank(
         };
         out.push((offset, CachedPcm { source, sample_rate: header.sample_rate }));
     }
-    Ok(out)
+    out
+}
+
+/// [`read_cache_ranges`]'s decode mapped instead of read, with the same checks: each sample's source reads its frames in
+/// the file as it plays. Every sample holds the bank's one mapping through a handle of its own, so
+/// [`PcmSource::is_shared`] still counts that sample's holders (title.rs lets a bank go once no runtime holds it).
+fn map_cache_ranges(
+    path: &Path,
+    bank: &[u8],
+    ranges: &[std::ops::Range<usize>],
+) -> Option<Vec<(u32, eaac::Header, skate_audio_core::Result<PcmSource>)>> {
+    let map = skate_audio_core::pcm::map_file(path).ok()?;
+    let bytes = AsRef::<[u8]>::as_ref(&*map);
+    if bytes.get(..8)? != CACHE_MAGIC || bytes.get(8..8 + bank.len())? != bank {
+        return None;
+    }
+    touch_cache(path);
+    let mut cursor = 8 + bank.len();
+    let mut mapped = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let header = eaac::Header::parse(bank.get(range.clone())?, 0).ok()?;
+        let end = cursor.checked_add(header.num_samples as usize * usize::from(header.channels()) * 2)?;
+        bytes.get(cursor..end)?;
+        let held: skate_audio_core::pcm::SampleBytes = Arc::new(Held(map.clone()));
+        mapped.push((range.start as u32, header, PcmSource::from_le_bytes(held, cursor..end, header.channels())));
+        cursor = end;
+    }
+    (cursor == bytes.len()).then_some(mapped)
+}
+
+/// One sample's own handle on its bank's mapped decode ([`map_cache_ranges`]).
+struct Held(skate_audio_core::pcm::SampleBytes);
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        (*self.0).as_ref()
+    }
 }
 
 fn decode_bank(name: &str, bytes: &[u8], bank: &banks::Abk) -> Result<Decoded, Error> {
@@ -869,6 +927,78 @@ mod cache_tests {
         assert!(Arc::ptr_eq(&held, &shared) && shared.as_slice() == b"first");
         drop((held, shared));
         assert_eq!(read_archive(&path).unwrap().as_slice(), b"second");
+    }
+
+    /// RAM work 11-07: a decode in the cache plays from its file, reading what a copy in memory held, the header's loop
+    /// kept; and each sample of a bank holds the one mapping on its own, so the shared decode (title.rs) still lets a bank
+    /// go once no runtime holds its samples.
+    #[test]
+    fn a_cached_decode_plays_from_its_file() {
+        let cache = dir("mapped");
+        // EA-XMA stereo 48 kHz resident streams of 4 frames (the first looping from frame 1), headers only: no decode runs.
+        let stream = |looping: bool| {
+            let mut s = vec![0x03, 0x04, 0xBB, 0x80];
+            s.extend_from_slice(if looping { &[0x20, 0, 0, 4, 0, 0, 0, 1] } else { &[0, 0, 0, 4] });
+            s.extend([0xEE; 3]);
+            s
+        };
+        let samples = vec![i16::MIN, -1, 0, 1, 12345, i16::MAX, -20000, 300];
+        let owned = PcmSource::new(Arc::from(samples.clone()), 2).unwrap();
+        let same = |source: &PcmSource, what: &str| {
+            assert!(source.samples().is_none(), "{what}: read from the file");
+            assert_eq!(source.frames(), 4, "{what}");
+            for (frame, channel) in (0..4).flat_map(|f| (0..2).map(move |c| (f, c))) {
+                assert_eq!(source.sample(frame, channel), owned.sample(frame, channel), "{what} {frame}/{channel}");
+            }
+        };
+        let bed = stream(true);
+        let decoded: Decoded = vec![(0, eaac::Header::parse(&bed, 0).unwrap(), samples.clone())];
+        write_cache(&cache.join(format!("bed.snr.{:016x}.v3.pcm", fingerprint(&bed))), &bed, &decoded).unwrap();
+        let pcm = decode_title_bank("bed.snr", &bed, Some(&cache)).unwrap();
+        let [(0, played)] = &pcm[..] else { panic!("{pcm:?}") };
+        same(&played.source, "bed");
+        assert_eq!((played.sample_rate, played.source.loop_range()), (48_000, Some((1, 4))));
+
+        let mut bank = bed.clone();
+        bank.extend(stream(false));
+        let ranges = [0..bed.len(), bed.len()..bank.len()];
+        let both: Decoded =
+            ranges.iter().map(|r| (r.start as u32, eaac::Header::parse(&bank, r.start).unwrap(), samples.clone())).collect();
+        let path = cache.join("bank.abk.v3.pcm");
+        write_cache(&path, &bank, &both).unwrap();
+        let mapped: Vec<PcmSource> =
+            map_cache_ranges(&path, &bank, &ranges).unwrap().into_iter().map(|(_, _, s)| s.unwrap()).collect();
+        mapped.iter().for_each(|source| same(source, "bank"));
+        let runtime = mapped[0].clone();
+        assert!(mapped[0].is_shared());
+        drop(runtime);
+        assert!(!mapped[0].is_shared(), "the bank's other sample does not hold this one");
+        assert!(map_cache_ranges(&path, &bank, &ranges[..1]).is_none(), "a file with samples past its ranges is refused");
+    }
+
+    /// Review 11-07: two writers of one decode (the map prewarm and the audio boot on a cold cache) - the second writes
+    /// while the first's file is mapped. It leaves no full-size temporary behind (the pruner only sees `.pcm`), and the
+    /// decode still plays from the file.
+    #[test]
+    fn a_write_over_a_mapped_decode_leaves_no_temporary() {
+        let cache = dir("over-mapped");
+        let bed = [0x03, 0x04, 0xBB, 0x80, 0, 0, 0, 4, 0xEE];
+        let decoded: Decoded = vec![(0, eaac::Header::parse(&bed, 0).unwrap(), vec![7i16; 8])];
+        let path = cache.join(format!("bed.snr.{:016x}.v3.pcm", fingerprint(&bed)));
+        write_cache(&path, &bed, &decoded).unwrap();
+        let held = decode_title_bank("bed.snr", &bed, Some(&cache)).unwrap();
+        assert!(held[0].1.source.samples().is_none(), "mapped");
+        let _ = write_cache(&path, &bed, &decoded);
+        let left: Vec<_> = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.ends_with(".pcm"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let again = decode_title_bank("bed.snr", &bed, Some(&cache)).unwrap();
+        assert!(again[0].1.source.samples().is_none() && again[0].1.source.sample(3, 1) == Some(7. / f32::from(i16::MAX)));
+        drop(held);
     }
 }
 

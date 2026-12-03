@@ -54,7 +54,7 @@ pub fn arrival(req: Requester, d: &CareerData, map: &str, location: Option<&str>
         Requester::MapLibrary | Requester::Career => {
             Some(Place { world: world_of(d, map), map: map.to_owned(), location: location.map(str::to_owned) })
         }
-        Requester::Startup => None,
+        Requester::Startup | Requester::Other => None,
     }
 }
 
@@ -100,6 +100,12 @@ mod tests {
         assert_eq!(place.location, None);
         let place = arrival(Requester::Career, &d, "maps/University.skate", Some("ftl_univ_02_challengelocator_01")).unwrap();
         assert_eq!(place.location.as_deref(), Some("ftl_univ_02_challengelocator_01"));
+    }
+
+    /// Spec 6.0 (review 11-07): the load an online pick or the replay editor makes is not an arrival.
+    #[test]
+    fn an_online_or_replay_load_leaves_place_alone() {
+        assert_eq!(arrival(Requester::Other, &data(), "maps/University.skate", None), None);
     }
 
     #[test]

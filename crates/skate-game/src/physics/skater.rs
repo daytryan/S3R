@@ -88,6 +88,8 @@ pub(crate) struct SkaterRuntime {
     pub revert_state: super::revert_state::RevertState,
     pub slide_state: super::slide_state::SlideState,
     pub skitch: super::skitch::Skitch,
+    /// FollowPath 105's board path tuning ([[0x830CFDA4]+0x110], follow_path.rs).
+    pub follow_path: skate_core::physics::follow_path::BoardPathSettings,
     pub trajectory: super::air_trajectory::AirTrajectoryRuntime,
     pub grind_camera: super::grind_camera::GrindCamera,
     pub grind: super::grind::Runtime,
@@ -165,6 +167,13 @@ impl SkaterRuntime {
     pub(crate) fn travel_to_as(&mut self, transform: [[f32; 4]; 4], on_board: bool) -> Result<(), String> {
         self.player_input.request_teleport(transform)?;
         self.teleport_state.request_probed(transform, on_board);
+        Ok(())
+    }
+    /// An AI controller's teleport (0x8246E558 -> actor 0x825926f8 with probe 0): `transform` as given, on the board or
+    /// on foot.
+    pub(crate) fn place_at(&mut self, transform: [[f32; 4]; 4], on_board: bool) -> Result<(), String> {
+        self.player_input.request_teleport(transform)?;
+        self.teleport_state.request_manual(transform, on_board);
         Ok(())
     }
     /// Skate 2 physics (Task 19) landed the pending travel itself: the engine's request and its actor reply are
@@ -338,6 +347,7 @@ impl SkaterRuntime {
             revert_state: super::revert_state::RevertState::load(&data)?,
             slide_state: super::slide_state::SlideState::load(&data)?,
             skitch: super::skitch::Skitch::load(&data)?,
+            follow_path: super::follow_path::load(&data)?,
             trajectory,
             grind_camera: super::grind_camera::GrindCamera::default(),
             grind: super::grind::Runtime::load(&data)?,

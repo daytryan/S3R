@@ -25,6 +25,9 @@ pub(crate) struct OnScreenHelp {
     pub manual_meter: bool,
     /// The prepared movies are installed.
     pub available: bool,
+    /// Review 11-08 C3: a lesson's ShowTrickAnalyzer (presentation event 37) holds the analyser up, over the player's
+    /// own choice, which it never writes.
+    pub lesson: bool,
 }
 impl OnScreenHelp {
     /// 8261DE88: each choice names what picking it does.
@@ -32,6 +35,10 @@ impl OnScreenHelp {
         let ta = if self.trick_analyzer { "ID_CROSSBAR_TRICK_ANALYZER_OFF" } else { "ID_CROSSBAR_TRICK_ANALYZER_ON" };
         let mm = if self.manual_meter { "ID_CROSSBAR_MANUAL_METER_OFF" } else { "ID_CROSSBAR_MANUAL_METER_ON" };
         vec![ta.into(), mm.into()]
+    }
+    /// The Trick Analyzer shows: the player's choice, or a lesson's ShowTrickAnalyzer.
+    pub fn analyzer(&self) -> bool {
+        self.trick_analyzer || self.lesson
     }
     /// 8261EC50: a choice toggles its HUD and turns the other off.
     pub fn choose(&mut self, choice: usize) {
@@ -374,7 +381,7 @@ fn update(
     m.frame += 1;
     let sample = [stick[0], -stick[1]].map(|v| if v.abs() < 0.1 { 0. } else { v });
     let mut matched = Vec::new();
-    if help.trick_analyzer {
+    if help.analyzer() {
         if m.gestures.is_none() {
             match GestureInput::load(&config.asset_root).and_then(|g| Ok((g, guides(&config.asset_root)?))) {
                 Ok((g, guides)) => (m.gestures, m.guides) = (Some(g), guides),
@@ -397,7 +404,7 @@ fn update(
     // cMsgTrickBegun (0x714CAED3; its name, fields and registration are at 822F1EF0 / 823A1CC8 / 8268EB04): 82DF0878
     // sends one for each carrier 82DA5DE0 announced this tick, i.e. the scoring runtime's `announced`. Not the
     // repetition count, which only rises when the carrier ends (an air trick's at landing): that showed the trace late.
-    if help.trick_analyzer {
+    if help.analyzer() {
         let stance = !skater.animation.goofy() != skater.animation.packet.riding_switch;
         for &identifier in &skater.scoring.announced {
             let guide = IDENTIFIERS.iter().position(|i| i.0 == identifier).and_then(|id| m.guides.get(id).copied().flatten());
@@ -409,7 +416,7 @@ fn update(
     // Retail shows neither over the Replay Editor (user 10-27).
     let visible = skate3 && menu.as_deref().is_none_or(|m| m.hud_visible()) && !replay.is_some_and(|r| r.open());
     let layer = screens.layer(HUD_METERS);
-    let result = drive(layer, m, [help.trick_analyzer && visible, help.manual_meter && visible]);
+    let result = drive(layer, m, [help.analyzer() && visible, help.manual_meter && visible]);
     if let Err(error) = result {
         error!("On Screen Help stopped: {error}");
         layer.open.clear();
@@ -505,6 +512,19 @@ mod tests {
         assert!(!help.trick_analyzer && help.manual_meter);
         help.choose(1);
         assert!(!help.trick_analyzer && !help.manual_meter);
+    }
+
+    /// Review 11-08 C3 (spec 12.3): a lesson's ShowTrickAnalyzer (37) shows the analyser over the player's own On Screen
+    /// Help choice, which it never writes; its HideTrickAnalyzer (38) or the lesson's end takes it off again.
+    #[test]
+    fn a_lessons_trick_analyzer_shows_over_the_players_choice() {
+        let mut help = OnScreenHelp::default();
+        assert!(!help.analyzer());
+        help.lesson = true;
+        assert!(help.analyzer() && !help.trick_analyzer, "shown, the choice untouched");
+        help.lesson = false;
+        help.choose(0);
+        assert!(help.analyzer(), "the player's own");
     }
 
     #[test]

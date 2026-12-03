@@ -90,7 +90,12 @@ impl Decoder {
             None => opus.decode(&[], samples, &mut out),
         }));
         match decoded {
-            Ok(Ok(n)) if n == samples => out,
+            // Audit 11-09: full scale at most, and never a NaN (one in the mix had the output refuse the whole block:
+            // every speaker silent).
+            Ok(Ok(n)) if n == samples => {
+                out.iter_mut().for_each(|s| *s = if s.is_finite() { s.clamp(-1., 1.) } else { 0. });
+                out
+            }
             Ok(_) => vec![0.; samples],
             Err(_) => {
                 *self = Self::new();

@@ -15,7 +15,7 @@ const _: () = assert!(TRICK_COUNT == skate_core::scoring::catalog::IDENTIFIERS.l
 /// term's weight (Hash_DCD5DE4BE3FC0942 0.125).
 const BAND_LO: f32 = 5.;
 const BAND_HI: f32 = 15.;
-const BAND_GAIN: f32 = 0.125;
+pub(crate) const BAND_GAIN: f32 = 0.125;
 /// The selection radius (ai_skater/default Hash_4F87E7A70DA11691, 4.0 m; 0x82458968 tests dist^2 <= 16, 3D).
 const RADIUS: f32 = 4.;
 
@@ -27,7 +27,8 @@ struct Export {
 }
 
 /// The row's leader paths, in the file's order. Refused: another row's file, another tick rate, or a path whose
-/// per-node arrays are empty or of different lengths (the driver indexes them by node).
+/// per-node arrays (the packed quaternions its sample reads among them) are empty or of different lengths (the driver
+/// indexes them by node).
 pub fn load(root: &Path, row: &str) -> Result<Vec<AiPath>, String> {
     let file = root.join("ai").join(format!("{row}.json"));
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -37,7 +38,7 @@ pub fn load(root: &Path, row: &str) -> Result<Vec<AiPath>, String> {
     }
     for p in &export.paths {
         let n = p.pos.len();
-        let lengths = [p.step.len(), p.ticks.len(), p.state.len(), p.board.len(), p.skater.len(), p.widths.len(), p.flags.len()];
+        let lengths = [p.step.len(), p.ticks.len(), p.state.len(), p.board.len(), p.skater.len(), p.widths.len(), p.flags.len(), p.packed.len()];
         if n == 0 || lengths.iter().any(|&l| l != n) {
             return Err(format!("{}: path {} has uneven nodes", file.display(), p.name));
         }

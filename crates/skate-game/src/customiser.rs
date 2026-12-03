@@ -77,8 +77,15 @@ pub(crate) struct Customiser {
     pub skate2: Option<(&'static str, &'static str)>,
     /// Set by the original screen too: Grip Color is up (cas_pose turns the board over in the Skate 2 room).
     pub grip: bool,
+    /// The Create-a-Skater room, pose and framing show without the editor: Free Play's skater list (story mode Task 36;
+    /// retail loads the room for it, 0x827061D8).
+    pub room: bool,
 }
 impl Customiser {
+    /// The Create-a-Skater room shows: Edit Skater is open, or Free Play's skater list.
+    pub(crate) fn in_room(&self) -> bool {
+        self.open || self.room
+    }
     /// This panel is up and takes input.
     fn classic(&self) -> bool {
         self.open && !self.original && self.fallback
@@ -849,6 +856,7 @@ fn setup(mut commands: Commands, config: Res<crate::config::Config>, parts: Res<
         strip: None,
         skate2: None,
         grip: false,
+        room: false,
     });
     commands.spawn((
         Root,
@@ -1157,6 +1165,7 @@ impl Customiser {
             strip: None,
             skate2: None,
             grip: false,
+            room: false,
         }
     }
     /// Test hook: where the profile and the files beside it live.
@@ -1188,6 +1197,7 @@ impl Customiser {
             strip: None,
             skate2: None,
             grip: false,
+            room: false,
         }
     }
     /// The menu entry at a label path from the root (e.g. ["Body", "Hair"]).
@@ -1816,6 +1826,7 @@ mod tests {
             strip: None,
             skate2: None,
             grip: false,
+            room: false,
         });
         let custom = crate::cas_menu::Custom {
             template: json!({"grip": {"rgb": [0, 0, 0], "solid": false}}),
@@ -1875,6 +1886,7 @@ mod tests {
             strip: None,
             skate2: None,
             grip: false,
+            room: false,
         });
         world.run_system_once(draw).unwrap();
         assert_eq!(world.get::<Node>(root).unwrap().display, Display::None);
@@ -1915,6 +1927,7 @@ mod tests {
             strip: None,
             skate2: None,
             grip: false,
+            room: false,
         });
         let player = world.spawn(crate::world::PlayerRoot).id();
         let stock = world
@@ -2055,6 +2068,7 @@ mod tests {
                 strip: None,
                 skate2: None,
                 grip: false,
+                room: false,
             };
             assert_eq!(state.visible().len(), 5);
             let body = 0;

@@ -128,8 +128,95 @@ pub fn scale_accumulate(g: &mut Guest, dst: u32, src: u32, count: u32, k: f64) -
 
 // ------------------------------------------------------------------------------ the vector paths
 
+/// The two windows a vector loop that ends (a nonzero multiple of 128 bytes) reads and writes, as
+/// host addresses, when nothing records the writes ([`Guest::raw_window`]): the loop then runs on
+/// the bytes directly, 192 checked accesses a call fewer (the mixer's hottest cost, 11-06).
+fn direct_windows(g: &mut Guest, dst: u32, src: u32, span: u32) -> Option<(*mut u8, *mut u8)> {
+    if span == 0 || span % BLOCK_BYTES != 0 {
+        return None;
+    }
+    let src = g.raw_window(src, span as usize)?;
+    Some((g.raw_window(dst, span as usize)?, src))
+}
+
+/// `lvx128` of the host bytes at `p`.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn load_host(p: *const u8) -> __m128 {
+    unsafe { _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128(p as *const __m128i), vmx::mask_l(0))) }
+}
+
+/// `stvx128` to the host bytes at `p`.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+unsafe fn store_host(p: *mut u8, v: __m128) {
+    unsafe { _mm_storeu_si128(p as *mut __m128i, _mm_shuffle_epi8(_mm_castps_si128(v), vmx::mask_l(0))) }
+}
+
+/// [`scale_vector`] on host windows from [`direct_windows`]: the same loads, multiplies, line clear
+/// and stores in the same order.
+#[target_feature(enable = "sse4.1")]
+unsafe fn scale_direct(dst: *mut u8, src: *const u8, span: u32, k: f64) {
+    let mut fpscr = Fpscr::capture();
+    fpscr.disable_flush_mode_unconditional();
+    let scale = unsafe { _mm_set1_ps(k as f32) };
+    for block in 0..(span / BLOCK_BYTES) as usize {
+        let (s, d) = unsafe { (src.add(block * 128), dst.add(block * 128)) };
+        let mut a = [unsafe { _mm_setzero_ps() }; 8];
+        for i in 0..8 {
+            a[i] = unsafe { load_host(s.add(16 * i)) };
+        }
+        fpscr.enable_flush_mode_unconditional();
+        let mut p = [unsafe { _mm_setzero_ps() }; 8];
+        for i in 0..8 {
+            p[i] = unsafe { vmx::vmulfp(scale, a[i]) };
+        }
+        unsafe { core::ptr::write_bytes(d, 0, 128) }; // dcbzl
+        for off in [16usize, 32, 48, 64, 0, 80, 96, 112] {
+            unsafe { store_host(d.add(off), p[off / 16]) };
+        }
+    }
+}
+
+/// [`accumulate_vector`] on host windows from [`direct_windows`]: the same loads, multiply-adds and
+/// stores in the same order.
+#[target_feature(enable = "sse4.1")]
+unsafe fn accumulate_direct(dst: *mut u8, src: *const u8, span: u32, k: f64) {
+    let mut fpscr = Fpscr::capture();
+    fpscr.disable_flush_mode_unconditional();
+    let scale = unsafe { _mm_set1_ps(k as f32) };
+    for block in 0..(span / BLOCK_BYTES) as usize {
+        let (s, d) = unsafe { (src.add(block * 128), dst.add(block * 128)) };
+        let mut a = [unsafe { _mm_setzero_ps() }; 8];
+        for i in 0..8 {
+            a[i] = unsafe { load_host(s.add(16 * i)) };
+        }
+        let (b2, b0) = unsafe { (load_host(d.add(32)), load_host(d)) };
+        fpscr.enable_flush_mode_unconditional();
+        let out2 = unsafe { vmx::vmaddfp(scale, a[2], b2) };
+        let out0 = unsafe { vmx::vmaddfp(scale, a[0], b0) };
+        let (b1, b3) = unsafe { (load_host(d.add(16)), load_host(d.add(48))) };
+        let out1 = unsafe { vmx::vmaddfp(scale, a[1], b1) };
+        let out3 = unsafe { vmx::vmaddfp(scale, a[3], b3) };
+        let (b4, b5) = unsafe { (load_host(d.add(64)), load_host(d.add(80))) };
+        let out4 = unsafe { vmx::vmaddfp(scale, a[4], b4) };
+        let out5 = unsafe { vmx::vmaddfp(scale, a[5], b5) };
+        let (b6, b7) = unsafe { (load_host(d.add(96)), load_host(d.add(112))) };
+        let out6 = unsafe { vmx::vmaddfp(scale, a[6], b6) };
+        let out7 = unsafe { vmx::vmaddfp(scale, a[7], b7) };
+        let out = [out0, out1, out2, out3, out4, out5, out6, out7];
+        for off in [32usize, 0, 16, 48, 64, 80, 96, 112] {
+            unsafe { store_host(d.add(off), out[off / 16]) };
+        }
+    }
+}
+
 #[target_feature(enable = "sse4.1")]
 unsafe fn scale_vector(g: &mut Guest, dst: u32, src: u32, span: u32, k: f64) -> Result<()> {
+    if let Some((d, s)) = direct_windows(g, dst, src, span) {
+        unsafe { scale_direct(d, s, span, k) };
+        return Ok(());
+    }
     let src_end = src.wrapping_add(span);
 
     let mut fpscr = Fpscr::capture();
@@ -177,6 +264,10 @@ unsafe fn scale_vector(g: &mut Guest, dst: u32, src: u32, span: u32, k: f64) -> 
 
 #[target_feature(enable = "sse4.1")]
 unsafe fn accumulate_vector(g: &mut Guest, dst: u32, src: u32, span: u32, k: f64) -> Result<()> {
+    if let Some((d, s)) = direct_windows(g, dst, src, span) {
+        unsafe { accumulate_direct(d, s, span, k) };
+        return Ok(());
+    }
     let src_end = src.wrapping_add(span);
 
     let mut fpscr = Fpscr::capture();
@@ -318,10 +409,88 @@ unsafe fn scale_scalar(g: &mut Guest, dst: u32, src: u32, count: u32, k: f64) ->
     }
 }
 
+/// The big-endian single at host address `p`, as `lfs` widens it.
+#[inline(always)]
+unsafe fn load_single_host(p: *const u8) -> f64 {
+    fp::single_from_bits(u32::from_be_bytes(unsafe { core::ptr::read_unaligned(p as *const [u8; 4]) }))
+}
+
+/// `stfs` of `value` to host address `p`.
+#[inline(always)]
+unsafe fn store_single_host(p: *mut u8, value: f64) {
+    unsafe { core::ptr::write_unaligned(p as *mut [u8; 4], fp::single_to_bits(value).to_be_bytes()) }
+}
+
+/// [`accumulate_scalar`]'s body on host windows of `len` bytes (see [`Guest::raw_window`]): the
+/// same loads, `fmadds` and stores in the same order, the same flush-mode switches. On this
+/// runtime's unaligned buses the mixer takes this path for every source (0.6 ms of a 2.1 ms block
+/// through the checked accessors, 11-06). Inlined into [`accumulate_scalar_fma`], where `mul_add`
+/// is the FMA instruction, and [`accumulate_scalar_libm`], where it calls the runtime's `fma`: both
+/// give the one IEEE fused result, and on doubles widened from singles neither DAZ nor FTZ can act.
+#[inline(always)]
+unsafe fn accumulate_scalar_body(dst: *mut u8, src: *const u8, len: u32, k: f64) {
+    let mut fpscr = Fpscr::capture();
+    let (floats, mut groups) = scalar_shape(len);
+    let (mut s, mut d, end) = (src, dst, unsafe { dst.add(len as usize) });
+    if floats >= 4 {
+        loop {
+            fpscr.disable_flush_mode_unconditional();
+            let (c0, c1, c2, c3) = unsafe {
+                (load_single_host(d), load_single_host(d.add(4)), load_single_host(d.add(8)), load_single_host(d.add(12)))
+            };
+            let (a0, a1) = unsafe { (load_single_host(s), load_single_host(s.add(4))) };
+            let r0 = fp::fmadd_single(a0, k, c0);
+            let a2 = unsafe { load_single_host(s.add(8)) };
+            let r1 = fp::fmadd_single(a1, k, c1);
+            let a3 = unsafe { load_single_host(s.add(12)) };
+            let r2 = fp::fmadd_single(a2, k, c2);
+            let r3 = fp::fmadd_single(a3, k, c3);
+            unsafe {
+                store_single_host(d, r0);
+                store_single_host(d.add(4), r1);
+                s = s.add(16);
+                store_single_host(d.add(8), r2);
+                store_single_host(d.add(12), r3);
+                d = d.add(16);
+            }
+            groups -= 1;
+            if groups == 0 {
+                break;
+            }
+        }
+    }
+    while d < end {
+        fpscr.disable_flush_mode_unconditional();
+        let c = unsafe { load_single_host(d) };
+        let a = unsafe { load_single_host(s) };
+        unsafe { store_single_host(d, fp::fmadd_single(a, k, c)) };
+        (s, d) = unsafe { (s.add(4), d.add(4)) };
+    }
+}
+
+#[target_feature(enable = "sse4.1,fma")]
+unsafe fn accumulate_scalar_fma(dst: *mut u8, src: *const u8, len: u32, k: f64) {
+    unsafe { accumulate_scalar_body(dst, src, len, k) }
+}
+
+#[target_feature(enable = "sse4.1")]
+unsafe fn accumulate_scalar_libm(dst: *mut u8, src: *const u8, len: u32, k: f64) {
+    unsafe { accumulate_scalar_body(dst, src, len, k) }
+}
+
 #[target_feature(enable = "sse4.1")]
 unsafe fn accumulate_scalar(g: &mut Guest, dst: u32, src: u32, count: u32, k: f64) -> Result<()> {
     let dst_end = dst.wrapping_add((count << 2) & 0xFFFF_FFFC);
     if dst >= dst_end {
+        return Ok(());
+    }
+    let len = dst_end - dst;
+    if let (Some(s), Some(d)) = (g.raw_window(src, len as usize), g.raw_window(dst, len as usize)) {
+        if std::arch::is_x86_feature_detected!("fma") {
+            unsafe { accumulate_scalar_fma(d, s, len, k) };
+        } else {
+            unsafe { accumulate_scalar_libm(d, s, len, k) };
+        }
         return Ok(());
     }
 
@@ -423,6 +592,78 @@ mod tests {
             .zip(src)
             .map(|(c, x)| ((*x as f64).mul_add(k, *c as f64)) as f32)
             .collect()
+    }
+
+    /// A guest filled with the same pseudo-random words every time: NaNs as they fall, and a
+    /// denormal every seventh word, so the flush mode at each operation shows in the result.
+    fn filled() -> Guest {
+        let mut g = guest();
+        let mut x = 0x1234_5678u32;
+        for at in (0..0x2000u32).step_by(4) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let word = if x % 7 == 0 { x & 0x807F_FFFF } else { x };
+            g.set_u32(BASE + at, word).unwrap();
+        }
+        g
+    }
+
+    /// Separate windows, the destination one block after the source, one block before it, and the
+    /// same window: where they overlap, only the per-block load-before-store order decides.
+    const LAYOUTS: [(u32, u32); 4] = [(DST, SRC), (SRC + 128, SRC), (SRC, SRC + 128), (SRC, SRC)];
+
+    #[test]
+    fn the_direct_vector_paths_leave_the_checked_paths_bytes() {
+        for accumulate in [false, true] {
+            for (dst, src) in LAYOUTS {
+                let run = |g: &mut Guest| {
+                    if accumulate {
+                        scale_accumulate(g, dst, src, 256, 0.75).unwrap();
+                    } else {
+                        scale(g, dst, src, 256, 0.75).unwrap();
+                    }
+                };
+                let mut checked = filled();
+                checked.begin_journal();
+                run(&mut checked);
+                let mut direct = filled();
+                assert!(direct.raw_window(src, 1024).is_some(), "nothing records: the direct path");
+                run(&mut direct);
+                assert!(
+                    direct.span(BASE, 0x2000).unwrap() == checked.span(BASE, 0x2000).unwrap(),
+                    "accumulate {accumulate} dst {dst:#x} src {src:#x}"
+                );
+            }
+        }
+    }
+
+    /// The scalar accumulate (the mixer's path on this runtime's unaligned buses) on host windows:
+    /// unaligned and overlapping layouts, whole groups only, and counts that end in a tail.
+    #[test]
+    fn the_direct_scalar_accumulate_leaves_the_checked_paths_bytes() {
+        let layouts = [(DST + 4, SRC + 8), (SRC + 4, SRC), (SRC, SRC + 4), (SRC + 12, SRC + 12), (SRC + 8, SRC)];
+        for (dst, src) in layouts {
+            for count in [256u32, 255, 7, 3, 1] {
+                assert!(!takes_vector_path(dst, src, count));
+                let mut checked = filled();
+                checked.begin_journal();
+                scale_accumulate(&mut checked, dst, src, count, 0.75).unwrap();
+                let mut direct = filled();
+                scale_accumulate(&mut direct, dst, src, count, 0.75).unwrap();
+                assert!(
+                    direct.span(BASE, 0x2000).unwrap() == checked.span(BASE, 0x2000).unwrap(),
+                    "dst {dst:#x} src {src:#x} count {count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_journal_keeps_the_checked_path() {
+        let mut g = guest();
+        g.begin_journal();
+        assert!(g.raw_window(SRC, 1024).is_none());
     }
 
     #[test]

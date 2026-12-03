@@ -32,6 +32,10 @@ pub(crate) struct ControllerInput {
     pub consumed_batches: u64,
     /// The Skate 2 tutorial's cMsgPinPlayer: the skater gets no gameplay actions; the pad still reads (session markers).
     pub pinned: bool,
+    /// The Skate 3 career's own hold (its screens, presentations, lessons, Follow the Leader, the free-play hold):
+    /// only the career writes it, so the Skate 1 / Skate 2 bindings that publish `pinned` every frame cannot let it go
+    /// (User preview 11-08 P4: the sign-up poster held nothing on their maps).
+    pub career: bool,
     /// match_core: retail pins everyone on the start through a match's intro and countdown.
     pub match_hold: bool,
     /// Bug 10-17 #44 / #45: under `match_hold`, the emotes (D-pad gestures) still go through: a mode's intro and
@@ -63,6 +67,7 @@ impl Default for ControllerInput {
             publications: 0,
             consumed_batches: 0,
             pinned: false,
+            career: false,
             match_hold: false,
             match_gestures: false,
             cas: false,
@@ -133,6 +138,10 @@ impl ControllerInput {
     pub(crate) fn b_pressed(&self) -> bool {
         self.device().is_some_and(|d| self.pads[d].count() > 13 && self.pads[d].records()[13][1] & 0xff00_0000 != 0)
     }
+    /// Y (pad slot 15) released on this publication: the release bit 82966F30 sets on the edge only.
+    pub(crate) fn y_released(&self) -> bool {
+        self.device().is_some_and(|d| self.pads[d].count() > 15 && self.pads[d].records()[15][1] & 0x00ff_0000 != 0)
+    }
     pub(crate) fn raw_input(&self) -> RawInput {
         self.device().map_or(RawInput::default(), |i| self.raw[i])
     }
@@ -140,7 +149,7 @@ impl ControllerInput {
     /// the port a neutral pad while any is set (Task 15), so a tutorial pin, the chat bar, Edit Skater online or the
     /// menu's closing press never reaches Skate 2's sim either.
     pub(crate) fn gated(&self) -> bool {
-        self.pinned || self.chat || self.cas || self.menu_release
+        self.pinned || self.career || self.chat || self.cas || self.menu_release
     }
 
     // Replay controls must never queue a flick or a button press for gameplay.
@@ -162,7 +171,7 @@ impl ControllerInput {
         }
         let device = self.device();
         let controller_available = device.is_some();
-        let pad = device.filter(|_| !self.pinned && !self.chat && !self.cas && !self.menu_release).map(|device| GameplayActions::from_pad(&self.pads[device]));
+        let pad = device.filter(|_| !self.pinned && !self.career && !self.chat && !self.cas && !self.menu_release).map(|device| GameplayActions::from_pad(&self.pads[device]));
         let actions = match pad {
             Some(actions) if !self.match_hold => actions,
             Some(actions) if self.match_gestures => gestures_only(&actions),

@@ -578,10 +578,10 @@ impl Decodable for StreamPcm {
 
 /// A bounded, continuous float source for the recovered audio graph.
 ///
-/// The audio thread never waits for the game thread. When a graph block has not arrived yet (or a
-/// producer momentarily owns the queue), its decoder supplies silence and remains live for the
-/// next block. Keeping the queue bounded also prevents a stalled output device from turning into
-/// delayed gameplay audio.
+/// The audio thread never waits for a block. When a graph block has not arrived yet, its decoder
+/// supplies silence and remains live for the next one; while a producer appends (a few
+/// microseconds) the pull waits for the queue's lock instead. Keeping the queue bounded also
+/// prevents a stalled output device from turning into delayed gameplay audio.
 #[derive(Asset, TypePath, Clone)]
 pub struct LivePcm {
     samples: Arc<Mutex<VecDeque<f32>>>,
@@ -694,7 +694,10 @@ impl Iterator for LivePlayback {
         if self.block.is_empty() {
             // Transfer only whole frames. Locking once per sample could insert silence in the
             // middle of a stereo frame, permanently swapping L/R after contention or underflow.
-            if let Ok(mut queue) = self.samples.try_lock() {
+            // Wait for the queue rather than play silence: the worker holds it only to append a
+            // block (microseconds), and a missed `try_lock` here dropped a frame with audio queued.
+            {
+                let mut queue = self.samples.lock().unwrap_or_else(|p| p.into_inner());
                 let count = queue.len().min(256 * usize::from(self.channels));
                 self.block.extend(queue.drain(..count));
             }
@@ -1370,6 +1373,26 @@ mod tests {
         assert_eq!(playback.next(), Some(0.0));
         assert_eq!(playback.next(), Some(0.25));
         assert_eq!(playback.next(), Some(-0.5));
+    }
+
+    /// The worker holding the queue (appending a block) delays the device's next pull instead of
+    /// turning a queued frame into silence: a missed `try_lock` there was a dropped frame, a click.
+    #[test]
+    fn a_held_queue_delays_the_pull_instead_of_playing_silence() {
+        let pcm = LivePcm::new(2, 48_000, 8).unwrap();
+        let mut playback = pcm.decoder();
+        pcm.push(&[0.25, -0.5]).unwrap();
+        let held = pcm.samples.lock().unwrap();
+        let (pulled, done) = std::sync::mpsc::channel();
+        let puller = std::thread::spawn(move || {
+            let sample = playback.next();
+            pulled.send(()).unwrap();
+            sample
+        });
+        assert!(done.recv_timeout(Duration::from_millis(100)).is_err(), "the pull did not wait for the queue");
+        drop(held);
+        assert_eq!(puller.join().unwrap(), Some(0.25));
+        assert_eq!(pcm.snapshot().underflow, 0);
     }
 
     /// perf 10-19: counted a block at a time, the stats still total every sample handed out.

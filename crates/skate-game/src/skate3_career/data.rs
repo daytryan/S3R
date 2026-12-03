@@ -66,6 +66,13 @@ pub struct Place {
     pub location: String,
 }
 
+/// A Challenge Map category (skatercollections `map_category`): its header's string id and its sort order (Task 29).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct MapCategory {
+    pub name: String,
+    pub order: i32,
+}
+
 /// One challenge row (`challenges` bank).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Row {
@@ -93,6 +100,14 @@ pub struct Row {
     pub end_world: Option<String>,
     pub pack: Option<String>,
     pub exits: Vec<Place>,
+    /// What the Challenge Map's filters and folders read (Task 29): MapCategoryTags ("Pro", "GettingStarted"), Teams and
+    /// MapCategory. An export from before them has none.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub teams: bool,
+    #[serde(default)]
+    pub map_category: Option<MapCategory>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -101,11 +116,44 @@ pub struct FeLocations {
     pub gamestart: Place,
 }
 
+/// An fe_locations record (career.json `locations`, the exporter's location_list), for the Locations tab.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Location {
+    pub name: String,
+    pub world: String,
+    pub location: String,
+    /// Unlocked (90E678B6961730E1, read at 0x82562B08), its own or its parent's.
+    pub unlocked: bool,
+    /// Its World's IsSkatePark.
+    pub park: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Locator {
     pub map: String,
     pub matrix: [[f32; 4]; 4],
     pub slots: Vec<Vec<Vec<f32>>>,
+}
+
+impl Locator {
+    /// Where a skater lands for `slot` of this locator: GetSpawnLocation, the locator system's vt+0x24 (0x82910DC0, vtable
+    /// 0x823169D0) over 0x82910eb0 (online_map::locator_slot: its child `slot`, past the children child 0 moved 5 m along
+    /// world -Z per slot, with none the locator itself). User preview 11-08 P3: the career's teleports (the first world, a
+    /// sign-up's move, an EndTeleport, TeleportLocalPlayer, a Challenge Map pick) land the player at slot 0. INFERRED:
+    /// GetSpawnLocation is the engine's one locator-to-spawn resolver and the Skate 2 tutorial's teleports go through it
+    /// with slot 0 (s2 0x82879950, the same code); the S3 call chains from TeleportLocalToWorld (0x82d5c948) and the
+    /// sign-up move (0x82D55BF0 -> 0x82d54c90) end in vcalls not followed to it. The data agrees: each challenge and end
+    /// locator's child 0 faces as the row starts (ftl_univ_02's as its StartLocation), the locator itself the other way.
+    #[must_use]
+    pub fn spawn(&self, slot: usize) -> [[f32; 4]; 4] {
+        let slots: Vec<[[f32; 4]; 4]> = self
+            .slots
+            .iter()
+            .filter(|s| s.len() == 4 && s.iter().all(|r| r.len() == 4))
+            .map(|s| std::array::from_fn(|r| std::array::from_fn(|c| s[r][c])))
+            .collect();
+        crate::online_map::locator_slot(&self.matrix, &slots, slot)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -147,6 +195,8 @@ struct CareerJson {
     rewards: BTreeMap<String, Reward>,
     rows: BTreeMap<String, Row>,
     fe_locations: FeLocations,
+    #[serde(default)]
+    locations: Vec<Location>,
     worlds: BTreeMap<String, Option<String>>,
     locators: BTreeMap<String, Locator>,
     volumes: BTreeMap<String, Volume>,
@@ -165,6 +215,8 @@ pub struct CareerData {
     pub rewards: BTreeMap<String, Reward>,
     pub rows: BTreeMap<String, Row>,
     pub fe_locations: FeLocations,
+    /// Every fe_locations record (an export without them: none).
+    pub locations: Vec<Location>,
     pub worlds: BTreeMap<String, Option<String>>,
     pub locators: BTreeMap<String, Locator>,
     pub volumes: BTreeMap<String, Volume>,
@@ -244,6 +296,13 @@ pub fn load(root: &Path) -> Result<CareerData, LoadError> {
     let career: CareerJson = serde_json::from_value(value).map_err(damaged)?;
     let lua_path = root.join("scripts").join("progression.lua");
     let lua = String::from_utf8(read(&lua_path)?).map_err(|why| LoadError::Damaged(lua_path.clone(), why.to_string()))?;
+    // Review 11-07 I10: the script compiles here, once: one that does not turns the career off, as a damaged export,
+    // instead of firing starting_action into a stategraph that cannot start.
+    mlua::Lua::new()
+        .load(lua.as_str())
+        .set_name("@progression.lua")
+        .into_function()
+        .map_err(|why| LoadError::Damaged(lua_path.clone(), why.to_string()))?;
     let strings_path = root.join("strings.json");
     let strings = serde_json::from_slice(&read(&strings_path)?)
         .map_err(|why| LoadError::Damaged(strings_path.clone(), why.to_string()))?;
@@ -254,6 +313,7 @@ pub fn load(root: &Path) -> Result<CareerData, LoadError> {
         rewards: career.rewards,
         rows: career.rows,
         fe_locations: career.fe_locations,
+        locations: career.locations,
         worlds: career.worlds,
         locators: career.locators,
         volumes: career.volumes,
@@ -265,4 +325,41 @@ pub fn load(root: &Path) -> Result<CareerData, LoadError> {
         lua,
         root: root.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::math::Vec3;
+
+    /// User preview 11-08 P3: a locator's spawn is GetSpawnLocation's (0x82910eb0): its child `slot`, past the children
+    /// child 0 moved 5 m along world -Z per slot, the locator itself with none.
+    #[test]
+    fn a_locators_spawn_is_its_child_slot() {
+        let child = |x: f32| vec![vec![0., 0., -1., 0.], vec![0., 1., 0., 0.], vec![1., 0., 0., 0.], vec![x, 0., 0., 1.]];
+        let matrix = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [9., 0., 0., 1.]];
+        let l = Locator { map: String::new(), matrix, slots: vec![child(1.), child(2.)] };
+        assert_eq!((l.spawn(0)[3], l.spawn(1)[3], l.spawn(0)[2]), ([1., 0., 0., 1.], [2., 0., 0., 1.], [1., 0., 0., 0.]));
+        assert_eq!(l.spawn(3)[3], [1., 0., -15., 1.], "past the children: child 0, 5 m back per slot");
+        assert_eq!(Locator { slots: Vec::new(), ..l }.spawn(0), matrix, "no child: the locator");
+    }
+
+    /// User preview 11-08 P3 (SKATE3_CAREER_DIR): the first world (gamestart = ftl_univ_02_challengelocator_01) and the
+    /// Follow the Leader rows' sign-up moves land at the locator's child 0, which faces as the row starts (as its
+    /// StartLocation), the locator itself the other way.
+    #[test]
+    #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
+    fn the_rows_first_slots_face_as_the_rows_start() {
+        let root = PathBuf::from(std::env::var_os("SKATE3_CAREER_DIR").expect("set SKATE3_CAREER_DIR"));
+        let d = load(&root).unwrap();
+        assert_eq!(d.fe_locations.gamestart.location, "ftl_univ_02_challengelocator_01");
+        let z = |m: [[f32; 4]; 4]| Vec3::new(m[2][0], 0., m[2][2]).normalize();
+        for row in ["ftl_univ_02", "ftl_univ_03"] {
+            let r = d.row(row).unwrap();
+            let l = &d.locators[&r.location];
+            let start = d.locators[r.start.as_deref().unwrap()].matrix;
+            assert!(z(l.spawn(0)).dot(z(start)) > 0.9, "{row}: slot 0 faces as the row starts");
+            assert!(z(l.matrix).dot(z(start)) < -0.9, "{row}: the locator itself faces the other way");
+        }
+    }
 }

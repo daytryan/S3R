@@ -9,9 +9,19 @@ use std::{
 pub const META: u8 = 12;
 pub const DATA: u8 = 13;
 pub const ACK: u8 = 14;
-pub const MAX_BLOB: usize = 64 * 1024 * 1024;
+/// Custom models (user 11-04): a receiver that turned a sender's model down asks for it again.
+pub const WANT: u8 = 20;
+/// A member's WANT is honoured this long after its last one at the earliest (the receiver asks every 500 ms until then).
+const WANT_MS: u64 = 30_000;
+/// The most any look may weigh: a custom model's online copy (8 MiB compressed; 11-07, was 64 MiB).
+pub const MAX_BLOB: usize = 8 * 1024 * 1024;
+/// Past this a look counts as a model whatever its sender says, so a player who turned models down never downloads it
+/// (online safety 11-07). Audit 11-24 (G-3): skate-game's MAX_OUTFIT (128 KiB, creator graphics included); keep them equal.
+pub const MAX_LOOK: usize = 128 * 1024;
 const MEMORY: usize = 12 * MAX_BLOB;
-/// Downloads in progress hold at most this much together, so finished looks always have room (P4).
+/// Model downloads in progress hold at most this much together, so finished looks always have room (P4). Audit 11-24
+/// (B5): outfits (MAX_LOOK at most: 6 MiB for a full lobby) are not counted or held to it, so trickled models never
+/// keep them out.
 const PARTIAL_MEMORY: usize = MEMORY / 2;
 /// A download with no new chunk this long is given up (P4). A slow one that keeps coming is not (audit 10-28 #3: one
 /// slower than 32 kB/s overall was, though a big model in a full lobby comes that slowly).
@@ -49,6 +59,205 @@ mod tests {
         b.extend((bytes.len() as u32).to_le_bytes());
         b
     }
+    /// META as a sender writes it: hash, size and whether the look is an imported model (its first byte 0 or 1).
+    fn meta(bytes: &[u8]) -> Vec<u8> {
+        let mut b = manifest(bytes);
+        b.push(u8::from(bytes.first().is_some_and(|f| *f < 2)));
+        b
+    }
+    /// Custom models (user 11-04): a player who turned an imported model down tells its sender it holds it all, so the
+    /// sender stops, and nothing of it is stored.
+    #[test]
+    fn a_declined_model_is_acknowledged_complete_without_bytes() {
+        let model: Vec<u8> = std::iter::once(1).chain((0..5 * CHUNK).map(|i| i as u8)).collect();
+        let mut b = Blobs::default();
+        b.decline(10, true);
+        b.receive(1, 10, META, 1, &meta(&model), 0);
+        let out = b.service(9, 2, &BTreeSet::from([2, 10]), &[(1, 10, 0)], 1);
+        let ack = out.iter().find(|o| o.data[24] == ACK).expect("an acknowledgement");
+        let prefix = u32::from_le_bytes(ack.data[packed::HEADER + 8..packed::HEADER + 12].try_into().unwrap());
+        assert_eq!(prefix as usize, model.len().div_ceil(CHUNK), "says it has every chunk");
+        assert!(b.ready(10).is_none());
+        assert!(b.partial.values().all(|p| p.bytes.is_empty()), "nothing kept");
+        assert_eq!(b.progress(2), (0, 0), "no download shows in progress");
+        assert!(b.declined(10));
+    }
+    #[test]
+    fn a_declined_actor_still_gets_outfit_looks() {
+        let outfit = b"{\"outfit\":1}".to_vec();
+        let mut b = Blobs::default();
+        b.decline(10, true);
+        b.receive(1, 10, META, 1, &meta(&outfit), 0);
+        let mut data = 0u32.to_le_bytes().to_vec();
+        data.extend(&outfit);
+        b.receive(1, 10, DATA, 1, &data, 1);
+        assert_eq!(b.ready(10).unwrap().1, &outfit[..]);
+    }
+    /// Review I3 (11-05, online safety): a sender whose META calls its model "no model" is still turned down, by what
+    /// the bytes are (an import starts 0 raw or 1 compressed), so a turned-down player's model never reaches the game.
+    #[test]
+    fn a_declined_players_model_is_refused_by_its_bytes_not_the_senders_flag() {
+        let model: Vec<u8> = std::iter::once(1).chain((0..40).map(|i| i as u8)).collect();
+        let mut b = Blobs::default();
+        b.decline(10, true);
+        let mut lying = manifest(&model);
+        lying.push(0);
+        b.receive(1, 10, META, 1, &lying, 0);
+        let mut data = 0u32.to_le_bytes().to_vec();
+        data.extend(&model);
+        b.receive(1, 10, DATA, 1, &data, 1);
+        assert!(b.ready(10).is_none(), "turned down: never handed to the game");
+        b.decline(10, false);
+        assert_eq!(b.ready(10).unwrap().1, &model[..], "wanted again: it shows");
+    }
+    #[test]
+    fn undeclining_sends_want_and_the_sender_offers_again() {
+        let model: Vec<u8> = std::iter::once(1).chain((0..3 * CHUNK).map(|i| (i * 3) as u8)).collect();
+        // Sender actor 1 (its link at the receiver: 1); receiver actor 2 (its link at the sender: 2).
+        let (mut sender, mut receiver) = (Blobs::default(), Blobs::default());
+        let members = BTreeSet::from([1, 2]);
+        assert!(sender.publish(1, model.clone()));
+        receiver.decline(1, true);
+        let mut now = 0;
+        let pump = |sender: &mut Blobs, receiver: &mut Blobs, now: &mut u64| {
+            for _ in 0..20 {
+                *now += 50;
+                deliver(receiver, 1, &sender.service(9, 1, &members, &[(2, 2, 0)], *now), *now);
+                deliver(sender, 2, &receiver.service(9, 2, &members, &[(1, 1, 0)], *now), *now);
+            }
+        };
+        pump(&mut sender, &mut receiver, &mut now);
+        assert!(receiver.ready(1).is_none(), "declined: never downloaded");
+        let sent_while_declined = sender.sending[&(2, 1)].sent.len();
+        assert_eq!(sent_while_declined, 0, "the sender stopped");
+        receiver.decline(1, false);
+        let out = receiver.service(9, 2, &members, &[(1, 1, 0)], now);
+        assert!(out.iter().any(|o| o.data[24] == WANT), "asks for it again");
+        deliver(&mut sender, 2, &out, now);
+        pump(&mut sender, &mut receiver, &mut now);
+        assert_eq!(receiver.ready(1).unwrap().1, &model[..], "it came after all");
+    }
+    /// Online safety 11-07 (audit I1): a look is a model's size (8 MiB) at most, and one past 64 KiB counts as a model
+    /// whatever its sender's flag says, so a player who turned models down never downloads it.
+    #[test]
+    fn a_look_past_64_kib_counts_as_a_model_and_none_passes_8_mib() {
+        let mut b = Blobs::default();
+        b.decline(10, true);
+        let mut lying = vec![7; 32];
+        lying.extend(((MAX_LOOK + 1) as u32).to_le_bytes());
+        lying.push(0);
+        b.receive(1, 10, META, 1, &lying, 0);
+        assert!(b.partial.get(&10).is_some_and(|p| p.failed && p.bytes.is_empty()), "turned down: held whole, nothing kept");
+        let mut huge = vec![8; 32];
+        huge.extend(((8u32 << 20) + 1).to_le_bytes());
+        huge.push(1);
+        b.receive(1, 11, META, 1, &huge, 0);
+        assert!(!b.actors.contains_key(&11) && !b.partial.contains_key(&11), "past 8 MiB: ignored");
+    }
+    /// Audit 11-07: WANT offers a look again only to a player who holds it whole (turned it down, then wanted it back).
+    /// Mid-transfer it would restart the upload, and a few such players could keep every sending slot busy.
+    #[test]
+    fn want_mid_transfer_does_not_restart_the_upload() {
+        let model: Vec<u8> = std::iter::once(1).chain((0..64 * CHUNK).map(|i| (i * 7) as u8)).collect();
+        let mut sender = Blobs::default();
+        assert!(sender.publish(1, model));
+        let out = sender.service(9, 1, &BTreeSet::from([1, 2]), &[(2, 2, 0)], 50);
+        assert!(!out.is_empty() && sender.sending.contains_key(&(2, 1)), "the upload started");
+        sender.receive(2, 2, WANT, 0, &1u64.to_le_bytes(), 60);
+        assert!(sender.sending.contains_key(&(2, 1)), "the upload goes on");
+    }
+    /// Audit 11-09: a member says itself when it holds a look whole, so a modified one sent WANT, said "whole", and WANT
+    /// again: every member kept uploading its model to it. One WANT a WANT_MS.
+    #[test]
+    fn a_want_is_honoured_once_in_a_while() {
+        let model: Vec<u8> = std::iter::once(1).chain((0..3 * CHUNK).map(|i| i as u8)).collect();
+        let count = model.len().div_ceil(CHUNK);
+        let mut sender = Blobs::default();
+        assert!(sender.publish(1, model));
+        sender.service(9, 1, &BTreeSet::from([1, 2]), &[(2, 2, 0)], 50);
+        let seq = sender.actors[&1].0;
+        let whole = |b: &mut Blobs, now: u64| {
+            let mut d = 1u64.to_le_bytes().to_vec();
+            d.extend((count as u32).to_le_bytes());
+            d.extend([0; MASK]);
+            b.receive(2, 2, ACK, seq, &d, now);
+        };
+        whole(&mut sender, 60);
+        sender.receive(2, 2, WANT, 0, &1u64.to_le_bytes(), 100);
+        assert_eq!(sender.sending[&(2, 1)].prefix, 0, "offered afresh");
+        whole(&mut sender, 200);
+        sender.receive(2, 2, WANT, 0, &1u64.to_le_bytes(), 300);
+        assert_eq!(sender.sending[&(2, 1)].prefix, count, "asked again at once: not yet");
+        sender.receive(2, 2, WANT, 0, &1u64.to_le_bytes(), 100 + WANT_MS);
+        assert_eq!(sender.sending[&(2, 1)].prefix, 0, "later it is");
+    }
+    /// Review 11-07 (I2): a model turned down part-way (or before its first chunk) says "held whole" at once, so its
+    /// sender stops and offers it again when it is wanted back; it used to wait for a chunk that might never come.
+    #[test]
+    fn a_model_turned_down_part_way_comes_when_wanted_back() {
+        let model: Vec<u8> = std::iter::once(1).chain((0..64 * CHUNK).map(|i| (i * 5) as u8)).collect();
+        let (mut sender, mut receiver) = (Blobs::default(), Blobs::default());
+        let members = BTreeSet::from([1, 2]);
+        assert!(sender.publish(1, model.clone()));
+        let mut now = 0;
+        // META, its acknowledgement, and the first flight of chunks.
+        for _ in 0..2 {
+            now += 50;
+            deliver(&mut receiver, 1, &sender.service(9, 1, &members, &[(2, 2, 0)], now), now);
+            deliver(&mut sender, 2, &receiver.service(9, 2, &members, &[(1, 1, 0)], now), now);
+        }
+        assert!(receiver.partial.get(&1).is_some_and(|b| b.prefix > 0 && b.prefix < b.count()), "under way");
+        receiver.decline(1, true);
+        // Turned down while no chunk reaches it (the sender's are all lost here).
+        for _ in 0..5 {
+            now += 50;
+            sender.service(9, 1, &members, &[(2, 2, 0)], now);
+            deliver(&mut sender, 2, &receiver.service(9, 2, &members, &[(1, 1, 0)], now), now);
+        }
+        assert_eq!(sender.sending[&(2, 1)].prefix, model.len().div_ceil(CHUNK), "the sender heard it is held whole");
+        receiver.decline(1, false);
+        for _ in 0..200 {
+            now += 50;
+            deliver(&mut receiver, 1, &sender.service(9, 1, &members, &[(2, 2, 0)], now), now);
+            deliver(&mut sender, 2, &receiver.service(9, 2, &members, &[(1, 1, 0)], now), now);
+        }
+        assert_eq!(receiver.ready(1).map(|(_, bytes)| bytes.to_vec()), Some(model), "it came after all");
+    }
+    /// Audit 11-07 (honest RAM): another player's model keeps only its name here once the game has taken its bytes
+    /// (nobody sends on another's look); the same look again is known, not downloaded.
+    #[test]
+    fn a_spent_look_keeps_its_name_but_not_its_bytes() {
+        let model: Vec<u8> = std::iter::once(1).chain((0..3 * CHUNK).map(|i| i as u8)).collect();
+        let hash = digest(&model);
+        let mut b = Blobs::default();
+        b.receive(1, 10, META, 1, &meta(&model), 0);
+        for (i, chunk) in model.chunks(CHUNK).enumerate() {
+            let mut data = (i as u32).to_le_bytes().to_vec();
+            data.extend(chunk);
+            b.receive(1, 10, DATA, 1, &data, 1);
+        }
+        assert_eq!(b.ready(10).unwrap().1, &model[..]);
+        b.spent(2, &hash);
+        assert!(b.cache[&hash].bytes.is_empty(), "its bytes are freed");
+        assert_eq!(b.ready(10).map(|(id, bytes)| (id.size, bytes.len())), Some((model.len(), 0)), "still known");
+        b.receive(3, 11, META, 1, &meta(&model), 2);
+        assert_eq!(b.ready(11).map(|(_, bytes)| bytes.len()), Some(0), "a second wearer isn't downloaded again");
+        // Our own look is never spent.
+        b.publish(2, vec![9; 10]);
+        b.spent(2, &digest(&[9; 10]));
+        assert_eq!(b.ready(2).unwrap().1, &[9; 10]);
+        // Its wearers change look: making room evicts it by what it holds now, not the size it had.
+        b.receive(1, 10, META, 2, &meta(&[5, 6]), 3);
+        b.receive(3, 11, META, 2, &meta(&[5, 6]), 3);
+        assert!(!b.reserve(MEMORY - 5));
+        assert!(!b.cache.contains_key(&hash), "evicted");
+    }
+    #[test]
+    fn meta_of_the_old_36_byte_shape_is_ignored() {
+        let mut b = Blobs::default();
+        b.receive(1, 10, META, 1, &manifest(&[0, 1, 2]), 0);
+        assert!(b.actors.is_empty() && b.partial.is_empty());
+    }
     #[test]
     fn blob_bounds_hash_validation_and_obsolete_chunks() {
         let mut b = Blobs::default();
@@ -56,7 +265,7 @@ mod tests {
         oversized.extend(((MAX_BLOB + 1) as u32).to_le_bytes());
         b.receive(1, 10, META, 1, &oversized, 0);
         assert!(b.cache.is_empty());
-        b.receive(1, 10, META, 1, &manifest(&[1, 2]), 0);
+        b.receive(1, 10, META, 1, &meta(&[1, 2]), 0);
         let mut wrong = 0u32.to_le_bytes().to_vec();
         wrong.extend([3, 4]);
         b.receive(1, 10, DATA, 1, &wrong, 0);
@@ -64,16 +273,16 @@ mod tests {
             b.ready(10).is_none(),
             "corrupt content must never be loaded"
         );
-        b.receive(1, 10, META, 2, &manifest(&[5, 6]), 0);
+        b.receive(1, 10, META, 2, &meta(&[5, 6]), 0);
         b.receive(1, 10, DATA, 1, &wrong, 0);
-        b.receive(1, 10, META, 1, &manifest(&[1, 2]), 0);
+        b.receive(1, 10, META, 1, &meta(&[1, 2]), 0);
         assert_eq!(b.actors[&10].0, 2);
         let mut valid = 0u32.to_le_bytes().to_vec();
         valid.extend([5, 6]);
         b.receive(1, 10, DATA, 2, &valid, 0);
         assert_eq!(b.ready(10).unwrap().1, &[5, 6]);
         // A later peer can consume verified cached bytes without data retransmission.
-        b.receive(2, 11, META, 1, &manifest(&[5, 6]), 0);
+        b.receive(2, 11, META, 1, &meta(&[5, 6]), 0);
         assert_eq!(b.ready(11).unwrap().1, &[5, 6]);
     }
     #[test]
@@ -110,12 +319,12 @@ mod tests {
             }
         }
         let mut forged = packed::header(88, 12, META, 1);
-        forged.extend(manifest(&[9]));
+        forged.extend(meta(&[9]));
         host.stamp_from(2, &mut forged);
         host.receive(2, &forged, 2);
         assert!(host.blobs.actors.is_empty());
         let mut valid = packed::header(88, 11, META, 1);
-        valid.extend(manifest(&[9]));
+        valid.extend(meta(&[9]));
         let mut elsewhere = valid.clone();
         host.stamp_from(3, &mut elsewhere);
         host.receive(3, &elsewhere, 3);
@@ -139,8 +348,8 @@ mod tests {
         };
         let count = look.len().div_ceil(CHUNK);
         let mut b = Blobs::default();
-        b.receive(1, 10, META, 1, &manifest(&look), 0);
-        b.receive(2, 20, META, 1, &manifest(&look), 0);
+        b.receive(1, 10, META, 1, &meta(&look), 0);
+        b.receive(2, 20, META, 1, &meta(&look), 0);
         let junk = vec![0u8; look.len()];
         for i in 0..count {
             b.receive(2, 20, DATA, 1, &chunk(i, &junk), 0);
@@ -158,6 +367,7 @@ mod tests {
         let mut b = Blobs::default();
         let mut big = [7u8; 32].to_vec();
         big.extend((MAX_BLOB as u32).to_le_bytes());
+        big.push(0);
         for actor in 10..60 {
             b.receive(1, actor, META, 1, &big, 0);
         }
@@ -385,7 +595,7 @@ mod tests {
     fn a_slow_download_that_keeps_coming_is_not_given_up() {
         let look = vec![4u8; 200 * CHUNK];
         let mut b = Blobs::default();
-        b.receive(1, 10, META, 1, &manifest(&look), 0);
+        b.receive(1, 10, META, 1, &meta(&look), 0);
         let members = BTreeSet::from([10]);
         // One chunk every 2 s: 0.5 kB/s, for 400 s.
         for i in 0..200usize {
@@ -434,7 +644,7 @@ mod tests {
     fn a_download_waiting_its_turn_is_not_given_up() {
         let look = vec![6u8; 3 * CHUNK];
         let mut b = Blobs::default();
-        b.receive(1, 10, META, 1, &manifest(&look), 0);
+        b.receive(1, 10, META, 1, &meta(&look), 0);
         let members = BTreeSet::from([10]);
         b.service(9, 1, &members, &[], STALL_MS * 3);
         assert!(!b.partial[&10].failed, "waiting, not stalled");
@@ -521,6 +731,88 @@ mod tests {
             }
         }
     }
+    /// Audit 11-24 (G-3): an outfit may be the game's MAX_OUTFIT (128 KiB with its creator graphics); past 64 KiB it
+    /// counted as a model, so a player who turned models down never got it.
+    #[test]
+    fn a_full_size_outfit_is_not_a_model() {
+        let outfit: Vec<u8> = std::iter::once(b'{').chain((1..128 * 1024).map(|i| b'a' + (i % 26) as u8)).collect();
+        let mut b = Blobs::default();
+        b.decline(10, true);
+        b.receive(1, 10, META, 1, &meta(&outfit), 0);
+        for (i, chunk) in outfit.chunks(CHUNK).enumerate() {
+            let mut d = (i as u32).to_le_bytes().to_vec();
+            d.extend(chunk);
+            b.receive(1, 10, DATA, 1, &d, 1);
+        }
+        assert_eq!(b.ready(10).map(|(_, bytes)| bytes.len()), Some(outfit.len()), "a declined player's outfit still shows");
+    }
+    /// Audit 11-24 (N-4): Hide Model off, on and off again within WANT_MS kept the model hidden until WANT_MS passed,
+    /// though the transfer the first WANT started had finished long before. A WANT is honoured once the one before it
+    /// has gone out whole; the wait holds only while that one is still going.
+    #[test]
+    fn a_want_after_a_finished_transfer_is_honoured_at_once() {
+        let model: Vec<u8> = std::iter::once(1).chain((0..3 * CHUNK).map(|i| (i * 11) as u8)).collect();
+        let count = model.len().div_ceil(CHUNK);
+        let mut sender = Blobs::default();
+        assert!(sender.publish(1, model));
+        let (members, peers) = (BTreeSet::from([1, 2]), [(2, 2, 0)]);
+        sender.service(9, 1, &members, &peers, 50);
+        let seq = sender.actors[&1].0;
+        let ack = |b: &mut Blobs, prefix: usize, now: u64| {
+            let mut d = 1u64.to_le_bytes().to_vec();
+            d.extend((prefix as u32).to_le_bytes());
+            d.extend([0; MASK]);
+            b.receive(2, 2, ACK, seq, &d, now);
+        };
+        ack(&mut sender, count, 60);
+        sender.receive(2, 2, WANT, 0, &1u64.to_le_bytes(), 100);
+        assert_eq!(sender.sending[&(2, 1)].prefix, 0, "offered afresh");
+        ack(&mut sender, 0, 150);
+        let sent = sender.service(9, 1, &members, &peers, 200).iter().filter(|o| o.data[24] == DATA).count();
+        assert_eq!(sent, count, "the whole look goes");
+        ack(&mut sender, count, 300);
+        sender.receive(2, 2, WANT, 0, &1u64.to_le_bytes(), 1_000);
+        assert_eq!(sender.sending[&(2, 1)].prefix, 0, "that one finished: offered again at once");
+        // Review 11-24: early once a WANT_MS. A member that takes the look whole and asks again and again (a modified
+        // one) would have every member upload its model to it back to back.
+        ack(&mut sender, 0, 1_050);
+        let sent = sender.service(9, 1, &members, &peers, 1_100).iter().filter(|o| o.data[24] == DATA).count();
+        assert_eq!(sent, count, "the whole look goes again");
+        ack(&mut sender, count, 1_200);
+        sender.receive(2, 2, WANT, 0, &1u64.to_le_bytes(), 2_000);
+        assert_eq!(sender.sending[&(2, 1)].prefix, count, "a third WANT right after: not yet");
+        sender.receive(2, 2, WANT, 0, &1u64.to_le_bytes(), 1_000 + WANT_MS);
+        assert_eq!(sender.sending[&(2, 1)].prefix, 0, "WANT_MS after the early one: offered again");
+    }
+    /// Audit 11-24 (B5): a few members trickling their models (each held a chunk short of whole) filled the room
+    /// downloads share, so nobody's outfit arrived. Outfits always have room; only models share it.
+    #[test]
+    fn trickled_models_never_keep_an_outfit_out() {
+        let mut b = Blobs::default();
+        let chunk = |i: u32| {
+            let mut d = i.to_le_bytes().to_vec();
+            d.extend([1u8; CHUNK]);
+            d
+        };
+        let chunks = (MAX_BLOB / CHUNK) as u32;
+        for actor in 10..17u64 {
+            let mut model = [actor as u8; 32].to_vec();
+            model.extend((MAX_BLOB as u32).to_le_bytes());
+            model.push(1);
+            b.receive(1, actor, META, 1, &model, 0);
+            for i in 0..chunks - 1 {
+                b.receive(1, actor, DATA, 1, &chunk(i), 1);
+            }
+        }
+        let held: usize = b.partial.values().map(|p| p.bytes.len()).sum();
+        assert_eq!(held, PARTIAL_MEMORY, "the models fill the room");
+        let outfit = b"{\"outfit\":2}".to_vec();
+        b.receive(2, 20, META, 1, &meta(&outfit), 2);
+        let mut d = 0u32.to_le_bytes().to_vec();
+        d.extend(&outfit);
+        b.receive(2, 20, DATA, 1, &d, 3);
+        assert_eq!(b.ready(20).map(|(_, bytes)| bytes.to_vec()), Some(outfit));
+    }
 }
 struct Blob {
     id: Identity,
@@ -561,10 +853,19 @@ struct Sending {
     /// When it started, or an acknowledgement last took chunks off it: STALL_MS without, and it holds no place (end
     /// review 10-28 M1: one that never acknowledges a chunk held it for the session).
     moved: u64,
+    /// When a WANT last had it offered afresh ([`WANT_MS`]).
+    wanted: Option<u64>,
+    /// Chunks sent the first time since it started (a WANT restarts it): all of them, and the transfer went out whole.
+    went: usize,
+    /// When a WANT was last honoured early (its transfer whole, inside WANT_MS): once a WANT_MS at most.
+    early: Option<u64>,
 }
 impl Sending {
     fn new(seq: u32, recipient: u64) -> Self {
         Self {
+            wanted: None,
+            went: 0,
+            early: None,
             seq,
             recipient,
             under_way: false,
@@ -601,6 +902,14 @@ pub struct Blobs {
     round: usize,
     /// perf 10-18: when `service` last ran; its byte caps scale with the time since.
     last_service: u64,
+    /// Custom models (user 11-04): actors whose imported models we turn down ([`Self::decline`]).
+    declined: BTreeSet<u64>,
+    /// Actors whose current look (by its META) is an imported model.
+    models: BTreeSet<u64>,
+    /// The link each actor's look last came over: where a WANT goes.
+    origins: BTreeMap<u64, u64>,
+    /// WANTs to (peer, actor) not yet answered by a META, with when one last went.
+    wants: BTreeMap<(u64, u64), u64>,
 }
 impl Blobs {
     fn reserve(&mut self, size: usize) -> bool {
@@ -615,7 +924,8 @@ impl Blobs {
             if used + size <= MEMORY {
                 break;
             }
-            used -= self.cache.remove(&hash).unwrap().id.size;
+            // What it holds now: a spent look holds nothing (its size would undercount `used` below zero).
+            used -= self.cache.remove(&hash).unwrap().bytes.len();
         }
         used + size <= MEMORY
     }
@@ -631,7 +941,8 @@ impl Blobs {
         if self.actors.get(&actor).is_some_and(|(_, h)| *h == hash) {
             return true;
         }
-        if self.cache.get(&hash).is_none_or(|b| !b.complete) {
+        // A spent copy (another player's, same bytes) holds nothing to send: ours replaces it.
+        if self.cache.get(&hash).is_none_or(|b| !b.complete || b.bytes.len() != b.id.size) {
             // P4: our own look is never refused for others' downloads; this only evicts unused looks to make room.
             // ponytail: so the cache can hold one look (ours) past MEMORY.
             if !self.cache.contains_key(&hash) {
@@ -666,15 +977,65 @@ impl Blobs {
     pub(crate) fn forget(&mut self, peer: Option<u64>) {
         self.sending.retain(|(p, _), _| peer.is_some_and(|peer| *p != peer));
     }
+    /// Custom models (user 11-04: the Custom Models setting, Hide Model): `actor`'s imported models are turned down
+    /// (true) or wanted again (false). Turned down, a model download is answered as held whole so its sender stops, keeps
+    /// no bytes and is never [`Self::ready`]; wanted again, its sender is asked (WANT) to offer it once more. Outfits and
+    /// pros' looks are never turned down.
+    pub fn decline(&mut self, actor: u64, declined: bool) {
+        if declined {
+            if self.declined.insert(actor) && self.models.contains(&actor) {
+                match self.partial.get_mut(&actor) {
+                    Some(b) => {
+                        b.failed = true;
+                        b.bytes = Arc::default();
+                        // Review 11-07 (I2): said at once, not at its next chunk (which may never come), so its sender
+                        // stops and a WANT later offers it afresh.
+                        if let Some(&peer) = self.origins.get(&actor) {
+                            self.acknowledgements.insert((peer, actor));
+                        }
+                    }
+                    // Finished: the cache lets it go once nobody else wears it (service).
+                    None => drop(self.actors.remove(&actor)),
+                }
+            }
+        } else if self.declined.remove(&actor) && self.models.contains(&actor) {
+            self.partial.remove(&actor);
+            self.actors.remove(&actor);
+            if let Some(&peer) = self.origins.get(&actor) {
+                self.wants.insert((peer, actor), 0);
+            }
+        }
+    }
+    pub fn declined(&self, actor: u64) -> bool {
+        self.declined.contains(&actor)
+    }
+    /// Audit 11-07 (RAM): another player's finished look, once the game has taken its bytes. They go; its name stays, so
+    /// the same look again is known, not downloaded. Nobody sends on another's look, and our own is never spent.
+    pub fn spent(&mut self, local: u64, hash: &[u8; 32]) {
+        if self.actors.get(&local).is_some_and(|(_, h)| h == hash) {
+            return;
+        }
+        if let Some(b) = self.cache.get_mut(hash).filter(|b| b.complete) {
+            b.bytes = Arc::default();
+        }
+    }
     pub fn ready(&self, actor: u64) -> Option<(&Identity, &[u8])> {
+        if self.declined.contains(&actor) && self.models.contains(&actor) {
+            return None;
+        }
         let (_, hash) = self.actors.get(&actor)?;
         let b = self.cache.get(hash)?;
+        // Turned down, an import is refused by what its bytes are (0 raw, 1 compressed), not only by the META's model
+        // flag, which its sender sets (review I3, 11-05, online safety).
+        if self.declined.contains(&actor) && b.bytes.first().is_some_and(|f| *f <= 1) {
+            return None;
+        }
         b.complete.then_some((&b.id, b.bytes.as_slice()))
     }
     pub fn progress(&self, local: u64) -> (usize, usize) {
         self.partial
             .iter()
-            .filter(|(id, _)| **id != local)
+            .filter(|(id, b)| **id != local && !b.failed)
             .map(|(_, b)| b)
             .fold((0, 0), |(done, total), b| {
                 (
@@ -686,11 +1047,13 @@ impl Blobs {
     // The lobby authenticates origin/peer and bounds membership before calling this.
     pub(crate) fn receive(&mut self, peer: u64, actor: u64, kind: u8, seq: u32, data: &[u8], now: u64) {
         if kind == META {
-            if data.len() != 36 || seq == 0 {
+            // Hash, size, and whether it is an imported model (custom models, user 11-04).
+            if data.len() != 37 || seq == 0 {
                 return;
             }
             let hash: [u8; 32] = data[..32].try_into().unwrap();
-            let size = u32::from_le_bytes(data[32..].try_into().unwrap()) as usize;
+            let size = u32::from_le_bytes(data[32..36].try_into().unwrap()) as usize;
+            let model = data[36] != 0 || size > MAX_LOOK;
             if size == 0 || size > MAX_BLOB {
                 return;
             }
@@ -699,6 +1062,31 @@ impl Blobs {
                 .get(&actor)
                 .is_some_and(|(old, h)| seq < *old || (seq == *old && hash != *h))
             {
+                return;
+            }
+            self.origins.insert(actor, peer);
+            self.wants.retain(|(_, a), _| *a != actor);
+            if model {
+                self.models.insert(actor);
+            } else {
+                self.models.remove(&actor);
+            }
+            if model && self.declined.contains(&actor) {
+                // Turned down: held whole as far as its sender hears (a failed entry's acknowledgement); nothing kept.
+                self.partial.insert(
+                    actor,
+                    Blob {
+                        id: Identity { hash, size },
+                        bytes: Arc::default(),
+                        received: vec![],
+                        prefix: 0,
+                        complete: false,
+                        failed: true,
+                        last: now,
+                    },
+                );
+                self.actors.insert(actor, (seq, hash));
+                self.acknowledgements.insert((peer, actor));
                 return;
             }
             if let Some(b) = self.cache.get(&hash) {
@@ -755,9 +1143,10 @@ impl Blobs {
             }
             let end = index * CHUNK + data.len() - 4;
             let grow = end.saturating_sub(b.bytes.len());
-            let partial: usize = self.partial.values().map(|b| b.bytes.len()).sum();
+            let model = b.id.size > MAX_LOOK;
+            let partial: usize = self.partial.values().filter(|b| b.id.size > MAX_LOOK).map(|b| b.bytes.len()).sum();
             // Out of room: dropped unacknowledged, so the sender retries once a look is freed (our wait, not its stall).
-            if grow > 0 && (partial + grow > PARTIAL_MEMORY || !self.reserve(grow)) {
+            if grow > 0 && ((model && partial + grow > PARTIAL_MEMORY) || !self.reserve(grow)) {
                 if let Some(b) = self.partial.get_mut(&actor) {
                     b.last = now;
                 }
@@ -785,6 +1174,28 @@ impl Blobs {
                 if b.complete {
                     let b = self.partial.remove(&actor).unwrap();
                     self.cache.entry(hash).or_insert(b);
+                }
+            }
+        } else if kind == WANT {
+            // The member at `peer` wants our look again after turning it down: offer it afresh (META first). Only one it
+            // holds whole: mid-transfer that would restart the upload (audit 11-07: a few could keep every slot busy).
+            if data.len() == 8 {
+                let origin = u64::from_le_bytes(data.try_into().unwrap());
+                let whole = self.actors.get(&origin).and_then(|(_, h)| self.cache.get(h)).map(Blob::count);
+                // Audit 11-09: and once a WANT_MS: it says itself when it holds the look whole, so a modified one asked
+                // again and again, and every member kept uploading its model to it.
+                // Audit 11-24 (N-4): at once when the transfer the last WANT started went out whole (by our count, not
+                // its word), so Hide Model off, on and off again shows the model.
+                if let Some(tx) = self.sending.get_mut(&(peer, origin)).filter(|tx| Some(tx.prefix) == whole) {
+                    // Review 11-24: early once a WANT_MS at most (each early one is a whole upload to that member).
+                    let due = tx.wanted.is_none_or(|at| now.saturating_sub(at) >= WANT_MS);
+                    let early = !due
+                        && whole.is_some_and(|count| tx.went >= count)
+                        && tx.early.is_none_or(|at| now.saturating_sub(at) >= WANT_MS);
+                    if due || early {
+                        let early = if early { Some(now) } else { tx.early };
+                        *tx = Sending { wanted: Some(now), early, ..Sending::new(tx.seq, tx.recipient) };
+                    }
                 }
             }
         } else if kind == ACK {
@@ -866,6 +1277,9 @@ impl Blobs {
     ) -> Vec<Outgoing> {
         self.actors.retain(|id, _| members.contains(id));
         self.partial.retain(|id, _| members.contains(id));
+        self.models.retain(|id| members.contains(id));
+        self.origins.retain(|id, _| members.contains(id));
+        self.wants.retain(|(_, id), _| members.contains(id));
         // Each member sends only its own look, so a look nobody here wears is never sent on: free it now, not at MEMORY.
         self.cache.retain(|hash, _| self.actors.values().any(|(_, h)| h == hash));
         // P4: a download that stops frees its memory instead of holding it for the session.
@@ -881,6 +1295,15 @@ impl Blobs {
             members.contains(id) && peers.iter().any(|(p, _, _)| p == peer)
         });
         let mut out = vec![];
+        // Asked again every 500 ms until its sender's META comes (a WANT is one datagram and may be lost).
+        for ((peer, origin), at) in self.wants.iter_mut() {
+            if peers.iter().any(|(p, _, _)| p == peer) && (*at == 0 || now.saturating_sub(*at) >= 500) {
+                let mut data = packed::header(session, local, WANT, 1);
+                data.extend(origin.to_le_bytes());
+                out.push(Outgoing { peer: *peer, data });
+                *at = now.max(1);
+            }
+        }
         for (peer, origin) in std::mem::take(&mut self.acknowledgements) {
             if !peers.iter().any(|(p, _, _)| *p == peer) {
                 continue;
@@ -956,6 +1379,8 @@ impl Blobs {
                     let mut data = packed::header(session, *origin, META, seq);
                     data.extend(hash);
                     data.extend((b.id.size as u32).to_le_bytes());
+                    // An imported model's payload starts 0 (raw) or 1 (compressed); outfits and pros' looks are JSON.
+                    data.push(u8::from(b.bytes.first().is_some_and(|f| *f < 2)));
                     out.push(Outgoing { peer, data });
                     tx.meta_at = Some(now);
                 }
@@ -1038,6 +1463,8 @@ impl Blobs {
                     let tx = self.sending.get_mut(&(peer, *origin)).unwrap();
                     if tx.sent.insert(i, now).is_some() {
                         tx.resent.insert(i);
+                    } else {
+                        tx.went += 1;
                     }
                     budget -= size;
                     global -= size;

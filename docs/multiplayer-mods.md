@@ -74,6 +74,12 @@ return {
 - `sdk.net.publish(key, value)` stores this mod's latest value under the local
   player. Values can be JSON-compatible scalars/tables, at most 512 encoded bytes.
   Keys follow normal SDK key rules (1..64 characters). `nil` clears a value.
+  Other players read at most 16 of your keys per mod, and a value of at most 64
+  JSON values (the value itself and everything nested in it); the rest is ignored.
+- Cubes from other players are shown up to 10 m a side. A player you hide or
+  block shows no mod objects.
+- A vehicle you remove and spawn again in a later callback appears for other
+  players up to 5 s late. Replacing it within one callback is not delayed.
 - `sdk.net.read(peer_id, key)` reads only this mod's value for that peer. Missing
   peers/keys return `nil`. Poll this from an update callback; no remote callback
   runs and there is no exactly-once event API.

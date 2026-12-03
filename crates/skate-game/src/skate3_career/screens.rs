@@ -1,8 +1,8 @@
 //! The career's retail screens (plan Task 19; stage1_screens.md): which movie of `<export>/screens/runtime` shows a
 //! screen the career waits on, what the movie asks the game, and what the game does with a key on it. popups.rs opens
 //! them on the career layer ([`crate::apt_screen::CAREER`]). The yes/no popup and popup 306 stay on sk8popup, which is
-//! retail's popup movie too (it has a body and no title, so the title is folded into the body); the teammate page
-//! (112) stays on it until its name entry is traced. Not tested in play.
+//! retail's popup movie too (it has a body and no title, so the title is folded into the body). The teammate pages
+//! (112) are team_select's (teammates.rs). Not tested in play.
 
 use serde_json::{Value as Json, json};
 
@@ -218,22 +218,102 @@ pub fn poster_answers(d: &CareerData, rules: &Rules, row: &str) -> Vec<(String, 
         ("SignUpPoster.CanSignUpToChallenge", json!(true)),
         // One option: the movie shows no menu.
         ("SignUpPoster.GetCICMenuOptions", json!(["ID_COMMON_ACCEPT"])),
-        ("Mission.IsDescriptionEnabled", json!(true)),
-        // Not retail (story mode stage 1 build): the export has no objective titles yet (Task 19 ruling).
-        ("Mission.IsObjectivesEnabled", json!(false)),
+        // 0x825BED88: the row's description string is not empty.
+        ("Mission.IsDescriptionEnabled", json!(!r.description.is_empty())),
+        // 0x825BFD50: true for a career sign-up (its false needs another game mode's hash).
         ("Mission.AreRewardsShownForChallenge", json!(true)),
         ("Mission.IsChallengeKillable", json!(r.killable)),
         ("Mission.IsChallengeOwned", json!(has(&rules.owned))),
         ("Mission.IsChallengeKilled", json!(has(&rules.killed))),
         ("Mission.GetBoardSalesReward(false,false)", json!(r.own.boards)),
         ("Mission.GetBoardSalesReward(false,true)", json!(r.kill.boards)),
-        ("Mission.GetCoopBoardSaleBonusReward", json!(0)),
+        // 0x825BFC20 -> 0x825BFB70: the row's Hash_2E4824C81FDAE87C (career.json online_bonus): the Online bonus panel.
+        ("Mission.GetCoopBoardSaleBonusReward", json!(r.online_bonus)),
+        // Retail reads the row's Teams Bool (0x825BFE48 -> 0x82484560); its panel needs the team pick (poster state 30,
+        // TeammateSelect.GetSelectedTeammates 0x825C3128, HasUnlockedEnoughTeammatesForChallenge 0x825C0020): later stage,
+        // unreachable in stage 1 (lead ruling 11-09, TEAM-PICK; no stage-1 row is a team row).
         ("Mission.ShowCareerTeammates", json!(false)),
+        // 0x825BECC8: the local data's Bool Hash_0ABDC707FC5DDF63, which no row on the disc sets.
         ("Mission.IsCompetitorsEnabled", json!(false)),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
+    .chain(poster_objectives(d, row))
     .collect()
+}
+
+/// P13a: rows/<row>.json's objectives for the HUD: per objective field (Objectives, ObjectivesOwned, ObjectivesKilledIt)
+/// the objectives in list order as (record key, shown in the HUD, text); the row's objective-HUD list rule. None without
+/// the file.
+pub(super) struct RowObjectives {
+    pub fields: std::collections::BTreeMap<String, Vec<(String, bool, String)>>,
+    pub masks: crate::skate3_objectives::HudMasks,
+    /// Mission.IsInSkateParkTutorial (0x825C0550): the row's global-data Bool Hash_0E2592003EC8C297.
+    pub skatepark_tutorial: bool,
+}
+
+impl RowObjectives {
+    /// Every objective's text by its record key, with the row's list rule: what the objective HUD writes.
+    pub fn texts(&self) -> crate::skate3_modes::ObjectiveTexts {
+        let texts = self.fields.values().flatten().map(|(k, _, t)| (k.clone(), t.clone())).collect();
+        crate::skate3_modes::ObjectiveTexts { texts, masks: self.masks, skatepark_tutorial: self.skatepark_tutorial }
+    }
+}
+
+/// P13a: an objective's text as the game formats it (the poster's 0x8264D130 and the objective ctor's 0x82c738a4, both
+/// through 0x8290c9a0): its HAL text with its parameter as {0}, `{0:distance.N}` in Settings > Units; no HAL id, no text.
+pub(super) fn objective_text(d: &CareerData, hal: Option<&str>, param: Option<&str>, imperial: bool) -> String {
+    let Some(hal) = hal else { return String::new() };
+    crate::skate3_modes::fill_with(d.text(hal), &[param.unwrap_or_default().to_owned()], &|id| d.text(id).to_owned(), Some(imperial))
+}
+
+pub(super) fn row_objectives(d: &CareerData, row: &str, imperial: bool) -> Option<RowObjectives> {
+    let path = d.root.join("rows").join(format!("{row}.json"));
+    let file: Json = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    // The fields with groups (a field without is left out: the poster tells the two apart).
+    let fields = ["Objectives", "ObjectivesOwned", "ObjectivesKilledIt"]
+        .into_iter()
+        .filter_map(|field| {
+            let groups = file["groups"][field].as_array().filter(|g| !g.is_empty())?;
+            let objectives = groups.iter().flat_map(|g| g["objectives"].as_array().map_or(&[][..], Vec::as_slice));
+            let listed = objectives.map(|o| {
+                let key = o["key"].as_str().unwrap_or_default().to_owned();
+                // DisplayInHUD, absent true (0x8264c908).
+                (key, o["display_in_hud"].as_bool().unwrap_or(true), objective_text(d, o["hal"].as_str(), o["param"].as_str(), imperial))
+            });
+            Some((field.to_owned(), listed.collect::<Vec<_>>()))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let masks = serde_json::from_value(file["objective_hud"].clone()).unwrap_or_default();
+    let flag = |key: &str| file[key].as_bool().unwrap_or(false);
+    Some(RowObjectives { fields, masks, skatepark_tutorial: flag("skatepark_tutorial") })
+}
+
+/// SI11: the poster's objective natives for any row (stage1_screens 5.2), from the export's posters.json, which holds every
+/// row's lines as the game computes them (tools/skate3_career.py poster_lines: SignUp_GetNumObjectives(killed) /
+/// SignUp_GetObjectiveTitle(i, killed), 0x8265CA00 / 0x8265CB28 -> 0x8264C9C8 / 0x8264CD98 / 0x8264D130).
+/// Mission.IsObjectivesEnabled is the row's Bool (Hash_858D73CD6085C8EC, 0x825C01C0). A line is its text id with its {0}
+/// (0x8290C9A0; an Own the Spot's "Beat a score of" its points), or "#OBJECTIVE NOT VALID!" where the game's title fails
+/// (0x82661050). A row without an entry lists none.
+/// shortcut: a Death Race's Kill line ([id, null, seconds]) draws without its time: the locale time format is the stage-2
+/// race runner's (lead ruling 11-09, RACE-TIME-FMT); no race row is reachable in stage 1.
+fn poster_objectives(d: &CareerData, row: &str) -> Vec<(String, Json)> {
+    let file: Option<Json> = std::fs::read(d.root.join("posters.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let Some(p) = file.as_ref().map(|f| &f[row]).filter(|p| p.is_object()) else {
+        return vec![("Mission.IsObjectivesEnabled".to_owned(), json!(false))];
+    };
+    let imperial = crate::hud_runtime::imperial();
+    let line = |l: &Json| match l.as_array() {
+        Some(l) => objective_text(d, l.first().and_then(Json::as_str), l.get(1).and_then(Json::as_str), imperial),
+        None => "OBJECTIVE NOT VALID!".to_owned(),
+    };
+    let mut out = vec![("Mission.IsObjectivesEnabled".to_owned(), json!(p["enabled"].as_bool().unwrap_or(false)))];
+    for flag in ["false", "true"] {
+        let lines = p[flag].as_array().map_or(&[][..], Vec::as_slice);
+        out.push((format!("HUDComponents.SignUp_GetNumObjectives({flag})"), json!(lines.len())));
+        out.extend(lines.iter().enumerate().map(|(i, l)| (format!("HUDComponents.SignUp_GetObjectiveTitle({i},{flag})"), json!(crate::apt_text::literal(&line(l))))));
+    }
+    out
 }
 
 /// The career challenge list of the Challenge Map's Active and Completed tabs: (rows, state) with state 'new' / 'none'
@@ -266,6 +346,134 @@ mod tests {
 
     fn skate101() -> Asking {
         Asking::Skate101 { description: "ID_TUT_101_DESC".into() }
+    }
+
+    /// P13a (research-1108e Q1; stage1_screens 5.2): the poster lists the row's objectives when its global data says so
+    /// (Mission.IsObjectivesEnabled, Bool Hash_858D73CD6085C8EC: 0x825C01C0): SignUp_GetNumObjectives(false / true) counts
+    /// the Owned / Killed It groups' objectives shown in the HUD (0x8264c9c8, DisplayInHUD 0x8264c908), and each
+    /// SignUp_GetObjectiveTitle(i, killed) is the objective's HAL text with its parameter (0x8264D130 -> 0x8290c9a0).
+    #[test]
+    fn the_poster_lists_the_rows_objectives() {
+        let dir = std::env::temp_dir().join(format!("s3career-screens-poster-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = json!({"photo_univ_08": {"enabled": true, "false": [["ID_OBJ1", null]], "true": [["ID_FTL", "100"]]}});
+        std::fs::write(dir.join("posters.json"), file.to_string()).unwrap();
+        let mut d = data();
+        d.root = dir.clone();
+        d.rows.insert("photo_univ_08".into(), Row { title: "ID_T".into(), description: "ID_D".into(), killable: true, ..Row::default() });
+        d.strings.insert("ID_OBJ1".into(), "Trick Off The Banked Ledge".into());
+        d.strings.insert("ID_FTL".into(), "Stay within {0:distance.1}".into());
+        d.strings.insert("ID_COMMON_METRIC_DISTANCE".into(), "m".into());
+        d.strings.insert("ID_COMMON_METRIC_NEW_FEET".into(), "ft".into());
+        let rules = Rules::default();
+        let answers: std::collections::HashMap<String, Json> = poster_answers(&d, &rules, "photo_univ_08").into_iter().collect();
+        let get = |k: &str| answers.get(k).cloned();
+        assert_eq!(get("Mission.IsObjectivesEnabled"), Some(json!(true)));
+        assert_eq!(get("HUDComponents.SignUp_GetNumObjectives(false)"), Some(json!(1)));
+        let lit = crate::apt_text::literal;
+        assert_eq!(get("HUDComponents.SignUp_GetObjectiveTitle(0,false)"), Some(json!(lit("Trick Off The Banked Ledge"))));
+        assert_eq!(get("HUDComponents.SignUp_GetNumObjectives(true)"), Some(json!(1)));
+        let killed = get("HUDComponents.SignUp_GetObjectiveTitle(0,true)").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+        assert!(killed == lit("Stay within 100.0 m") || killed == lit("Stay within 300.0 ft"), "{killed:?}");
+        // A row whose global data says no lists none (the lessons, the teleports).
+        let off = json!({"photo_univ_08": {"enabled": false, "false": file["photo_univ_08"]["false"].clone(), "true": []}});
+        std::fs::write(dir.join("posters.json"), off.to_string()).unwrap();
+        let answers: std::collections::HashMap<String, Json> = poster_answers(&d, &rules, "photo_univ_08").into_iter().collect();
+        assert_eq!(answers.get("Mission.IsObjectivesEnabled"), Some(&json!(false)));
+    }
+
+    /// P13a: the sign-up poster as popups opens it (OnLoaded, intro, SetState 20) with the export's photo_univ_08: its
+    /// objective list asks nothing unanswered; a PNG for the lead in SKATE_CORE_MENU_OUT.
+    #[test]
+    #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
+    fn the_photo_poster_shows_its_objective() {
+        let root = std::path::PathBuf::from(std::env::var_os("SKATE3_CAREER_DIR").expect("set SKATE3_CAREER_DIR"));
+        let d = super::super::data::load(&root).unwrap();
+        let answers = poster_answers(&d, &Rules::default(), "photo_univ_08");
+        let title = answers.iter().find(|(k, _)| k == "HUDComponents.SignUp_GetObjectiveTitle(0,false)").map(|a| a.1.clone());
+        assert_eq!(title, Some(json!(crate::apt_text::literal("Trick Off The Banked Ledge"))));
+        let borrowed: Vec<(&str, Json)> = answers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        let screens = root.join("screens");
+        let mut screen = crate::apt_screen::Screen::load(&screens.join("runtime/challenge_signup.json"), &borrowed).unwrap();
+        if screen.has("OnLoaded") {
+            screen.call("OnLoaded", &[]).unwrap();
+        }
+        screen.play("intro").unwrap();
+        screen.call("SetState", &[json!(20)]).unwrap();
+        for _ in 0..120 {
+            screen.advance().unwrap();
+        }
+        assert!(screen.bindings.unanswered.is_empty(), "{:?}", screen.bindings.unanswered);
+        if let Some(out) = std::env::var_os("SKATE_CORE_MENU_OUT") {
+            let png = std::path::Path::new(&out).join("p13a-poster-photo_univ_08.png");
+            crate::core_menu_runtime::tests::raster_draws(&screen.draws().unwrap(), &screens, &png);
+        }
+    }
+
+    /// SI11-CHECK: the poster's lower rows are the board sales (Own / Kill) and the Kill-it list (the movie's own layout,
+    /// SignUp_Poster 23): a later row with them (ots_dwtn_04: Own 10000, Kill 2500, killable) draws more below the panel's
+    /// middle than stage 1's photo_univ_08 (none, as retail's disc data gives every stage-1 row). PNGs for the lead.
+    #[test]
+    #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
+    fn a_later_rows_poster_fills_its_lower_half() {
+        let root = std::path::PathBuf::from(std::env::var_os("SKATE3_CAREER_DIR").expect("set SKATE3_CAREER_DIR"));
+        let d = super::super::data::load(&root).unwrap();
+        let screens = root.join("screens");
+        let lower = |row: &str| {
+            let answers = poster_answers(&d, &Rules::default(), row);
+            let borrowed: Vec<(&str, Json)> = answers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let mut screen = crate::apt_screen::Screen::load(&screens.join("runtime/challenge_signup.json"), &borrowed).unwrap();
+            if screen.has("OnLoaded") {
+                screen.call("OnLoaded", &[]).unwrap();
+            }
+            screen.play("intro").unwrap();
+            screen.call("SetState", &[json!(20)]).unwrap();
+            for _ in 0..120 {
+                screen.advance().unwrap();
+            }
+            let draws = screen.draws().unwrap();
+            println!("{row}: unanswered {:?}", screen.bindings.unanswered);
+            if let Some(out) = std::env::var_os("SKATE_CORE_MENU_OUT") {
+                let png = std::path::Path::new(&out).join(format!("si11-poster-{row}.png"));
+                crate::core_menu_runtime::tests::raster_draws(&draws, &screens, &png);
+            }
+            draws.iter().flat_map(|d| d.vertices.iter()).filter(|v| v.position[1] > 360.).count()
+        };
+        let (stage1, later) = (lower("photo_univ_08"), lower("ots_dwtn_04"));
+        assert!(later > stage1, "lower half: {later} vertices for ots_dwtn_04, {stage1} for photo_univ_08");
+    }
+
+    /// SI11 (TU3): the poster's lower rows read every row as the game does: Mission.IsDescriptionEnabled is its description
+    /// string not empty (0x825BED88), GetCoopBoardSaleBonusReward its Hash_2E4824C81FDAE87C (career.json online_bonus,
+    /// 0x825BFC20 -> 0x825BFB70), and the objective lines come from posters.json (every row's, the export's 0x8264C9C8 /
+    /// 0x8264D130): an Own the Spot's "Beat a score of" line, a failed title's "#OBJECTIVE NOT VALID!" (0x82661050); a row
+    /// without an entry lists none.
+    #[test]
+    fn every_rows_poster_reads_its_rewards_and_lines() {
+        let dir = std::env::temp_dir().join(format!("s3career-screens-posters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let posters = json!({"ots_x": {"enabled": true, "false": [["ID_BEAT", "1000"]], "true": [["ID_BEAT", "1500"], null]}});
+        std::fs::write(dir.join("posters.json"), posters.to_string()).unwrap();
+        let mut d = data();
+        d.root = dir.clone();
+        let ots = Row { title: "ID_T".into(), killable: true, online_bonus: 2500, ..Row::default() };
+        d.rows.insert("ots_x".into(), ots);
+        d.rows.insert("tele_x".into(), Row { title: "ID_T".into(), description: "ID_D".into(), ..Row::default() });
+        d.strings.insert("ID_BEAT".into(), "Beat a score of {0:d}".into());
+        let rules = Rules::default();
+        let get = |row: &str, k: &str| poster_answers(&d, &rules, row).into_iter().find(|(key, _)| key == k).map(|a| a.1);
+        assert_eq!(get("ots_x", "Mission.IsDescriptionEnabled"), Some(json!(false)), "an empty description");
+        assert_eq!(get("tele_x", "Mission.IsDescriptionEnabled"), Some(json!(true)));
+        assert_eq!(get("ots_x", "Mission.GetCoopBoardSaleBonusReward"), Some(json!(2500)));
+        assert_eq!(get("ots_x", "Mission.IsObjectivesEnabled"), Some(json!(true)));
+        let lit = crate::apt_text::literal;
+        assert_eq!(get("ots_x", "HUDComponents.SignUp_GetNumObjectives(false)"), Some(json!(1)));
+        assert_eq!(get("ots_x", "HUDComponents.SignUp_GetObjectiveTitle(0,false)"), Some(json!(lit("Beat a score of 1000"))));
+        assert_eq!(get("ots_x", "HUDComponents.SignUp_GetNumObjectives(true)"), Some(json!(2)));
+        assert_eq!(get("ots_x", "HUDComponents.SignUp_GetObjectiveTitle(0,true)"), Some(json!(lit("Beat a score of 1500"))));
+        assert_eq!(get("ots_x", "HUDComponents.SignUp_GetObjectiveTitle(1,true)"), Some(json!(lit("OBJECTIVE NOT VALID!"))));
+        assert_eq!(get("tele_x", "Mission.IsObjectivesEnabled"), Some(json!(false)), "no entry, no lines");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn data() -> CareerData {
@@ -357,9 +565,12 @@ mod tests {
         let shown = glue::yes_no(&data(), "ID_A", "ID_B");
         assert!(!shown.cancelable);
         assert_eq!(shown.options, NO_YES);
+        // SI1: sk8popup's Refresh shows Popup.GetDescription (+0x80) only; the title (+0, GetTitle) is never read.
+        assert_eq!(shown.text, "#Beta", "the description alone");
     }
 
-    /// Popup 306 (career_flow Q2 step 11): "Want to take your game online?" under the warning title, one OK.
+    /// Popup 306 (career_flow Q2 step 11; table entry 0x8302C344: ID_COMMON_WARNING_TITLE, ID_MAP_VISIT_THE_ONLINEMAP,
+    /// one ID_COMMON_OK): sk8popup shows the description alone, one OK.
     #[test]
     fn popup_306_text() {
         let d = CareerData {
@@ -370,7 +581,7 @@ mod tests {
             ..CareerData::default()
         };
         let shown = glue::shown(&d, &Step::OnlinePopup).unwrap();
-        assert_eq!(shown.text, "#Warning  Go online");
+        assert_eq!(shown.text, "#Go online");
         assert_eq!(shown.options, glue::OK);
     }
 
@@ -474,6 +685,28 @@ mod tests {
         assert_eq!(answer(&answers, "FERewardSummary.GetTotalBoardSales"), &json!(23_000));
         assert_eq!(answer(&answers, "FERewardSummary.GetPrevBoardSaleMilestone"), &json!(15_000));
         assert_eq!(answer(&answers, "FERewardSummary.GetNextBoardSaleMilestone"), &json!(50_000));
+    }
+
+    /// SI9 (export, SKATE3_CAREER_DIR): the panel's numbers through stage 1: the welcome panel until film_skpk_univ_01
+    /// and photo_univ_05 are both done (stage-1 rows pay no board sales); photo_univ_05 Owned pays 7,500, Board Sales
+    /// Milestone 1/6 at 7,500 of 15,000; Killed from not done pays its own and its kill, 7,500 + 1,875.
+    #[test]
+    #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
+    fn the_panel_after_photo_univ_05_reads_its_payout() {
+        use crate::skate3_career::rules::Outcome;
+        let root = std::path::PathBuf::from(std::env::var_os("SKATE3_CAREER_DIR").expect("set SKATE3_CAREER_DIR"));
+        let d = Arc::new(crate::skate3_career::data::load(&root).unwrap());
+        for (outcome, boards) in [(Outcome::Owned, 7_500.), (Outcome::Killed, 9_375.)] {
+            let mut s = CareerState::new(d.clone());
+            // The six milestones armed, none fired yet (as progression_data_reads_the_career has them).
+            s.rules.actions_active = MILESTONE_ACTIONS.iter().map(|a| (*a).to_owned()).collect();
+            assert_eq!(progression_data(&s)[0], -2., "welcome before film_skpk_univ_01");
+            s.rules.record(&d, "film_skpk_univ_01", Outcome::Owned);
+            assert_eq!(progression_data(&s)[0], -1., "welcome until photo_univ_05");
+            assert_eq!(progression_data(&s)[4], 0., "film_skpk_univ_01 pays no board sales");
+            s.rules.record(&d, "photo_univ_05", outcome);
+            assert_eq!(progression_data(&s)[..5], [0., 6., 0., 15_000., boards], "{outcome:?}");
+        }
     }
 
     /// stage1_screens 3 (0x825B73D8): six values; -2 before film_skpk_univ_01, -1 before photo_univ_05, then m.

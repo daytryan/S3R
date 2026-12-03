@@ -119,6 +119,10 @@ impl Runtime {
             on_board: checkpoint.on_board,
         });
     }
+    /// A reply waits for its actor-reset publication (actor+0x770 bit 29, set by 0x825926F8, cleared by 0x825939F0).
+    pub fn replying(&self) -> bool {
+        self.pending_reply.is_some()
+    }
     /// Consume at the next actor-reset publication boundary. Publish this as
     ///ExternalReset plus Actor1904 bit29, then use the ordinary animation-packet
     ///mapper to produce1536/1600 and2468 bit1. Never reset physical bodies here.

@@ -38,6 +38,9 @@ pub(crate) struct Defaults<'a> {
     pub logo: &'a str,
     /// (name, look) per teammate slot.
     pub teammates: Vec<(String, Value)>,
+    /// A new team starts with the boss alone: the Skate 3 story's Teammates pages (screen 112) add the members (lead
+    /// ruling SI2 11-08). The looks above still restore a saved teammate's lost look file.
+    pub alone: bool,
 }
 
 pub(crate) fn team_path(settings: &Path) -> PathBuf {
@@ -91,6 +94,19 @@ impl Team {
     pub fn count(&self) -> usize {
         1 + self.teammates.len().min(MEMBERS - 1)
     }
+    /// The members a team view shows: in the Skate 3 story (`story`: the teammates it has unlocked, CareerState.teammates)
+    /// the boss and those only; the rest stay saved, hidden until their slot unlocks (lead ruling SI2 11-08: saved
+    /// members are never deleted). Outside the story (None) every member, as before.
+    pub fn shown(&self, story: Option<usize>) -> usize {
+        story.map_or(self.count(), |unlocked| (1 + unlocked).min(self.count()))
+    }
+    /// A new member in the next free slot (a Teammates page's preset): its index, or None with all five taken.
+    pub fn add_member(&mut self, name: &str) -> Option<usize> {
+        (self.teammates.len() < MEMBERS - 1).then(|| {
+            self.teammates.push(clip(name));
+            self.teammates.len()
+        })
+    }
     pub fn member_name(&self, member: usize) -> &str {
         match member {
             0 => &self.boss,
@@ -117,7 +133,11 @@ impl Team {
             name: clip(defaults.team_name),
             logo: defaults.logo.to_owned(),
             boss: clip(defaults.boss),
-            teammates: defaults.teammates.iter().take(MEMBERS - 1).map(|(name, _)| clip(name)).collect(),
+            teammates: if defaults.alone {
+                Vec::new()
+            } else {
+                defaults.teammates.iter().take(MEMBERS - 1).map(|(name, _)| clip(name)).collect()
+            },
             active: 0,
         }
     }
@@ -181,6 +201,60 @@ pub(crate) mod tests {
             boss: "The Legend",
             logo: "07267298ecf35aa6",
             teammates: (1..=4).map(|i| (format!("Skater 0{i}"), json!({"gender": "male", "selections": {}, "n": i}))).collect(),
+            alone: false,
+        }
+    }
+
+    /// SI2 (lead ruling 11-08): a new team in the Skate 3 story is the boss alone (its Teammates pages add the rest),
+    /// and a new story career over a saved team of five shows the boss alone, the others saved and hidden until their
+    /// slot unlocks.
+    #[test]
+    fn a_new_story_career_is_the_boss_alone() {
+        let settings = dir("story-alone");
+        let team = Team::load(&settings, &Defaults { alone: true, ..defaults() });
+        assert_eq!((team.count(), team.shown(Some(0))), (1, 1), "a new story team");
+        assert!(!look_path(&settings, 1).exists(), "no teammate look is written for it");
+        let saved = dir("story-saved");
+        let five = Team::load(&saved, &defaults());
+        assert_eq!((five.count(), five.shown(Some(0)), five.shown(Some(2)), five.shown(Some(9))), (5, 1, 3, 5));
+        assert_eq!(Team::load(&saved, &Defaults { alone: true, ..defaults() }), five, "a saved team loads as saved");
+        for d in [settings, saved] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// SI2: outside the story the team is unchanged: every saved member shows, and a new team there still gets the
+    /// default teammates.
+    #[test]
+    fn the_career_off_team_is_unchanged() {
+        let settings = dir("story-off");
+        let team = Team::load(&settings, &defaults());
+        assert_eq!((team.count(), team.shown(None), team.member_name(4)), (5, 5, "Skater 04"));
+        let _ = std::fs::remove_dir_all(settings);
+    }
+
+    /// SI2: no save loses a member across a load / save round trip, inside the story's view or not; a member added in
+    /// the next slot is saved with the rest, and a full team takes none.
+    #[test]
+    fn no_save_loses_a_member_across_a_load_save_round_trip() {
+        let settings = dir("story-roundtrip");
+        let mut team = Team::load(&settings, &defaults());
+        assert_eq!(team.shown(Some(1)), 2, "the story shows two of five");
+        team.set_member_name(4, "Hidden");
+        team.save(&settings).unwrap();
+        let again = Team::load(&settings, &Defaults { alone: true, ..defaults() });
+        assert_eq!((again.count(), again.member_name(4)), (5, "Hidden"), "all five, as saved");
+        assert_eq!(again, team);
+        let mut full = again.clone();
+        assert_eq!((full.add_member("Sixth"), &full), (None, &again), "five is the most: nothing added");
+        let fresh = dir("story-roundtrip-new");
+        let mut alone = Team::load(&fresh, &Defaults { alone: true, ..defaults() });
+        assert_eq!((alone.add_member("Skater 07"), alone.add_member("Skater 03")), (Some(1), Some(2)));
+        alone.save(&fresh).unwrap();
+        let back = Team::load(&fresh, &Defaults { alone: true, ..defaults() });
+        assert_eq!((back.count(), back.member_name(1), back.member_name(2)), (3, "Skater 07", "Skater 03"));
+        for d in [settings, fresh] {
+            let _ = std::fs::remove_dir_all(d);
         }
     }
 

@@ -2347,6 +2347,23 @@ fn gate(
 }
 
 /// The car bodies for this physics step: none online or in a replay (or without traffic).
+/// The cars a Skate 3 leader's avoider sees (skate3_avoider::Obstacle::car, 1108d P10r): each car's pose, velocity
+/// and heading, its model's bounds in its own frame (the union of its collision boxes), its width and length.
+pub(crate) fn avoidable(traffic: &Traffic) -> Vec<(Transform, Vec3, Vec3, (Vec3, Vec3), [f32; 2])> {
+    let Some(sim) = &traffic.sim else { return Vec::new() };
+    sim.cars
+        .iter()
+        .flatten()
+        .filter(|c| !sim.models[c.model].boxes.is_empty())
+        .map(|c| {
+            let boxes = &sim.models[c.model].boxes;
+            let lo = boxes.iter().fold(Vec3::splat(f32::MAX), |m, &(centre, half)| m.min(centre - half));
+            let hi = boxes.iter().fold(Vec3::splat(f32::MIN), |m, &(centre, half)| m.max(centre + half));
+            (pose_transform(&c.pose), c.pose.fwd * c.speed, c.pose.fwd, (lo, hi), [c.hw * 2., c.len])
+        })
+        .collect()
+}
+
 fn car_bodies(traffic: &Traffic, online: bool, replay: bool) -> Vec<(u64, CollisionShape)> {
     match &traffic.sim {
         Some(sim) if !online && !replay => sim.shapes(),
@@ -2494,8 +2511,16 @@ fn paint(
 /// vehiclematerial.fxml / vehiclelightmaterial.fxml are AlphaBlendDisabled_AlphaTestDisabled, and their pixel shaders
 /// never clip, so the atlas's alpha-0 texels draw solid (bug 10-18 #5; a 0.5 cutout cut holes retail doesn't).
 fn cutout(material: &str) -> bool {
-    matches!(material, "vehicleMaterialClass" | "vehicleLightMaterialClass")
+    SKATE1_CAR_MATERIALS.contains(&material)
 }
+
+/// Skate 1's car materials: the body atlas and the lights.
+pub(crate) const SKATE1_CAR_MATERIALS: [&str; 2] = ["vehicleMaterialClass", "vehicleLightMaterialClass"];
+
+/// A Skate 1 car once painted: retail_character::bind gives it the character shader, as Skate 1's vehicle shaders
+/// (render.big vehiclematerial.psh / vehiclelightmaterial.psh) light cars with the character rig.
+#[derive(Component)]
+pub(crate) struct LitLikeSkater;
 
 /// The car materials [`colorize`] paints. Skate 3's vehicle_defaultPS (shaders_final.big) reads i_colorize_red and
 /// i_colorize_blue too, and its chassis atlas carries the same paint texels (green 0, blue 151 on the body), so its
@@ -2605,6 +2630,7 @@ fn show(
         }
         if s.wheels.is_none() && instances.get(s.scene).is_ok_and(|i| spawner.instance_is_ready(**i)) {
             let mut wheels = Vec::new();
+            let mut skate1 = false;
             for e in children.iter_descendants(s.scene) {
                 if meshes.contains(e) {
                     // Ruling: no car shadows (the retail traffic shadow path is UNTRACED).
@@ -2612,6 +2638,7 @@ fn show(
                 }
                 // Shared by every car of the model: changed once (get_mut re-prepares the material).
                 if let Ok((material, name)) = named.get(e) {
+                    skate1 |= cutout(&name.0);
                     let blended = materials.get(&material.0).is_some_and(|m| matches!(m.alpha_mode, AlphaMode::Blend));
                     if cutout(&name.0) && blended {
                         if let Some(mut m) = materials.get_mut(&material.0) {
@@ -2640,6 +2667,9 @@ fn show(
                 }
             }
             s.wheels = Some(wheels);
+            if skate1 {
+                commands.entity(s.root).insert(LitLikeSkater);
+            }
         }
         // Wheels roll by distance travelled over the wheel radius about their axle (local X).
         let angle = if model.wheel_radius > 0.0 { c.travelled / model.wheel_radius } else { 0.0 };

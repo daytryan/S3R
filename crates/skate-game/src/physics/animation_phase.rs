@@ -326,7 +326,10 @@ pub(crate) fn advance(
             biped_correction: contact.active.then_some(contact.direction),
         },
     ) {
-        action_intents.insert(intent.name, intent.value);
+        // An AI's own OB_Mag stands (its controller writes it: 0x82470D08, 1108d P10); the neutral pad's fill the rest.
+        if !(controls.ai && action_intents.get(intent.name).is_some()) {
+            action_intents.insert(intent.name, intent.value);
+        }
     }
     let mut toggle_off_board = false;
     for intent in skate_core::input::offboard_intentions::produce_discrete(
@@ -383,6 +386,7 @@ pub(crate) fn advance(
         &mut output.reset,
     )?;
     output.publish(&skater.animation.packet, profile, controls.actor_flags);
+    output.publish_controller(controls.external_physics.as_ref(), controls.external_controller);
     if let Some(reply) = skater.teleport_state.take_reply() {
         output.publish_external_reset(reply);
     }

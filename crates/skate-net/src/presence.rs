@@ -65,6 +65,8 @@ pub enum Order {
     FetchSkater { friend: u64 },
     /// Publish (or update) our skater: the metadata text, at most MAX_SKATER bytes.
     PublishSkater(String),
+    /// Audit 11-24 (O-2): count us among the players online (a players-count lobby) while true: signed in to Online.
+    Count(bool),
 }
 
 pub fn connect_string(lobby: u64, map: &str) -> String {
@@ -142,7 +144,7 @@ pub fn order(text: &str) -> Option<Order> {
         Order::Invite { friend, connect } => *friend != 0 && connect_ok(connect),
         Order::Open(Page::Profile(id) | Page::Chat(id) | Page::AddFriend(id)) => *id != 0,
         Order::Open(Page::WorkshopAgreement) => true,
-        Order::SkaterList => true,
+        Order::SkaterList | Order::Count(_) => true,
         Order::FetchSkater { friend } => *friend != 0,
         // The helper hands it to Steam as a C string (a NUL would panic it).
         Order::PublishSkater(s) => s.len() <= MAX_SKATER && !s.contains('\0'),
@@ -207,6 +209,14 @@ mod tests {
         let agreement = Order::Open(Page::WorkshopAgreement);
         assert_eq!(order(&crate::directory::encode(&agreement)), Some(agreement));
         assert_eq!(url(&Page::WorkshopAgreement), "steam://openurl/https://steamcommunity.com/sharedfiles/workshoplegalagreement");
+    }
+    /// Audit 11-24 (O-2): the helper counted the player online from its start, though it also runs for a failed sign-in
+    /// or Import Skater's friends list. The game says when the player is signed in to Online, and when no longer.
+    #[test]
+    fn the_game_tells_the_helper_when_to_count_the_player() {
+        for text in [r#"{"Count":true}"#, r#"{"Count":false}"#] {
+            assert_eq!(order(text).map(|o| crate::directory::encode(&o)).as_deref(), Some(text));
+        }
     }
     #[test]
     fn skater_messages_are_bounded_and_keep_any_script() {

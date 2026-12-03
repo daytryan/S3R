@@ -145,9 +145,9 @@ class AssetVersions(unittest.TestCase):
             self.assertNotEqual(after['skate1-challenges'], before['skate1-challenges'])
             self.assertEqual({k: x for k, x in after.items() if k != 'skate1-challenges'},
                              {k: x for k, x in before.items() if k != 'skate1-challenges'})  # mod-maps and every other stage
-            edit("    ctx.script(stage, 'pipeline/converter/convert_ps3.py', *args)", "    ctx.script(stage, 'pipeline/converter/convert_ps3.py', *args, '-x')")
+            edit("    ctx.script(stage, script, *args)", "    ctx.script(stage, script, *args, '-x')")
             moved = {k for k, x in v.fingerprints(root).items() if x != after[k]}
-            self.assertEqual(moved, {'mod-maps', 'skate2-parks', 'skate1-map'})  # the stages that call convert_mod_map
+            self.assertEqual(moved, {'mod-maps', 'skate2-parks', 'skate1-map'})  # the stages that call convert_map
             edited = v.fingerprints(root)
             table.write_text('# a comment\n' + table.read_text(encoding='utf-8'), encoding='utf-8')
             self.assertEqual(v.fingerprints(root), edited)  # comments are not code

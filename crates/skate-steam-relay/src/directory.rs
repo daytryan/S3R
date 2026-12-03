@@ -268,6 +268,14 @@ impl Directory {
             own,
         })
     }
+    /// A lobby just made or joined: its owner for the game. Audit 11-24 (M5): none, and the lobby is left too: the game
+    /// hears the join failed, while we kept its seat and later sent Owner events for it.
+    fn owner_or_leave(&mut self, mm: &Matchmaking, own: u64) -> Event {
+        self.owner_event(mm, own).unwrap_or_else(|| {
+            self.leave(mm);
+            Event::Error("Steam lobby owner unavailable".into())
+        })
+    }
     pub fn poll(&mut self, client: &Client) -> Vec<Response> {
         let mm = client.matchmaking();
         let own = client.user().steam_id().raw();
@@ -350,23 +358,23 @@ impl Directory {
                             Event::Error("Steam could not publish lobby details".into())
                         } else {
                             self.lobby = Some(l);
-                            self.owner_event(&mm, own)
-                                .unwrap_or(Event::Error("Steam lobby owner unavailable".into()))
+                            self.owner_or_leave(&mm, own)
                         }
                     }
                 },
                 ResultEvent::Join(_, _map, _physics, result) => match result {
                     Err(e) => Event::Error(e),
                     // An invite or Join Game skips the browse's filter; a different build never gets in.
-                    Ok(l) if mm.lobby_data(l, directory::BUILD_KEY).as_deref() != Some(self.build.as_str()) => {
-                        mm.leave_lobby(l);
-                        Event::Error("That lobby runs a different version of the game. Both players need the same version.".into())
-                    }
-                    Ok(l) => {
-                        self.lobby = Some(l);
-                        self.owner_event(&mm, own)
-                            .unwrap_or(Event::Error("Steam lobby owner unavailable".into()))
-                    }
+                    Ok(l) => match refused(mm.lobby_data(l, "sk8game").as_deref(), mm.lobby_data(l, directory::BUILD_KEY).as_deref(), &self.build) {
+                        Some(why) => {
+                            mm.leave_lobby(l);
+                            Event::Error(why.into())
+                        }
+                        None => {
+                            self.lobby = Some(l);
+                            self.owner_or_leave(&mm, own)
+                        }
+                    },
                 },
             };
             output.push(self.finish(id, event));
@@ -401,6 +409,15 @@ impl Directory {
 }
 fn clean(text: &str) -> String {
     directory::label(text)
+}
+/// Why a lobby joined by its id (an invite, Steam's Join Game: no browse filtered it) is left at once: its `sk8game` and
+/// build tags against our build. None: it is joined.
+fn refused(sk8game: Option<&str>, build: Option<&str>, ours: &str) -> Option<&'static str> {
+    if !sk8game.is_some_and(directory::is_game_lobby) {
+        // Audit 11-24 (O-5): a players-count lobby (the presence helper's) carries our build tag too.
+        return Some("That is not a game session.");
+    }
+    (build != Some(ours)).then_some("That lobby runs a different version of the game. Both players need the same version.")
 }
 /// The lobby's mode for the browser: its challenge type (an Online Challenge Map filter string id), else its tab. A
 /// stranger's lobby data, so anything but a short identifier reads as none.
@@ -457,5 +474,14 @@ mod tests {
         assert!(d.lost(now + Duration::from_secs(1) + LOST_AFTER * 2), "counted from the first miss");
         d.seen(true, now + Duration::from_secs(9));
         assert!(!d.lost(now + Duration::from_secs(30)), "listed again");
+    }
+    /// Audit 11-24 (O-5): a join by lobby id checked only the build, so a connect string naming a players-count lobby (the
+    /// presence helper's, same build tag) was joined. Only a game lobby of our build is.
+    #[test]
+    fn a_join_by_id_takes_only_a_game_lobby_of_our_build() {
+        assert_eq!(refused(Some(directory::NAMESPACE), Some("b"), "b"), None, "ours");
+        assert!(refused(Some(directory::NAMESPACE), Some("a"), "b").is_some(), "another build");
+        assert!(refused(Some(directory::PLAYERS), Some("b"), "b").is_some(), "a players-count lobby");
+        assert!(refused(None, Some("b"), "b").is_some(), "not one of ours");
     }
 }

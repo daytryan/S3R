@@ -545,10 +545,10 @@ pub fn candidates(
     if lo > high {
         return Ok(());
     }
-    if !(lo >= low) {
+    if lo < low {
         store_single(g, interval, low)?;
     }
-    if !(hi <= high) {
+    if hi > high {
         store_single(g, interval + 4, high)?;
     }
     let mut f0 = load_single(g, interval)?;
@@ -622,7 +622,8 @@ pub fn pick(g: &mut Guest, player: u32, sp: u32) -> Result<f64> {
         g.set_u16(frame + 96, 0)?;
         g.set_u32(count, 0)?;
         let first = load_single(g, entry(p, head) + RECENT)?;
-        if !(target >= first) {
+        // `bge` skips on NaN too.
+        if target < first {
             store_single(g, interval, target)?;
             store_single(g, interval + 4, first)?;
             candidates(g, interval, out, count, length, target, end)?;
@@ -701,7 +702,8 @@ pub fn pick(g: &mut Guest, player: u32, sp: u32) -> Result<f64> {
         let mut prev: i32 = -1; // r5
         let head_start = load_single(g, entry(p, cur) + RECENT)?;
         let mut append = false;
-        if !(head_start >= start) {
+        // `bge` skips on NaN too.
+        if head_start < start {
             loop {
                 prev = cur_word as i16 as i32;
                 cur_word = g.u16(entry(p, cur) + RECENT + 8)?;
@@ -757,7 +759,8 @@ pub fn tick<H: Heap + ?Sized, T: Trig + ?Sized>(
     let current = p.wrapping_add(active.wrapping_mul(SLOT_BYTES));
     let picked = load_single(g, current + SLOTS + SLOT_PICK_POSITION)?;
     let drift = sub_single(picked, position);
-    if (drift > threshold || !(drift >= -threshold))
+    // `bgt`, then `bge` past it: NaN drift does nothing.
+    if (drift > threshold || drift < -threshold)
         && g.u8(p + HOLD)? == 0
         && g.u32(current + SLOTS + SLOT_GRAPH)? != 0
     {
@@ -799,7 +802,8 @@ pub fn tick<H: Heap + ?Sized, T: Trig + ?Sized>(
         } else {
             store_single(g, slot + SLOT_TIMER, sub_single(timer, delta))?;
         }
-        if load_single(g, slot + SLOT_TIMER)? >= zero {
+        // `bge` keeps the slot waiting on NaN too.
+        if !(load_single(g, slot + SLOT_TIMER)? < zero) {
             continue;
         }
         match state {

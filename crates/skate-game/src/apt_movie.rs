@@ -62,6 +62,9 @@ pub struct Movie {
     pub images: BTreeMap<String, crate::apt_scene::Texture>,
     /// swatch_renderer slots: the renamed quad draws in this colour (RGBA 0-1).
     pub colours: BTreeMap<String, [f32; 4]>,
+    /// Native components by their placeholder's `_type` (skate3_minimap's MiniMapComponent): draws in the placeholder's
+    /// own units, drawn at its depth through its matrix and colour transform in place of its editor shape.
+    pub components: BTreeMap<String, Vec<crate::apt_scene::Draw>>,
     /// Character -> registered class function object.
     pub classes: BTreeMap<i32, usize>,
     /// Clips whose position a script assigned. As in Flash, the timeline stops
@@ -103,6 +106,7 @@ impl Movie {
             },
             images: BTreeMap::new(),
             colours: BTreeMap::new(),
+            components: BTreeMap::new(),
             classes: BTreeMap::new(),
             scripted: Default::default(),
             root: usize::MAX,
@@ -514,6 +518,15 @@ impl Movie {
                 let child = self.create(vm, placement.character, Some(id), nesting + 1)?;
                 for (key, value) in &placement.init {
                     vm.set(child, key.as_str(), Value::Text(value.clone()))?;
+                }
+                // _width / _height are in the parent's units, through the clip's own placed scale (Flash): core_menu
+                // sizes its board-sales fill by mFill._width, an 8 px clip placed at 57.75x (core_menu.MAX_FILL 462).
+                if placement.matrix[..4] != [1f32, 0., 0., 1.] && self.characters[&placement.character].text.is_none() {
+                    if let Some([x0, y0, x1, y1]) = self.extent(vm, child, 0) {
+                        let ([a, b, c, d], (w, h)) = ([0, 1, 2, 3].map(|i| placement.matrix[i].abs()), (x1 - x0, y1 - y0));
+                        vm.set(child, "_width", Value::Number((a * w + c * h) as f64))?;
+                        vm.set(child, "_height", Value::Number((b * w + d * h) as f64))?;
+                    }
                 }
                 child
             };

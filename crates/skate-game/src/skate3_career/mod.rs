@@ -11,13 +11,27 @@ pub mod glue;
 pub mod popups;
 pub mod screens;
 pub mod lesson_run;
+pub mod minimap;
 pub mod speech;
 pub mod freeplay;
+pub mod film_run;
+pub mod highlight_reel;
+pub mod nis_skip;
+pub mod follow_run;
+pub mod present_run;
+pub mod prompt;
+pub mod teleport_run;
+pub mod teammates;
+pub mod map;
 pub mod cheats;
+pub mod callout;
+pub mod indicators;
 pub mod data;
 pub mod progression;
 pub mod rules;
 pub mod save;
+#[cfg(test)]
+mod e2e;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,11 +85,20 @@ pub fn decide(
 
 pub struct Skate3CareerPlugin;
 
+/// The asset folder this launch runs on: Config's (it holds `--assets DIR`; setup::asset_root() answers only the
+/// placeholder "assets" then), else the release layout's.
+fn launch_assets(app: &App) -> PathBuf {
+    app.world()
+        .get_resource::<crate::config::Config>()
+        .map(|config| config.asset_root.clone())
+        .unwrap_or_else(|| crate::setup::asset_root().unwrap_or_default())
+}
+
 impl Plugin for Skate3CareerPlugin {
     fn build(&self, app: &mut App) {
         let developer = !crate::boot::wanted(std::env::args());
         let skate_mode = std::env::var_os("SKATE_MODE").is_some();
-        let asset_root = crate::setup::asset_root().unwrap_or_default();
+        let asset_root = launch_assets(app);
         let gate = decide(STORY_MODE, developer, skate_mode, || load(&root(&asset_root)));
         if let Some(off) = &gate.off {
             info!("Skate 3 career: {off}");
@@ -83,8 +106,18 @@ impl Plugin for Skate3CareerPlugin {
         app.insert_resource(gate);
         // With the career off, `Career` holds nothing and nothing reads or writes its save.
         glue::build(app, &crate::saves::settings_dir(&asset_root));
+        app.init_resource::<indicators::Drawn>();
         popups::build(app);
         lesson_run::build(app);
+        freeplay::build(app);
+        film_run::build(app);
+        follow_run::build(app);
+        present_run::build(app);
+        teleport_run::build(app);
+        teammates::build(app);
+        prompt::build(app);
+        minimap::build(app);
+        nis_skip::build(app);
     }
 }
 
@@ -113,6 +146,81 @@ mod tests {
         decide(true, false, false, || load(root))
     }
 
+    /// A preview launch (`--assets DIR`) keeps its folder in Config; setup::asset_root() only answers "assets" then,
+    /// so the career must read Config's, or it finds no export and turns itself off (user's preview, 11-08).
+    #[test]
+    fn the_career_reads_the_asset_folder_the_launch_configured() {
+        let assets = scratch("configured-assets");
+        let mut app = App::new();
+        app.insert_resource(crate::config::Config {
+            asset_root: assets.clone(),
+            verification_capture: None,
+            hero_clip: None,
+            skate2_physics_dir: None,
+            physics_override: None,
+            map: None,
+            map_path: None,
+            difficulty: default(),
+            check_assets: false,
+            start_paused: false,
+            multiplayer: default(),
+            map_fingerprint: 0,
+            teleport: None,
+        });
+        assert_eq!(launch_assets(&app), assets);
+        assert_eq!(launch_assets(&App::new()), crate::setup::asset_root().unwrap_or_default(), "no Config: the release layout");
+    }
+
+    /// 1108d P15 (user 11-08: "Only the skate 3 assets should be present on the skate 3 story, never any skate 2 or
+    /// skate 1 assets"): every asset path the career's code names (its own modules and the Skate 3 modules it runs, test
+    /// code aside) is a Skate 3 one: none is one of the folders tools/pipeline/stages.py converts from the Skate 1 /
+    /// Skate 2 discs. What it hands to shared code at run time is covered beside: skate2_arrows only ever gets the
+    /// career's own looks file (glue's draw_markers test), skate2_cast the career's folder (follow_run CAST_FOLDER),
+    /// the scenes and speech the career export, the front-end sounds the stock Skate 3 audiofiles.big.
+    #[test]
+    fn the_career_names_no_skate_1_or_skate_2_asset() {
+        // stages.py: skate2-tutorial, skate1-challenges (challenges-skate1), hud-skate1 / hud-skate2, old-cas (cas-skate2),
+        // skate2-ambience (skate2-audio, skate1-audio), skate2-physics, online-skate2 / online-skate1 (skate2-online,
+        // skate1-online), backdrops / old-sea (native-backdrops), old-skies, old-cameras, old-grading, mod-maps, skate1-map.
+        const OLD: [&str; 12] = [
+            "private/skate2-",
+            "private/skate1-",
+            "private/hud-skate",
+            "private/cas-skate2",
+            "private/challenges-skate1",
+            "private/native-backdrops/",
+            "private/native-skies/",
+            "private/camera-styles/skate",
+            "private/colour-grading",
+            "maps/new_san_vanelona",
+            "maps/skate_1_san_vanelona",
+            "skate2-tutorial/",
+        ];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(src.join("skate3_career")).unwrap().map(|e| e.unwrap().path()).collect();
+        files.extend(
+            ["skate3_follow.rs", "skate3_present.rs", "skate3_indicators.rs", "skate3_objectives.rs", "skate3_paths.rs", "skate3_teleport.rs", "skate3_tutorial.rs"]
+                .map(|f| src.join(f)),
+        );
+        files.sort();
+        let mut checked = Vec::new();
+        for file in files.iter().filter(|f| f.extension().is_some_and(|e| e == "rs")) {
+            let text = std::fs::read_to_string(file).unwrap();
+            let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+            for line in code.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for literal in line.split('"').skip(1).step_by(2) {
+                    let path = literal.to_ascii_lowercase();
+                    if path.starts_with("private/") || path.starts_with("maps/") || path.contains("skate2") || path.contains("skate1") {
+                        checked.push(format!("{}: {literal}", file.file_name().unwrap().to_string_lossy()));
+                        assert!(!OLD.iter().any(|o| path.contains(o)), "{}: {literal} is a Skate 1 / Skate 2 asset", file.display());
+                    }
+                }
+            }
+        }
+        eprintln!("1108d P15 asset paths checked:\n{}", checked.join("\n"));
+        assert!(checked.iter().any(|c| c.contains("private/skate3-career")), "the scan sees the career's own paths");
+    }
+
     #[test]
     fn a_partial_or_old_export_turns_the_career_off() {
         let none = std::env::temp_dir().join(format!("s3career-{}-absent", std::process::id()));
@@ -138,6 +246,11 @@ mod tests {
         let on = gate(&partial);
         assert!(on.off.is_none(), "{:?}", on.off);
         assert_eq!(on.data.unwrap().lua, "-- lua");
+        // Review 11-07 I10: a script that does not compile turns the career off at load, before anything fires.
+        std::fs::write(partial.join("scripts").join("progression.lua"), "local x = (").unwrap();
+        let off = gate(&partial);
+        assert!(off.data.is_none(), "a script that does not compile");
+        assert!(off.off.as_deref().unwrap().contains("progression.lua"), "{:?}", off.off);
 
         let damaged = scratch("damaged");
         std::fs::write(damaged.join("career.json"), "{\"version\": 1, \"actions\": 7}").unwrap();

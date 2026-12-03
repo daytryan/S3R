@@ -26,7 +26,10 @@ settings and `.skate` map support. Gameplay parity is still a work in progress.
 
 ### What you need
 
-- Windows 10 or 11, 64-bit, with a graphics card that has at least 4 GB of video memory.
+- Windows 10 or 11, 64-bit, with a graphics card that has at least 4 GB of video memory. On a 4 GB card the
+  biggest maps (New San Vanelona, Skate 1's San Vanelona) only just fit: close web browsers first, or lower
+  Anti-aliasing or Texture Quality in Settings. A map that loads while the card is full runs at 15-30 FPS until
+  the game is restarted.
 - About **50 GB of free disk space** for the first build. The finished game takes about 14 GB; the rest is
   working space that is freed afterwards. Keep your game files on the same drive as the game if you can: from
   another drive some packages are copied instead of linked, so the build needs more space. Updates need about
@@ -36,7 +39,7 @@ settings and `.skate` map support. Gameplay parity is still a work in progress.
 - Windows **long file paths** turned on. The launcher has a **Turn it on** button; Windows asks for an admin's
   permission once. On a standard user account, an admin has to do it.
 - An XInput controller (an Xbox controller, for example).
-- Your own copies of **all 18 source items**. Put them in one folder (subfolders are fine):
+- Your own copies of **all 16 source items**. Put them in one folder (subfolders are fine):
 
 | # | Item |
 |---|---|
@@ -46,8 +49,6 @@ settings and `.skate` map support. Gameplay parity is still a work in progress.
 | 4 | Skate 2 (Europe), Xbox 360 ISO |
 | 5 | Skate 2 DLC (3 packages): Maloof Money Cup Pack, Skate 2 Filmer Pack, Throwback Pack |
 | 6 | Skate. (Europe), Xbox 360 ISO |
-| 7 | RPCS3 New San Van mod (Skate 2 maps for Skate 3 PS3) |
-| 8 | Skate1Map mod (Skate 1 map for Skate 3 PS3) |
 
 The launcher recognises each item by its contents, so file names and folder layout don't matter. It tells you
 exactly which items are missing or are a different version.
@@ -71,7 +72,7 @@ exactly which items are missing or are a different version.
    - Don't run the launcher as administrator. Files a build makes as administrator can't be changed by a
      normal run later, so the next build fails.
 2. Press **Install** to download the game (about 100 MB).
-3. Open **Files**, choose the folder with your 18 items, and press **Build**. The first build takes a while
+3. Open **Files**, choose the folder with your 16 items, and press **Build**. The first build takes a while
    (75 minutes on a fast PC with an SSD). It can be stopped and continues where it left off.
 4. Press **Play**.
 

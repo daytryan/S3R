@@ -33,6 +33,8 @@ pub mod fp;
 pub mod leaves;
 pub mod mem;
 pub mod player;
+#[cfg(feature = "provenance")]
+pub mod provenance;
 pub mod scheduler;
 pub mod system;
 
@@ -172,6 +174,12 @@ pub struct Guest {
     fetch_last: std::cell::Cell<usize>,
     /// The hit before [`Self::last`]: guest code alternates between its stack and an object.
     last2: std::cell::Cell<usize>,
+    /// While [`shadow::compare`] records: every write's address, length (1..=8) and the bytes it
+    /// replaced, oldest first; longer writes are split into 8-byte pieces. `None` otherwise.
+    journal: Option<Vec<(u32, u8, u64)>>,
+    /// `provenance` builds: who last wrote each byte, and which phases read whose bytes.
+    #[cfg(feature = "provenance")]
+    provenance: std::cell::RefCell<Option<Box<provenance::Provenance>>>,
 }
 
 /// Out-of-window access, reported rather than panicking silently.
@@ -308,13 +316,98 @@ impl Guest {
 
     pub fn u32(&self, ea: u32) -> Result<u32> {
         let (i, o) = self.locate(ea, 4)?;
+        self.traced(ea, 4);
         let b = &self.segments[i].bytes;
         Ok(u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]))
     }
 
     pub fn set_u32(&mut self, ea: u32, value: u32) -> Result<()> {
         let (i, o) = self.locate(ea, 4)?;
+        self.note(i, o, ea, 4);
         self.segments[i].bytes[o..o + 4].copy_from_slice(&value.to_be_bytes());
+        Ok(())
+    }
+
+    /// Journal the `len` bytes at `(i, o)` before they are overwritten (only while recording).
+    #[inline]
+    fn note(&mut self, i: usize, o: usize, ea: u32, len: usize) {
+        #[cfg(feature = "provenance")]
+        if let Some(p) = self.provenance.get_mut().as_mut() {
+            p.wrote(ea, len);
+        }
+        if let Some(journal) = self.journal.as_mut() {
+            for (k, chunk) in self.segments[i].bytes[o..o + len].chunks(8).enumerate() {
+                let mut old = [0u8; 8];
+                old[..chunk.len()].copy_from_slice(chunk);
+                journal.push((ea.wrapping_add(8 * k as u32), chunk.len() as u8, u64::from_be_bytes(old)));
+            }
+        }
+    }
+
+    /// `provenance` builds: count a read of `len` bytes at `ea` against their writer.
+    #[inline]
+    fn traced(&self, _ea: u32, _len: usize) {
+        #[cfg(feature = "provenance")]
+        if let Ok(mut p) = self.provenance.try_borrow_mut() {
+            if let Some(p) = p.as_mut() {
+                p.read(_ea, _len);
+            }
+        }
+    }
+
+    /// `provenance` builds with `SKATE_PROVENANCE_OUT` set: start tracing. A no-op otherwise.
+    pub fn trace_provenance(&self) {
+        #[cfg(feature = "provenance")]
+        if std::env::var_os("SKATE_PROVENANCE_OUT").is_some() {
+            let mut p = self.provenance.borrow_mut();
+            if p.is_none() {
+                *p = Some(Box::default());
+            }
+        }
+    }
+
+    /// `provenance` builds: attribute later writes to `phase` (a function address; 1 native
+    /// set-up, 2 gameplay), named once. A no-op otherwise.
+    #[inline]
+    pub fn phase(&self, _phase: u32, _name: impl FnOnce() -> String) {
+        #[cfg(feature = "provenance")]
+        if let Some(p) = self.provenance.borrow_mut().as_mut() {
+            p.enter(_phase, _name);
+        }
+    }
+
+    /// `provenance` builds: write the report to `SKATE_PROVENANCE_OUT`. A no-op otherwise.
+    pub fn write_provenance(&self) {
+        #[cfg(feature = "provenance")]
+        if let (Some(path), Some(p)) = (std::env::var_os("SKATE_PROVENANCE_OUT"), self.provenance.borrow().as_ref()) {
+            let _ = std::fs::write(path, p.report());
+        }
+    }
+
+    /// Start recording every write; [`Self::take_journal`] ends it. Segment layout changes
+    /// ([`Self::put`]) are not recorded.
+    pub fn begin_journal(&mut self) {
+        self.journal = Some(Vec::new());
+    }
+
+    /// A shadow comparison is recording.
+    pub fn journaling(&self) -> bool {
+        self.journal.is_some()
+    }
+
+    /// Stop recording: the writes since [`Self::begin_journal`], oldest first.
+    pub fn take_journal(&mut self) -> Vec<(u32, u8, u64)> {
+        self.journal.take().unwrap_or_default()
+    }
+
+    /// Put back what `journal`'s writes replaced, newest first, without recording.
+    pub fn undo(&mut self, journal: &[(u32, u8, u64)]) -> Result<()> {
+        let recording = self.journal.take();
+        for &(ea, len, old) in journal.iter().rev() {
+            let (i, o) = self.locate(ea, len as usize)?;
+            self.segments[i].bytes[o..o + len as usize].copy_from_slice(&old.to_be_bytes()[..len as usize]);
+        }
+        self.journal = recording;
         Ok(())
     }
 
@@ -325,6 +418,7 @@ impl Guest {
     /// for the halves that the guest does not have.
     pub fn u64(&self, ea: u32) -> Result<u64> {
         let (i, o) = self.locate(ea, 8)?;
+        self.traced(ea, 8);
         let b = &self.segments[i].bytes;
         Ok(u64::from_be_bytes([
             b[o],
@@ -340,29 +434,34 @@ impl Guest {
 
     pub fn set_u64(&mut self, ea: u32, value: u64) -> Result<()> {
         let (i, o) = self.locate(ea, 8)?;
+        self.note(i, o, ea, 8);
         self.segments[i].bytes[o..o + 8].copy_from_slice(&value.to_be_bytes());
         Ok(())
     }
 
     pub fn u16(&self, ea: u32) -> Result<u16> {
         let (i, o) = self.locate(ea, 2)?;
+        self.traced(ea, 2);
         let b = &self.segments[i].bytes;
         Ok(u16::from_be_bytes([b[o], b[o + 1]]))
     }
 
     pub fn set_u16(&mut self, ea: u32, value: u16) -> Result<()> {
         let (i, o) = self.locate(ea, 2)?;
+        self.note(i, o, ea, 2);
         self.segments[i].bytes[o..o + 2].copy_from_slice(&value.to_be_bytes());
         Ok(())
     }
 
     pub fn u8(&self, ea: u32) -> Result<u8> {
         let (i, o) = self.locate(ea, 1)?;
+        self.traced(ea, 1);
         Ok(self.segments[i].bytes[o])
     }
 
     pub fn set_u8(&mut self, ea: u32, value: u8) -> Result<()> {
         let (i, o) = self.locate(ea, 1)?;
+        self.note(i, o, ea, 1);
         self.segments[i].bytes[o] = value;
         Ok(())
     }
@@ -374,6 +473,7 @@ impl Guest {
 
     pub fn fill(&mut self, ea: u32, value: u8, len: u32) -> Result<()> {
         let (i, o) = self.locate(ea, len as usize)?;
+        self.note(i, o, ea, len as usize);
         self.segments[i].bytes[o..o + len as usize].fill(value);
         Ok(())
     }
@@ -382,6 +482,7 @@ impl Guest {
     /// expectation.
     pub fn span(&self, base: u32, len: usize) -> Result<&[u8]> {
         let (i, o) = self.locate(base, len)?;
+        self.traced(base, len);
         Ok(&self.segments[i].bytes[o..o + len])
     }
 
@@ -392,8 +493,26 @@ impl Guest {
     /// decomposes into word stores without inventing an order the guest does not have.
     pub fn set_span(&mut self, ea: u32, bytes: &[u8]) -> Result<()> {
         let (i, o) = self.locate(ea, bytes.len())?;
+        self.note(i, o, ea, bytes.len());
         self.segments[i].bytes[o..o + bytes.len()].copy_from_slice(bytes);
         Ok(())
+    }
+
+    /// The host address of the `len` bytes at `ea`, for a kernel that loads and stores them itself in
+    /// the guest's own order: `None` when no one segment holds them, or when a write must be recorded
+    /// (a shadow journal, provenance) and the caller has to go through the checked accessors.
+    /// `Vec::as_mut_ptr` makes no reference to the bytes, so two windows into one segment stay valid
+    /// together.
+    pub(crate) fn raw_window(&mut self, ea: u32, len: usize) -> Option<*mut u8> {
+        if self.journal.is_some() {
+            return None;
+        }
+        #[cfg(feature = "provenance")]
+        if self.provenance.get_mut().is_some() {
+            return None;
+        }
+        let (i, o) = self.locate(ea, len).ok()?;
+        Some(unsafe { self.segments[i].bytes.as_mut_ptr().add(o) })
     }
 }
 
@@ -528,3 +647,16 @@ pub mod environment;
 #[cfg(target_arch = "x86_64")]
 pub mod game;
 pub mod attrib;
+/// The answer key for the native ports: original and port from one state, byte for byte.
+pub mod shadow;
+/// ReverbModel1's block and task, ported (they ran in [`ppc`] before).
+#[cfg(target_arch = "x86_64")]
+pub mod reverb;
+/// The environment network's parameter modulators, ported.
+#[cfg(target_arch = "x86_64")]
+pub mod modulators;
+/// The audio game side, ported function by function (it ran in [`ppc`] before).
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod side;
+/// `SKATE_AUDIO_STAGE_TIMES`: where an audio block's time goes (diagnostic).
+pub(crate) mod stage_times;

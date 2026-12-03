@@ -29,18 +29,42 @@
 
 use crate::{Guest, Result};
 
-/// `lfs`: the 32-bit word reinterpreted as a single, widened to double.
-///
-/// Widening quiets a signalling NaN on the guest and in Rust alike; the payload it leaves is
-/// the hardware's in both cases and is not pinned here.
+/// `lfs`: the 32-bit word as a single, widened to double **by bits**. A format conversion on the
+/// hardware, so a denormal single becomes the normal double it equals and a signalling NaN keeps
+/// its payload; `f32 as f64` would be `cvtss2sd`, which flushes a denormal under the DAZ the ports
+/// and the interpreter run with.
 #[inline]
 pub fn single_from_bits(bits: u32) -> f64 {
-    f32::from_bits(bits) as f64
+    let sign = ((bits >> 31) as u64) << 63;
+    let exp = (bits >> 23) & 0xFF;
+    let mant = (bits & 0x7F_FFFF) as u64;
+    match exp {
+        0xFF => f64::from_bits(sign | (0x7FF << 52) | (mant << 29)),
+        0 => {
+            // mant * 2^-149: both operands and the product are normal doubles, so DAZ/FTZ can't bite.
+            let v = mant as f64 * f64::from_bits((1023 - 149) << 52);
+            f64::from_bits(sign | v.to_bits())
+        }
+        _ => f64::from_bits(sign | ((exp as u64 + 1023 - 127) << 52) | (mant << 29)),
+    }
 }
 
-/// `stfs`: round the double to single and take its bits.
+/// `stfs`: the double rounded to single and taken as bits, without the FTZ the ports and the
+/// interpreter run with: a value in the single-denormal range is stored denormal, as the hardware
+/// stores it, and a NaN keeps its payload unquieted.
 #[inline]
 pub fn single_to_bits(value: f64) -> u32 {
+    let b = value.to_bits();
+    let sign = ((b >> 63) as u32) << 31;
+    if value.is_nan() {
+        return sign | 0x7F80_0000 | ((b >> 29) as u32 & 0x7F_FFFF);
+    }
+    let a = value.abs();
+    if a != 0.0 && a < f32::MIN_POSITIVE as f64 {
+        // |x| * 2^149 is exact; rounding it to an integer is the single's denormal mantissa (2^23
+        // rounds up into the smallest normal, whose bits are the same integer).
+        return sign | (a * f64::from_bits((1023 + 149) << 52)).round_ties_even() as u32;
+    }
     (value as f32).to_bits()
 }
 
@@ -107,7 +131,9 @@ pub fn div_single(a: f64, b: f64) -> f64 {
 ///
 /// Fused because the lifted line is `fmadds`. A `mul_single` followed by an `add_single` would
 /// round twice and is a different function; the operand order is kept for NaN propagation.
-#[inline]
+/// Always inlined, so a caller built with the `fma` feature gets the instruction instead of the
+/// runtime's `fma` (the same fused result).
+#[inline(always)]
 pub fn fmadd_single(a: f64, b: f64, c: f64) -> f64 {
     (a.mul_add(b, c) as f32) as f64
 }
@@ -121,8 +147,9 @@ pub fn fmadd_single(a: f64, b: f64, c: f64) -> f64 {
 /// written before, as the lifted `double(float(-std::fma(a, b, -c)))` has it.
 ///
 /// The operand order is part of the semantics: `a` is the value, `b` the coefficient, `c` the
-/// accumulator, matching every `fnmsubs` site in `sub_82B43AF8`.
-#[inline]
+/// accumulator, matching every `fnmsubs` site in `sub_82B43AF8`. Always inlined, like
+/// [`fmadd_single`], so an `fma`-feature caller gets the instruction.
+#[inline(always)]
 pub fn nmsub_single(a: f64, b: f64, c: f64) -> f64 {
     ((-(a.mul_add(b, -c))) as f32) as f64
 }
@@ -386,6 +413,22 @@ mod tests {
 
     fn load_single_bits_round_trip(bits: u32) -> u32 {
         single_to_bits(single_from_bits(bits))
+    }
+
+    /// The ports run under the interpreter's MXCSR (DAZ and FTZ): `lfs` and `stfs` are format
+    /// conversions on the hardware and keep a denormal single, as the interpreter does.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_denormal_single_survives_lfs_and_stfs_under_daz_and_ftz() {
+        let bits = 0x0000_0001; // the smallest denormal single
+        let want = f64::from(f32::from_bits(bits)); // widened outside DAZ: exact
+        let csr = crate::vmx::get_mxcsr();
+        crate::vmx::set_mxcsr(crate::vmx::VMX_CSR);
+        // black_box: a constant input would fold at compile time, where DAZ never applies.
+        let (loaded, stored) = (single_from_bits(std::hint::black_box(bits)), single_to_bits(std::hint::black_box(want)));
+        crate::vmx::set_mxcsr(csr);
+        assert_eq!(loaded, want);
+        assert_eq!(stored, bits);
     }
 
     #[test]

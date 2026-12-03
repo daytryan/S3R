@@ -55,10 +55,10 @@ impl Exchange {
             }
             let bytes = if self.known.contains(&id.hash) {
                 vec![]
-            } else if bytes.first() == Some(&0) {
+            } else if bytes.first().is_some_and(|f| *f <= super::appearance::COMPRESSED) {
                 // Online safety 10-26 (review 10-24 R4): an import (up to 64 MiB) waits here as its first byte only;
                 // appearance::sync copies it from the blob layer when its check starts, not one copy per queued player.
-                vec![0]
+                vec![bytes[0]]
             } else {
                 bytes.to_vec()
             };
@@ -71,7 +71,7 @@ impl Exchange {
 #[cfg(test)]
 fn delivered<'a>(e: &'a Exchange, session: &'a Session, actor: u64) -> Option<&'a [u8]> {
     let (id, bytes) = e.ready.get(&actor)?;
-    if bytes.as_slice() != [0] {
+    if !(bytes.len() == 1 && bytes[0] <= super::appearance::COMPRESSED) {
         return Some(bytes);
     }
     session.blobs.ready(actor).filter(|(blob, _)| blob.hash == id.hash).map(|(_, data)| data)
@@ -200,7 +200,8 @@ pub(super) fn transfer_over_udp(model: Vec<u8>) -> Vec<u8> {
 #[cfg(test)]
 #[test]
 fn online_appearance_real_udp_large_model_at_low_frame_rate() {
-    transfer_over_udp((0..32_067_793).map(|i| (i * 17) as u8).collect());
+    // The biggest look there is (11-07: MAX_BLOB, 8 MiB; was 32 MB under the old 64 MiB cap).
+    transfer_over_udp((0..MAX_BLOB).map(|i| (i * 17) as u8).collect());
 }
 #[cfg(test)]
 mod tests {
@@ -355,7 +356,8 @@ mod delivery_tests {
             .collect();
 
         let mut exchanges = [Exchange::default(), Exchange::default()];
-        let model: Vec<u8> = (0..32_067_793).map(|i| (i * 17) as u8).collect();
+        // The biggest look there is (11-07: MAX_BLOB, 8 MiB; was 32 MB).
+        let model: Vec<u8> = (0..MAX_BLOB).map(|i| (i * 17) as u8).collect();
         exchanges[0].publish(model.clone());
         exchanges[1].publish(vec![4]);
         let mut phase = 0;

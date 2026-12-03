@@ -303,6 +303,34 @@ mod tests {
         assert_eq!(g.u8(slot + SLOT_STATE).unwrap(), 0);
         assert_eq!(host.decoded, 0);
     }
+
+    #[test]
+    fn a_seek_moves_the_first_live_slot_with_its_key_unless_it_has_started() {
+        let (system, record) = (BASE + 0x2800, BASE + 0x2900);
+        let mut g = Guest::single(BASE, 0x3000);
+        g.set_u16(STREAM + STREAM_SLOT_TABLE, 0x200).unwrap();
+        g.set_u8(STREAM + STREAM_RING_SIZE, 4).unwrap();
+        g.set_u32(STREAM + 8, system).unwrap();
+        g.set_u64(system + 8, 10.0f64.to_bits()).unwrap();
+        let slots: Vec<u32> = (0..4).map(|i| slot_address(&g, STREAM, i).unwrap()).collect();
+        // Idle with the key, live with another key, live with the key (not started), live with the key.
+        for (&slot, (key, state)) in slots.iter().zip([(7.0f32, 0u8), (8.0, 1), (7.0, 1), (7.0, 1)]) {
+            g.set_u32(slot + SLOT_LEVEL, key.to_bits()).unwrap();
+            g.set_u8(slot + SLOT_STATE, state).unwrap();
+            g.set_u64(slot + SLOT_START, 20.0f64.to_bits()).unwrap();
+        }
+        g.set_u32(record + 4, STREAM).unwrap();
+        g.set_u64(record + 8, 5.0f64.to_bits()).unwrap();
+        g.set_u32(record + 0x10, 7.0f32.to_bits()).unwrap();
+        assert_eq!(seek(&mut g, record).unwrap(), 0x18);
+        let starts: Vec<f64> = slots.iter().map(|&s| f64::from_bits(g.u64(s + SLOT_START).unwrap())).collect();
+        assert_eq!(starts, [20.0, 20.0, 5.0, 20.0], "only the first live slot with the key moves");
+        // Started (at or before the clock): it keeps its start and the search ends there.
+        g.set_u64(slots[2] + SLOT_START, 10.0f64.to_bits()).unwrap();
+        seek(&mut g, record).unwrap();
+        assert_eq!(f64::from_bits(g.u64(slots[2] + SLOT_START).unwrap()), 10.0);
+        assert_eq!(f64::from_bits(g.u64(slots[3] + SLOT_START).unwrap()), 20.0);
+    }
 }
 
 /// `sub_82B33210`: SndPlayer1's stop command `{handler, module}` (queued by its configure id 1).
@@ -335,4 +363,26 @@ pub fn stop(g: &mut Guest, record: u32) -> Result<u32> {
     g.set_u32(module + 0x1B4, 0)?;
     g.set_u8(module + 0x1D8, 0x10)?;
     Ok(8)
+}
+
+/// `sub_82B33238`: SndPlayer1's seek command `{handler, module, start (double), key (single)}`
+/// ([`crate::device::COMMAND_SEEK`], queued by its configure id 4). The first of the module's
+/// `+0x1D6` slots whose single at `+0xC` equals the key and whose state is neither 0 nor 4 takes the
+/// new start, unless its own start is at or before the system clock (`[[module+8]+8]`, a double; a
+/// NaN start takes it). Returns the record size, 0x18.
+pub fn seek(g: &mut Guest, record: u32) -> Result<u32> {
+    let module = g.u32(record + 4)?;
+    let key = f32::from_bits(g.u32(record + 0x10)?);
+    for index in 0..g.u8(module + STREAM_RING_SIZE)? {
+        let slot = slot_address(g, module, index)?;
+        if f32::from_bits(g.u32(slot + SLOT_LEVEL)?) != key || matches!(g.u8(slot + SLOT_STATE)?, 0 | 4) {
+            continue;
+        }
+        let clock = f64::from_bits(g.u64(g.u32(module + 8)?.wrapping_add(8))?);
+        if !(f64::from_bits(g.u64(slot + SLOT_START)?) <= clock) {
+            g.set_u64(slot + SLOT_START, g.u64(record + 8)?)?;
+        }
+        break;
+    }
+    Ok(0x18)
 }

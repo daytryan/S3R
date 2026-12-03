@@ -33,7 +33,8 @@ fn model_crosses_real_udp_host_while_movement_stays_current() {
             )
         })
         .collect();
-    let model: Vec<u8> = (0..12_000_000).map(|i| (i * 17) as u8).collect();
+    // The biggest look there is (11-07: 8 MiB, was a 12 MB model under the old 64 MiB cap).
+    let model: Vec<u8> = (0..skate_net::blob::MAX_BLOB).map(|i| (i * 17) as u8).collect();
     assert!(sessions[1].blobs.publish(11, model.clone()));
     let start = Instant::now();
     let mut frame = 0;
@@ -113,7 +114,7 @@ fn model_crosses_real_udp_host_while_movement_stays_current() {
         // B4 (10-12 audit): looks go peer to peer, so the owner streams to the host and the member separately;
         // done (and then quiet) once both hold it.
         if completed.is_none() && [0, 2].iter().all(|&i| sessions[i].blobs.ready(11).is_some_and(|(_, b)| b == model)) {
-            eprintln!("12 MB peer-to-peer UDP transfer (to host + member): {now} ms at 15 FPS");
+            eprintln!("8 MiB peer-to-peer UDP transfer (to host + member): {now} ms at 15 FPS");
             assert!(now < 12_000);
             completed = Some(now);
         }

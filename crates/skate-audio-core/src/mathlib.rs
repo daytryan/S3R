@@ -125,6 +125,27 @@ pub fn floor(g: &Guest, x: f64) -> Result<f64> {
     Ok(fp::fsel(neg_abs_x, x, bounded)) // fsel f1,f11,f1,f0
 }
 
+/// `sub_82F4E948` — `ceil(double)`: [`floor`]'s mirror, same pool doubles and the same three
+/// selects, except the fraction is `trunc - x` and the step is *up* by one (`fadd`).
+pub fn ceil(g: &Guest, x: f64) -> Result<f64> {
+    let mut fpscr = Fpscr::capture();
+    fpscr.disable_flush_mode_unconditional();
+
+    let truncated_bits = fp::fctidz(x); // fctidz f12,f1
+    let abs_x = fp::abs_double(x); // fabs f11,f1
+    let step = fp::load_double(g, POOL_STEP_DOWN)?; // lfd f13,264(r11)
+    let integral_mag = fp::load_double(g, POOL_INTEGRAL_MAGNITUDE)?; // lfd f0,5336(r10)
+    let truncated = fp::fcfid(truncated_bits); // fcfid f12,f12
+    let magnitude_margin = integral_mag - abs_x; // fsub f0,f0,f11
+    let neg_abs_x = fp::neg_double(abs_x); // fneg f11,f11
+    let fraction = truncated - x; // fsub f10,f12,f1
+    let stepped_up = truncated + step; // fadd f13,f12,f13
+
+    let ceiled = fp::fsel(fraction, truncated, stepped_up); // fsel f13,f10,f12,f13
+    let bounded = fp::fsel(magnitude_margin, ceiled, x); // fsel f0,f0,f13,f1
+    Ok(fp::fsel(neg_abs_x, x, bounded)) // fsel f1,f11,f1,f0
+}
+
 /// The image's sine and cosine, which **have no port in either language**.
 ///
 /// `sub_82F4DED0` is the sine and `sub_82F4DFB0` the cosine; both take `f1` and return `f1`, and

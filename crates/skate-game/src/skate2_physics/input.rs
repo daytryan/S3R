@@ -38,7 +38,9 @@ use crate::input::RawInput;
 ///   through a career (`self.career.as_mut().filter(..can_open_contacts)`), and the host never starts one (no `career`
 ///   in `host/src`; the free-skate starts set `career = None`, `selected_session_freeskate.rs` 129, 173, 224), so it
 ///   cannot open. LB and Y each
-///   pass alone, as the engine's gameplay needs them.
+///   pass alone, as the engine's gameplay needs them. Y pressed with LB held (the engine's own phone) does not step
+///   the port's skater off its board, nor when LB is let go first (`the_phone_buttons_do_not_step_the_skater_off`,
+///   on the disc, 11-05), so it needs no rule.
 /// - The session marker is LB held with D-pad Down pressed or D-pad Up held (cfg 138-139, states 52/53,
 ///   `selected_session_marker.rs` 335-342): that is the LB-with-D-pad rule in `pad`, not a bit.
 /// - The D-pad alone is read by `try_hud_dpad_input` (states 150-153, facade 2065, 2773-2777). With no career it

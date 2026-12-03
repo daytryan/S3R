@@ -14,10 +14,6 @@ pub const QUEUE: usize = 8;
 /// stage1_traces 1.1).
 pub const SPEECH_TIMEOUT: f32 = 10.0;
 
-/// Ticks from RestoreSimRate until the rate is back to 60: the GSB's countdown +0x80 starts at frames + 1 = 2
-/// (0x82857ec8) and runs down once a tick (0x8285a698, stage1_traces 5.2).
-const RESTORE_TICKS: u8 = 2;
-
 /// One presentation event (16 bytes in retail: {u32 type, string a, string b, u32 skip flags}, presentation 1.1).
 /// The export writes `{kind, args: [a, b], flags}`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -110,11 +106,11 @@ pub trait Stage {
     fn minimap(&mut self, shown: bool) -> Wait;
     /// 17 EnableHOMEffect / 18 DisableHOMEffect.
     fn hom_effect(&mut self, enabled: bool) -> Wait;
-    /// 19 Replay.
-    fn replay(&mut self) -> Wait;
-    /// 20 ShowTutorialCalloutHUD (the string id in `b`; `a` is empty in every row) / 21 HideTutorialCalloutHUD (None).
-    /// INFERRED (from the rows' arguments, events_rows.txt): the text is `b`.
-    fn callout(&mut self, text: Option<&str>) -> Wait;
+    /// 19 Replay: `a` its length in seconds, `b` its highlight scene (highlight_generic_front ...).
+    fn replay(&mut self, seconds: f32, scene: &str) -> Wait;
+    /// 20 ShowTutorialCalloutHUD: (`a` its gesture animation, `bs_5_o`, `ollie`, ... or empty; `b` the string id) / 21
+    /// HideTutorialCalloutHUD (None). INFERRED (from the rows' arguments, events_rows.txt): the text is `b`.
+    fn callout(&mut self, callout: Option<(&str, &str)>) -> Wait;
     /// 23 CentralMessage: the string id in `a`.
     fn central(&mut self, text: &str) -> Wait;
     /// 28 GrantAchievement: `a`.
@@ -123,7 +119,9 @@ pub trait Stage {
     fn trick_analyzer(&mut self, shown: bool) -> Wait;
     /// 41 ShowManualMeter / 42 HideManualMeter.
     fn manual_meter(&mut self, shown: bool) -> Wait;
-    /// The simulation speed: `Some(n / 60)` for SetSimRate(n), `Some(0.0)` for PauseSim, `None` back to normal.
+    /// The simulation speed: `Some(n / 60)` for SetSimRate(n), `Some(0.0)` for PauseSim, `None` back to normal (UnpauseSim,
+    /// RestoreSimRate: its posts stop at once; the GSB's own countdown, ported in physics/clock.rs, puts the rate back two
+    /// ticks later, stage1_traces 5.2).
     fn sim_rate(&mut self, rate: Option<f32>) -> Wait;
     /// 49 ActivateMinimalScoringHUD / 50 DeactivateMinimalScoringHUD.
     fn minimal_scoring_hud(&mut self, on: bool) -> Wait;
@@ -134,8 +132,9 @@ pub trait Stage {
     fn fmv(&mut self, name: &str) -> Wait;
     /// 65 SFX (the speech handler's third event, stage1_traces 1.1): its `a` and `b`.
     fn sfx(&mut self, a: &str, b: &str) -> Wait;
-    /// 66 AddIcon (`add`) / 67 RemoveIcon: the map icon named in `a`.
-    fn icon(&mut self, add: bool, a: &str) -> Wait;
+    /// 66 AddIcon (`add`) / 67 RemoveIcon: the icon definition named in `a` at the locator `b` (MiniMapEventServiceProvider
+    /// 0x82577560: added to its own group, removed by the (a, b) pair).
+    fn icon(&mut self, add: bool, a: &str, b: &str) -> Wait;
     /// 68 ShowMapTutorial.
     fn map_tutorial(&mut self) -> Wait;
 }
@@ -163,8 +162,6 @@ pub struct Presenter {
     blocked: Option<Blocked>,
     /// The director's skip mask (+0xc).
     mask: u32,
-    /// Ticks until RestoreSimRate puts the rate back (0 = none pending).
-    restore_in: u8,
     warned: BTreeSet<u32>,
 }
 
@@ -191,12 +188,6 @@ impl Presenter {
     /// Advances by `dt` seconds and plays events until one blocks; returns the names of the groups that finished, in
     /// order (each is a `presentationeventgroupfinished`, post 0x23836ca7 at 0x82dbaffc).
     pub fn tick(&mut self, dt: f32, stage: &mut dyn Stage) -> Vec<String> {
-        if self.restore_in > 0 {
-            self.restore_in -= 1;
-            if self.restore_in == 0 {
-                stage.sim_rate(None);
-            }
-        }
         if let Some(blocked) = &mut self.blocked {
             blocked.left -= dt;
             if blocked.left > 0.0 {
@@ -248,8 +239,7 @@ impl Presenter {
         self.current.is_some()
     }
 
-    /// `RemoveAllPresentationGroups`: drops the current group and the queue, posting nothing. A pending
-    /// RestoreSimRate still lands (it is the GSB's countdown, not the presenter's).
+    /// `RemoveAllPresentationGroups`: drops the current group and the queue, posting nothing.
     pub fn clear(&mut self) {
         self.current = None;
         self.next = 0;
@@ -274,8 +264,9 @@ impl Presenter {
             11..=14 => stage.session_marker(kind <= 12, kind % 2 == 1),
             15 | 16 => stage.minimap(kind == 15),
             17 | 18 => stage.hom_effect(kind == 17),
-            19 => stage.replay(),
-            20 => stage.callout(Some(b)),
+            // 0x8257AD54: atoi seconds, the window [newest - seconds * 60 ticks, newest].
+            19 => stage.replay(atoi(a) as f32, b),
+            20 => stage.callout(Some((a, b))),
             21 => stage.callout(None),
             23 => stage.central(a),
             28 => stage.achievement(a),
@@ -285,24 +276,17 @@ impl Presenter {
             45 => stage.sim_rate(Some(0.0)),
             46 => stage.sim_rate(None),
             // SetSimRate(N): +0x14 = 1/N (0x8282a2f8); the GSB then ticks at N Hz under a fixed 1/60 step, so the sim
-            // runs at N/60 (stage1_traces 5.1; the speed reading is INFERRED, 5.3). A later SetSimRate's posts keep
-            // the rate, so a pending restore is dropped.
-            47 => {
-                self.restore_in = 0;
-                stage.sim_rate(Some(atof(a) / 60.0))
-            }
-            // RestoreSimRate parses no argument (the lessons' '60' is ignored, 0x8256e648); the rate returns two
-            // ticks later (stage1_traces 5.2).
-            48 => {
-                self.restore_in = RESTORE_TICKS;
-                Wait::Done
-            }
+            // runs at N/60 (stage1_traces 5.1; the speed reading is INFERRED, 5.3).
+            47 => stage.sim_rate(Some(atof(a) / 60.0)),
+            // RestoreSimRate parses no argument (the lessons' '60' is ignored, 0x8256e648): +0x14 = 0, the posts stop
+            // now; the GSB's countdown (physics/clock.rs) puts 60 back two ticks later (stage1_traces 5.2).
+            48 => stage.sim_rate(None),
             49 | 50 => stage.minimal_scoring_hud(kind == 49),
             51 => stage.input_restriction(Some(atoi(a))),
             52 => stage.input_restriction(None),
             64 => stage.fmv(a),
             65 => stage.sfx(a, b),
-            66 | 67 => stage.icon(kind == 66, a),
+            66 | 67 => stage.icon(kind == 66, a, b),
             68 => stage.map_tutorial(),
             _ => {
                 if self.warned.insert(kind) {
@@ -314,9 +298,11 @@ impl Presenter {
     }
 }
 
-/// atoi (0x82f4dec0): a number that does not parse is 0. INFERRED: no trailing text appears in the rows.
+/// atoi (0x82f4dec0 = strtol(s, 0, 10)): leading white space skipped, then the digits up to the first other character; no
+/// digits is 0. shortcut: a sign or an overflow (strtol's clamp) reads 0; no row has one.
 fn atoi(s: &str) -> u32 {
-    s.trim().parse().unwrap_or(0)
+    let s = s.trim_start();
+    s[..s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len())].parse().unwrap_or(0)
 }
 
 /// The float parse of SetSimRate / Wait (0x82f4dc50): a number that does not parse is 0.
@@ -379,11 +365,11 @@ pub(crate) mod tests {
         fn hom_effect(&mut self, enabled: bool) -> Wait {
             self.rec(format!("hom {enabled}"), Wait::Done)
         }
-        fn replay(&mut self) -> Wait {
+        fn replay(&mut self, _: f32, _: &str) -> Wait {
             self.rec("replay".into(), Wait::Until(Signal::ReplayEnded))
         }
-        fn callout(&mut self, text: Option<&str>) -> Wait {
-            self.rec(format!("callout {text:?}"), Wait::Done)
+        fn callout(&mut self, callout: Option<(&str, &str)>) -> Wait {
+            self.rec(format!("callout {:?}", callout.map(|c| c.1)), Wait::Done)
         }
         fn central(&mut self, text: &str) -> Wait {
             self.rec(format!("central {text}"), Wait::Done)
@@ -412,8 +398,8 @@ pub(crate) mod tests {
         fn sfx(&mut self, a: &str, b: &str) -> Wait {
             self.rec(format!("sfx {a} {b}"), Wait::Done)
         }
-        fn icon(&mut self, add: bool, a: &str) -> Wait {
-            self.rec(format!("icon {add} {a}"), Wait::Done)
+        fn icon(&mut self, add: bool, a: &str, b: &str) -> Wait {
+            self.rec(format!("icon {add} {a} {b}"), Wait::Done)
         }
         fn map_tutorial(&mut self) -> Wait {
             self.rec("map tutorial".into(), Wait::Done)
@@ -431,6 +417,13 @@ pub(crate) mod tests {
     /// A group that holds for one second.
     fn held(name: &str) -> Group {
         group(name, vec![ev(4, "1", "")])
+    }
+
+    /// SI6-R19: atoi (0x82f4dec0) is strtol(s, 0, 10): leading white space skipped, then the digits up to the first
+    /// other character; none is 0.
+    #[test]
+    fn atoi_reads_the_leading_digits() {
+        assert_eq!((atoi("5470"), atoi(" 12x"), atoi("2.5"), atoi("x"), atoi("")), (5470, 12, 2, 0, 0));
     }
 
     #[test]
@@ -539,16 +532,15 @@ pub(crate) mod tests {
         assert!(p.start(held("a")));
     }
 
+    /// SetSimRate(N) asks N/60; RestoreSimRate (its argument ignored, 0x8256e648) stops the rate's posts at once, and the
+    /// rate returns to 60 two sim ticks later by the GSB's own countdown (0x8285a698), which physics/clock.rs ports
+    /// (review 11-08 C3: the presenter no longer counts those ticks itself, so they are not counted twice).
     #[test]
-    fn set_sim_rate_slows_by_n_over_60_and_restore_returns_two_ticks_later() {
+    fn set_sim_rate_slows_by_n_over_60_and_restore_stops_it_at_once() {
         let (mut p, mut s) = (Presenter::default(), Rec::default());
         p.start(group("g", vec![ev(47, "30", ""), ev(47, "45", ""), ev(48, "60", "")]));
         p.tick(0.0, &mut s);
-        assert_eq!(s.take(), ["sim Some(0.5)", "sim Some(0.75)"]);
-        p.tick(0.0, &mut s);
-        assert!(s.take().is_empty(), "one tick after RestoreSimRate the rate is still set");
-        p.tick(0.0, &mut s);
-        assert_eq!(s.take(), ["sim None"]);
+        assert_eq!(s.take(), ["sim Some(0.5)", "sim Some(0.75)", "sim None"]);
         p.tick(0.0, &mut s);
         assert!(s.take().is_empty());
     }

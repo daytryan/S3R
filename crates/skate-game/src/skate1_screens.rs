@@ -10,7 +10,7 @@ pub(crate) use hud::{FILM, FOLLOW, FREE_SKATE, PHOTO, SKATE, TUTORIAL};
 pub(crate) use parts::gesture_name;
 use self::{
     hud::{Act, Ctx, Manager, Movie, minimap_shown, trick_shown},
-    parts::{Action, Controller, Nis, NisAct, ObjectiveHud, controller_label},
+    parts::{Action, Controller, Nis, NisAct, ObjectiveHud, controller_label, film_treatment},
 };
 use crate::{
     apt_screen::{Screen, Screens},
@@ -21,6 +21,7 @@ use crate::{
     core_menu_runtime::Key,
     skate_audio::StreamPcm,
     skate1_challenge::{Fe, FeScreen},
+    skate1_hall_of_meat::{self as hom, Record},
     skate1_hud::Skate1Hud,
     skate1_online_hud as online,
 };
@@ -48,6 +49,8 @@ const INK: &str = "2-ink";
 const OBJECTIVE_INK: &str = "3-ink";
 const OBJECTIVE: &str = "3-objective";
 const TIMER: &str = "4-timer";
+/// The film overlay's 'film' component (filmtreatment): the replay review's frame, REPLAY text and play icon.
+const FILM_TREATMENT: &str = "4f-film";
 /// The best-trick overlay's onlinehud (RegisterOnlineRaceHUD): the competitors' standings.
 const ONLINE: &str = "4o-online";
 const OVERLAY: &str = "5-overlay";
@@ -57,13 +60,17 @@ const TRICKS: &str = "6t-skatetrick";
 const CENTRAL: &str = "7-central";
 const FE: &str = "8-fe";
 const FE_OUT: &str = "8-fe-out";
+/// The medical bill's X-ray (skeleton.swf, its loadMovie into mcDynamicClip), and in the bill's outro.
+const SKELETON: &str = "8-fe-skeleton";
+const SKELETON_OUT: &str = "8-fe-out-skeleton";
 const SKATE101: &str = "8-skate101";
 const WELCOME: &str = "9-welcome";
 const QUICK: &str = "9-quick";
 const TIPS: &str = "9-tips";
 const CAC: &str = "9-cac";
 /// The HUD's screens, which `clear` closes. The FeScreen ones follow the lead's `want`.
-const HUD: [&str; 12] = [ACTION, INK, OBJECTIVE_INK, OBJECTIVE, TIMER, ONLINE, OVERLAY, CONTROLLER, PLAYERS, TRICKS, CENTRAL, FE];
+const HUD: [&str; 13] =
+    [ACTION, INK, OBJECTIVE_INK, OBJECTIVE, TIMER, FILM_TREATMENT, ONLINE, OVERLAY, CONTROLLER, PLAYERS, TRICKS, CENTRAL, FE];
 /// The NIS HUD state's tutorial screen (parts.rs `Nis`), under the HUD.
 const NIS: &str = "0-nis";
 
@@ -138,6 +145,9 @@ pub(crate) enum Event {
     StartFilm(usize),
     /// postchallengedisplayexit: the FE 49 leaderboard closed.
     DisplayExit,
+    /// The teleporter popup's (FE 76) YES (true) or NO / B (false): the teleporter's hudyes, which only the teleporters
+    /// take (skate1_challenge::Teleporters).
+    Teleport(bool),
 }
 
 /// The game's side of the screens, every frame. All text already localized.
@@ -163,6 +173,18 @@ pub(crate) struct Facts {
     /// Mission.GetDistanceHUDText's (distance, limit) in metres (s1-missions, L-P7); None = no distance HUD.
     pub distance: Option<(f32, i64)>,
     pub best: BestFacts,
+    /// The teleporter whose box the player is in (skate1_challenge::Teleporters): its overlay and popup text.
+    pub teleporter: Option<TeleporterFacts>,
+}
+
+/// A teleporter's text, already English (s1_teleporters.py): the overlay label (Mission.GetTeleportOverlayTitle), its
+/// icon (GetTeleportOverlayIconString) and the popup's title and body (Popup.GetTeleporterPopupTitle / Description).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct TeleporterFacts {
+    pub overlay: String,
+    pub icon: String,
+    pub title: String,
+    pub body: String,
 }
 
 /// Community Spirit's contest (s1-missions Contest; user 10-15).
@@ -232,7 +254,7 @@ fn overlay_movies(movie: Movie) -> Option<(&'static str, &'static [(&'static str
     const TIME: (&str, &str) = (TIMER, "timerhud");
     Some(match movie {
         Movie::Tutorial => ("hud_tutorial_challenge_overlay", &[OBJ, TIME, (CONTROLLER, "tutorial")]),
-        Movie::Film => ("hud_film_challenge_overlay", &[OBJ, TIME]),
+        Movie::Film => ("hud_film_challenge_overlay", &[OBJ, TIME, (FILM_TREATMENT, "filmtreatment")]),
         Movie::Photo => ("hud_photo_challenge_overlay", &[OBJ]),
         Movie::Follow => ("hud_followme_challenge_overlay", &[OBJ, TIME]),
         Movie::Skate => ("hud_skate_challenge_overlay", &[TIME, (PLAYERS, "skatehud"), (TRICKS, "skatetrick")]),
@@ -284,18 +306,21 @@ fn missing(want: &Fe, fe: &mut FeScreen) {
     }
 }
 
-/// An FE push's movie (None: no movie) and its rows. UNTRACED: 74 PressA has no movie; 24 MedicalBill isn't exported
-/// (the script's own timer carries on).
+/// An FE push's movie (None: no movie) and its rows. UNTRACED: 74 PressA has no movie.
 fn fe_movie(id: u8, facts: &Facts) -> Option<(Option<&'static str>, &'static [&'static str])> {
     let (sign_up, end) = options(facts);
     match id {
         65 => Some((Some("challenge_signup"), sign_up)),
+        // The Hall of Meat's medical bill (skate1_hall_of_meat): one row, CONTINUE.
+        hom::FE_MEDICAL_BILL => Some((Some("medicalbill"), &[""])),
         // tutorial_end's own rows: won [CONTINUE, RETRY], lost [RETRY, QUIT] (scratch/as).
         73 => Some((Some("tutorial_end"), &["", ""])),
         23 => Some((Some("endchallengeoptions"), end)),
         74 => Some((None, &[""])),
         // Community Spirit's round leaderboard (the online export's movie).
         49 => Some((Some("leaderboard"), &[""])),
+        // HUD state 76 Teleporter: the popup's MenuPicker (scratch/as popup_xgames_popup).
+        76 => Some((Some("xgames_popup"), &["ID_COMMON_YES", "ID_COMMON_NO"])),
         _ => None,
     }
 }
@@ -317,6 +342,8 @@ fn fe_pick(id: u8, won: bool, row: Option<usize>, options: &[&str]) -> Option<Ev
         (23, Some(_)) => Some(Event::Continue),
         (74, Some(_)) => Some(Event::Continue),
         (49, Some(_)) => Some(Event::DisplayExit),
+        // The popup posts HUDYes / HUDNo; the teleporter has no hudno handler. B: UNTRACED, closes it as NO.
+        (76, _) => Some(Event::Teleport(option == Some("ID_COMMON_YES"))),
         _ => None,
     }
 }
@@ -365,6 +392,13 @@ pub(crate) struct Skate1Screens {
     clock: f32,
     /// The sign-up prompt is up ([`Self::sign_up_prompt`]).
     prompt: bool,
+    /// The teleporter prompt's (overlay label, icon) while it is up ([`Self::teleporter_prompt`]).
+    teleporter: Option<(String, String)>,
+    /// The Hall of Meat's bills behind their FE 24 pushes, the one up, and the photo HUD state's push waiting for
+    /// skate1_hall_of_meat's commit (0x8236ADC8).
+    bills: VecDeque<Record>,
+    bill: Option<Record>,
+    photo_bill: bool,
 }
 
 fn ctx(facts: &Facts) -> Ctx<'_> {
@@ -401,6 +435,37 @@ impl Skate1Screens {
         if std::mem::replace(&mut self.prompt, on) != on {
             self.pending.push(Act::Set(Movie::Action, if on { 14 } else { 0 }));
         }
+    }
+
+    /// A teleporter's prompt (action overlay state 16, `(label, icon)`), set each frame after [`Self::sign_up_prompt`];
+    /// only a change reaches the overlay, and None doesn't take a sign-up prompt down.
+    pub(crate) fn teleporter_prompt(&mut self, want: Option<(String, String)>) {
+        if want == self.teleporter {
+            return;
+        }
+        let on = want.is_some();
+        self.teleporter = want;
+        if on {
+            self.pending.push(Act::Set(Movie::Action, 16));
+        } else if !self.prompt {
+            self.pending.push(Act::Set(Movie::Action, 0));
+        }
+    }
+
+    /// Y on a teleporter: its YES / NO popup (FE 76).
+    pub(crate) fn open_teleporter_popup(&mut self) {
+        self.pending.push(Act::Fe(76));
+    }
+
+    /// A Hall of Meat bill (skate1_hall_of_meat): FE 24 with its record.
+    pub(crate) fn medical_bill(&mut self, record: Record) {
+        self.bills.push_back(record);
+        self.fe_queue.push_back(hom::FE_MEDICAL_BILL);
+    }
+
+    /// The photo HUD state's FE 24 (0x8236ADC8), for skate1_hall_of_meat to commit.
+    pub(crate) fn take_photo_bill(&mut self) -> bool {
+        std::mem::take(&mut self.photo_bill)
     }
 
     #[cfg(test)]
@@ -571,13 +636,19 @@ impl Skate1Screens {
         match act {
             Act::Overlay(movie) => self.open_overlay(open, root, answers, movie)?,
             Act::Set(Movie::Action, state) => {
-                // Whoever set it, the overlay shows the prompt only in state 14 (review 10-15 minor 6).
+                // Whoever set it, the overlay shows the prompt only in state 14 (review 10-15 minor 6), a teleporter's
+                // only in 16: another state takes it down, so it is set again.
                 self.prompt = state == 14;
+                if state != 16 {
+                    self.teleporter = None;
+                }
                 self.action_state(open, root, answers, state, &facts.card.icon)?
             }
             Act::Set(movie, state) => self.overlay_state(open, facts, movie, state)?,
             Act::Trick(on) => self.gate = Some((on, self.gate(&c).1)),
             Act::Minimap(on) => self.gate = Some((self.gate(&c).0, on)),
+            // The photo HUD state's bill commits its record first (skate1_hall_of_meat), which then queues it.
+            Act::Fe(hom::FE_MEDICAL_BILL) => self.photo_bill = true,
             Act::Fe(id) => self.fe_queue.push_back(id),
             Act::Post(event) => events.push(event),
             Act::FilmMenu(i) => self.film_menu(open, facts, i)?,
@@ -601,7 +672,7 @@ impl Skate1Screens {
             return Ok(());
         }
         self.overlay = movie;
-        for name in [OVERLAY, OBJECTIVE, TIMER, ONLINE, CONTROLLER, PLAYERS, TRICKS] {
+        for name in [OVERLAY, OBJECTIVE, TIMER, FILM_TREATMENT, ONLINE, CONTROLLER, PLAYERS, TRICKS] {
             open.remove(name);
         }
         (self.objective, self.controller, self.skate) = Default::default();
@@ -638,7 +709,10 @@ impl Skate1Screens {
             load(open, root, ACTION, "actionoverlay", answers)?;
         }
         let Some(mut a) = open.remove(ACTION) else { return Ok(()) };
-        let done = self.action.set_state(&mut a, open.get_mut(INK), state, icon);
+        let done = match (state, &self.teleporter) {
+            (16, Some((label, icon))) => self.action.set_teleporter(&mut a, open.get_mut(INK), label, icon),
+            _ => self.action.set_state(&mut a, open.get_mut(INK), state, icon),
+        };
         open.insert(ACTION.into(), a);
         done
     }
@@ -652,10 +726,18 @@ impl Skate1Screens {
             return Ok(());
         }
         let Some(o) = open.get_mut(OVERLAY) else { return Ok(()) };
+        // SetState does nothing for the state it is in (its mState guard), so neither do its lines on components.
+        let changed = o.field("mState").as_f64() != Some(state as f64);
         if o.has("SetState") {
             o.call("SetState", &[json!(state)])?;
         }
         let calls = o.take_calls();
+        if movie == Movie::Film
+            && changed
+            && let Some(f) = open.get_mut(FILM_TREATMENT)
+        {
+            film_treatment(f, state)?;
+        }
         if movie == Movie::Tutorial
             && let Some(c) = open.get_mut(CONTROLLER)
         {
@@ -791,6 +873,13 @@ impl Skate1Screens {
         for part in ["Board", "Shoe", "Truck", "Wheel"] {
             a.push((format!("Progression.Get{part}SponsorshipStatus"), json!(0)));
         }
+        if let Some(t) = &facts.teleporter {
+            // Already English (s1_teleporters): shown as written, never looked up.
+            a.push(("Popup.GetTeleporterPopupTitle".into(), json!(literal(&t.title))));
+            a.push(("Popup.GetTeleporterPopupDescription".into(), json!(literal(&t.body))));
+            a.push(("Mission.GetTeleportOverlayTitle".into(), json!(literal(&t.overlay))));
+            a.push(("Mission.GetTeleportOverlayIconString".into(), json!(t.icon)));
+        }
         a.extend(options(facts).0.iter().enumerate().map(|(i, id)| (format!("Mission.GetSignUpOption({i})"), json!(id))));
         a.extend(options(facts).1.iter().enumerate().map(|(i, id)| (format!("Mission.GetEndMissionOptionText({i})"), json!(id))));
         for (i, name) in view.names.iter().enumerate() {
@@ -881,6 +970,10 @@ impl Skate1Screens {
             }
             !done
         });
+        // The bill's X-ray leaves with it.
+        if !open.contains_key(FE_OUT) {
+            open.remove(SKELETON_OUT);
+        }
         if fe.want.is_some() && reports.contains(&fe.want) {
             fe.closed = true;
         }
@@ -1017,12 +1110,28 @@ impl Skate1Screens {
             || self.outros.iter().any(|(name, ..)| name.starts_with(SKATE101))
     }
 
-    /// Opens FE push `id`. A missing movie still leaves the menu answering A / B (Review Focus 2).
+    /// Opens FE push `id`. A missing movie still leaves the menu answering A / B (Review Focus 2), but for the bill.
     fn open_fe(&mut self, open: &mut BTreeMap<String, Screen>, root: &Path, facts: &Facts, answers: &[(String, Json)], id: u8) -> Result<(), String> {
         let Some((stem, options)) = fe_movie(id, facts) else { return Ok(()) };
         self.menu = Some(Menu { id, highlight: 0, options });
+        if id == hom::FE_MEDICAL_BILL {
+            self.bill = Some(self.bills.pop_front().unwrap_or_default());
+        }
         let Some(stem) = stem else { return Ok(()) };
-        load(open, root, FE, stem, answers)?;
+        let loaded = load(open, root, FE, stem, answers);
+        if id == hom::FE_MEDICAL_BILL && !open.contains_key(FE) {
+            // No movie (an export from before 11-05): its menu would hold the world and Start with nothing drawn until
+            // A, so it does what its A does now, as `missing` does for a FeScreen want (pass-2 M3).
+            self.menu = None;
+            if self.bill.take().is_some_and(|b| b.photo) {
+                self.pending.push(Act::Post(Event::Yes));
+            }
+            return loaded;
+        }
+        loaded?;
+        if id == hom::FE_MEDICAL_BILL {
+            return self.open_bill(open, root);
+        }
         let Some(s) = open.get_mut(FE) else { return Ok(()) };
         if id == 73 {
             // Its constructor reads Tutorial.* before Tutorial is bound: title and description go in now.
@@ -1030,6 +1139,11 @@ impl Skate1Screens {
             let text = if self.manager.won { &card.success } else { &card.failed };
             online::put(s, "mcTitle.mcHeader.labelText", "text", Value::Text(literal(&card.title)))?;
             online::put(s, "mcBodyText.mcDescription.labelText", "text", Value::Text(literal(text)))?;
+        }
+        // xgames_popup writes the door's title and body in OnLoaded, which retail's ScreenManager calls once the screen
+        // registered (scratch/as popup_xgames_popup); without it the movie's placeholder line showed (preview 11-04).
+        if id == 76 && s.has("OnLoaded") {
+            s.call("OnLoaded", &[])?;
         }
         // endchallengeoptions' constructor doesn't stop its timeline: its intro plays on its own. The leaderboard's
         // Initialise starts it (skate1_online_hud::show_board).
@@ -1039,6 +1153,40 @@ impl Skate1Screens {
             s.play("intro")?;
         }
         Ok(())
+    }
+
+    /// FE 24, the Hall of Meat's medical bill: its record's answers and the HUD natives, the X-ray (skeleton.swf, which
+    /// the bill's constructor loadMovies into mcDynamicClip) as a screen drawn in that clip (apt_screen::pin_children),
+    /// then OnComponentLoaded (RegisterScreen + Refresh) as the X-ray's first frame calls it, Refresh's X-ray gotos, and
+    /// the intro. The constructor stopped the timeline on 'intro' (frame 0): play() runs on from there, where a goto to
+    /// 'intro' would run frame 0 again (a second constructor and PlayMedicalBillIn).
+    fn open_bill(&mut self, open: &mut BTreeMap<String, Screen>, root: &Path) -> Result<(), String> {
+        let record = self.bill.unwrap_or_default();
+        let Some(s) = open.get_mut(FE) else { return Ok(()) };
+        let answers = record.answers(|id, n| parts::formatted(s, id, &[n]));
+        for (key, value) in answers {
+            s.answer(&key, value);
+        }
+        let hud = s.vm.object(ObjectKind::Native("HUD".into()));
+        s.vm.set(s.vm.global, "HUD", Value::Object(hud))?;
+        for (name, value) in hom::globals() {
+            s.set_global(&name, value)?;
+        }
+        load(open, root, SKELETON, "skeleton", &[])?;
+        if let Some(x) = open.get_mut(SKELETON) {
+            x.parent = Some((FE.into(), "mcDynamicClip"));
+            for (path, goto) in record.skeleton_gotos() {
+                if x.clip(&path).is_some() {
+                    online::clip_call(x, &path, "gotoAndStop", vec![goto])?;
+                }
+            }
+        }
+        let Some(s) = open.get_mut(FE) else { return Ok(()) };
+        // OnComponentLoaded's body on the controller: its `mThis` is a timeline variable in Flash, which this VM keeps on
+        // the instance the constructor ran on, so the root's handler would find none.
+        s.call("RegisterScreen", &[])?;
+        s.call("Refresh", &[])?;
+        online::clip_call(s, "", "play", Vec::new())
     }
 
     /// The FE menu's press, if one is up. Every press is taken.
@@ -1073,6 +1221,17 @@ impl Skate1Screens {
             _ => return Some(true),
         };
         let id = menu.id;
+        // The bill's BE state takes event 2 (A) only (0x82353810): a photo push posts hudyes, then the bill pops (its
+        // UnlockOverlay, FE 25, never applies here).
+        if id == hom::FE_MEDICAL_BILL {
+            if row.is_some() {
+                if self.bill.take().is_some_and(|b| b.photo) {
+                    self.pending.push(Act::Post(Event::Yes));
+                }
+                self.close_menu(open);
+            }
+            return Some(true);
+        }
         if let Some(event) = fe_pick(id, self.manager.won, row, menu.options) {
             self.pending.push(Act::Post(event));
             self.close_menu(open);
@@ -1080,15 +1239,21 @@ impl Skate1Screens {
         Some(true)
     }
 
-    /// The menu plays its outro as "8-fe-out" (removed at OutroComplete or after OUTRO_TIMEOUT).
+    /// The menu plays its outro as "8-fe-out" (removed at OutroComplete or after OUTRO_TIMEOUT); the bill's X-ray goes
+    /// with it.
     fn close_menu(&mut self, open: &mut BTreeMap<String, Screen>) {
         self.menu = None;
+        open.remove(SKELETON_OUT);
         if let Some(mut s) = open.remove(FE) {
             if let Err(error) = s.play("outro") {
                 warn!("FE: {error}");
             }
             open.insert(FE_OUT.into(), s);
             self.outros.push((FE_OUT.into(), self.clock + OUTRO_TIMEOUT, None));
+        }
+        if let Some(mut x) = open.remove(SKELETON) {
+            x.parent = Some((FE_OUT.into(), "mcDynamicClip"));
+            open.insert(SKELETON_OUT.into(), x);
         }
     }
 }
@@ -1160,7 +1325,7 @@ fn load(open: &mut BTreeMap<String, Screen>, root: &Path, name: &str, stem: &str
 
 /// Closes the HUD's screens, not the FeScreen ones.
 fn close_hud<T>(open: &mut BTreeMap<String, T>) {
-    for name in HUD.into_iter().chain([FE_OUT]) {
+    for name in HUD.into_iter().chain([FE_OUT, SKELETON, SKELETON_OUT]) {
         open.remove(name);
     }
 }
@@ -1451,9 +1616,101 @@ mod tests {
         assert!(s.step(&mut BTreeMap::new(), &root, &facts, TICK).is_empty(), "no stale hudloaded or objective mark");
         assert_eq!(s.gate, None, "the gate lifts");
         let mut names: BTreeMap<String, ()> =
-            HUD.iter().chain(&[FE_OUT, SKATE101, WELCOME]).map(|n| (n.to_string(), ())).collect();
+            HUD.iter().chain(&[FE_OUT, SKELETON, SKELETON_OUT, SKATE101, WELCOME]).map(|n| (n.to_string(), ())).collect();
         close_hud(&mut names);
         assert_eq!(names.into_keys().collect::<Vec<_>>(), [SKATE101, WELCOME]);
+    }
+
+    /// The Hall of Meat's bill (FE 24) is an FE menu: it takes every press, B and the D-pad do nothing, A closes it
+    /// and only a photo push posts hudyes (0x82353810). Without its movie it doesn't open (the next test).
+    #[test]
+    fn the_medical_bill_closes_on_a_and_posts_hudyes_only_for_a_photo() {
+        let (root, facts) = (no_assets(), Facts::default());
+        for photo in [false, true] {
+            let (mut s, mut open) = (Skate1Screens::default(), BTreeMap::new());
+            if photo {
+                s.change_hud_state(PHOTO, 10);
+                s.step(&mut open, &root, &facts, TICK);
+                assert!(s.take_photo_bill(), "the photo state's push waits for skate1_hall_of_meat's commit");
+                assert!(s.menu.is_none());
+            }
+            // The bill up, as open_fe leaves it once its movie loaded.
+            s.menu = Some(Menu { id: hom::FE_MEDICAL_BILL, highlight: 0, options: &[""] });
+            s.bill = Some(Record { photo, ..Record::default() });
+            for pad in [Pad::B, Pad::Up, Pad::Down] {
+                assert_eq!(s.menu_press(&mut open, pad), Some(true));
+            }
+            assert!(s.menu.is_some(), "only A closes it");
+            s.pending.clear();
+            assert_eq!(s.menu_press(&mut open, Pad::A), Some(true));
+            assert!(s.menu.is_none());
+            assert_eq!(s.pending, if photo { vec![Act::Post(Event::Yes)] } else { vec![] }, "photo {photo}");
+        }
+    }
+
+    /// Pass-2 M3: a bill whose movie is missing (an install exported before 11-05) doesn't open, so no menu holds the
+    /// world and Start with nothing drawn. It does what its A does at once (a photo push posts hudyes next frame), as
+    /// `missing` does for a FeScreen want.
+    #[test]
+    fn a_missing_medical_bill_does_what_its_a_does() {
+        let (root, facts) = (no_assets(), Facts::default());
+        for photo in [false, true] {
+            let (mut s, mut open) = (Skate1Screens::default(), BTreeMap::new());
+            s.medical_bill(Record { photo, ..Record::default() });
+            s.step(&mut open, &root, &facts, TICK);
+            assert!(!s.holds_menu() && s.bill.is_none(), "photo {photo}");
+            let posted = s.step(&mut open, &root, &facts, TICK);
+            assert_eq!(posted, if photo { vec![Event::Yes] } else { vec![] }, "photo {photo}");
+        }
+    }
+
+    /// The bill as installed (skate1_hall_of_meat's faceplant record): its counts, FACEPLANT 1 / OUCH 0, Refresh's table
+    /// as the movie holds it, the X-ray with retail's integer gotos (the skull at 'faceplant', a broken rib's clip on
+    /// its empty frame 3), the intro's sound once; A plays the outro and its sound, the X-ray goes with the bill, and
+    /// both leave at OutroComplete.
+    #[test]
+    #[ignore = "requires $SKATE3_ASSET_ROOT/private/hud-skate1/tutorial"]
+    fn the_medical_bill_shows_its_record() {
+        let root = parts::tests::asset_root();
+        let facts = Facts::default();
+        let (mut s, mut open) = (Skate1Screens::default(), BTreeMap::new());
+        s.medical_bill(hom::tests::faceplant_record());
+        s.step(&mut open, &root, &facts, TICK);
+        let bill = &open[FE];
+        for (path, text) in [
+            ("bruised_mc.labelText", "BRUISED: 1"),
+            ("sprained_mc.labelText", "SPRAINED: 0"),
+            ("broken_mc.labelText", "BROKEN: 5"),
+            ("faceplant_mc.labelText", "FACEPLANT: 1"),
+            ("ouch_mc.labelText", "OUCH: 0"),
+        ] {
+            assert_eq!(parts::tests::text_of(bill, path), literal(text), "{path}");
+        }
+        let table: Vec<Json> = hom::SKELETON_PARTS.iter().map(|(part, group, clip)| json!([part, group, clip])).collect();
+        assert_eq!(bill.field("mSkeletonParts"), Json::Array(table), "Refresh's table");
+        assert_eq!(bill.bindings.sounds, ["PlayMedicalBillIn"], "the intro's sound, once");
+        let x = &open[SKELETON];
+        let frame = |path: &str| x.bindings.movie.instances[&x.clip(path).unwrap()].frame;
+        assert_eq!(frame("mcSkull"), 40, "'faceplant'");
+        assert_eq!(frame("mcTorso.mcRibs03"), 2, "level 3: frame 3 of the empty 'none' frames");
+        for _ in 0..80 {
+            for screen in open.values_mut() {
+                screen.advance().unwrap();
+            }
+        }
+        open.get_mut(FE).unwrap().bindings.sounds.clear();
+        assert_eq!(s.menu_press(&mut open, Pad::A), Some(true));
+        assert!(!open.contains_key(FE) && !open.contains_key(SKELETON));
+        assert_eq!(open[FE_OUT].bindings.sounds, ["PlayMedicalBillOut"]);
+        assert!(open.contains_key(SKELETON_OUT), "the X-ray plays out with the bill");
+        let mut fe = FeScreen::default();
+        for _ in 0..20 {
+            for screen in open.values_mut() {
+                screen.advance().unwrap();
+            }
+            s.fe_step(&mut open, &root, &mut fe, TICK);
+        }
+        assert!(!open.contains_key(FE_OUT) && !open.contains_key(SKELETON_OUT), "gone at OutroComplete");
     }
 
     #[test]
@@ -1480,6 +1737,84 @@ mod tests {
         assert_eq!(s.pending, [Act::Set(Movie::Action, 14)]);
         s.sign_up_prompt(false);
         assert_eq!(s.pending, [Act::Set(Movie::Action, 14), Act::Set(Movie::Action, 0)]);
+    }
+
+    /// Item 11 (user 11-04): a teleporter's prompt is action overlay state 16 with its own label and icon, set on a
+    /// change only; taking it down leaves a sign-up prompt up; another action state takes it down, so it comes back.
+    #[test]
+    fn the_teleporter_prompt_is_state_16_and_leaves_a_sign_up_alone() {
+        let door = || Some(("ENTER X-GAMES".to_string(), "chal_xgames".to_string()));
+        let mut s = Skate1Screens::default();
+        s.teleporter_prompt(None);
+        assert!(s.pending.is_empty());
+        s.teleporter_prompt(door());
+        s.teleporter_prompt(door());
+        assert_eq!(s.pending, [Act::Set(Movie::Action, 16)]);
+        s.teleporter_prompt(None);
+        assert_eq!(s.pending.last(), Some(&Act::Set(Movie::Action, 0)));
+        s.pending.clear();
+        s.teleporter_prompt(door());
+        s.sign_up_prompt(true);
+        s.teleporter_prompt(None);
+        assert_eq!(s.pending, [Act::Set(Movie::Action, 16), Act::Set(Movie::Action, 14)], "the sign-up stays up");
+        s.pending.clear();
+        s.teleporter_prompt(door());
+        let _ = s.apply(&mut BTreeMap::new(), &no_assets(), &Facts::default(), &[], Act::Set(Movie::Action, 13), &mut vec![]);
+        s.teleporter_prompt(door());
+        assert_eq!(s.pending, [Act::Set(Movie::Action, 16), Act::Set(Movie::Action, 16)], "back after the call's state");
+    }
+
+    /// Y on a teleporter opens FE 76, xgames_popup with YES / NO: YES posts the teleport, NO and B close it.
+    #[test]
+    fn the_teleporter_popup_is_fe_76_and_yes_posts_the_teleport() {
+        let mut s = Skate1Screens::default();
+        s.open_teleporter_popup();
+        assert_eq!(s.pending, [Act::Fe(76)]);
+        let (stem, options) = fe_movie(76, &Facts::default()).unwrap();
+        assert_eq!((stem, options), (Some("xgames_popup"), &["ID_COMMON_YES", "ID_COMMON_NO"][..]));
+        assert_eq!(fe_pick(76, false, Some(0), options), Some(Event::Teleport(true)));
+        assert_eq!(fe_pick(76, false, Some(1), options), Some(Event::Teleport(false)));
+        assert_eq!(fe_pick(76, false, None, options), Some(Event::Teleport(false)));
+        let facts = Facts {
+            teleporter: Some(TeleporterFacts {
+                overlay: "ENTER X-GAMES".into(),
+                icon: "chal_xgames".into(),
+                title: "ENTER X GAMES".into(),
+                body: "Do you want to enter the X Games Stadium?".into(),
+            }),
+            ..Facts::default()
+        };
+        let answers = s.answers(&BTreeMap::new(), &facts);
+        let get = |k: &str| answers.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        assert_eq!(get("Popup.GetTeleporterPopupTitle"), Some(json!(crate::apt_text::literal("ENTER X GAMES"))));
+        assert_eq!(get("Popup.GetTeleporterPopupDescription"), Some(json!(crate::apt_text::literal("Do you want to enter the X Games Stadium?"))));
+        assert_eq!(get("Mission.GetTeleportOverlayIconString"), Some(json!("chal_xgames")));
+    }
+
+    /// Preview 11-04 evening: every teleporter's popup showed the movie's placeholder line ("Do you want to exit,
+    /// enter, or teleport to?"). Its OnLoaded writes the door's own title and body.
+    #[test]
+    #[ignore = "requires $SKATE3_ASSET_ROOT/private/hud-skate1/tutorial"]
+    fn the_teleporter_popup_shows_its_doors_title_and_body() {
+        let root = parts::tests::asset_root();
+        let facts = Facts {
+            teleporter: Some(TeleporterFacts {
+                overlay: "RAMP ELEVATOR".into(),
+                icon: "elevator".into(),
+                title: "RAMP ELEVATOR".into(),
+                body: "Do you want to take the elevator to the top of the Mega Ramp?".into(),
+            }),
+            ..Facts::default()
+        };
+        let (mut s, mut open) = (Skate1Screens::default(), BTreeMap::new());
+        let answers = s.answers(&open, &facts);
+        s.open_fe(&mut open, &root, &facts, &answers, 76).unwrap();
+        let popup = &open[FE];
+        assert_eq!(parts::tests::text_of(popup, "mcTextHeader.mcTextTitle.labelText"), literal("RAMP ELEVATOR"));
+        assert_eq!(
+            parts::tests::text_of(popup, "mcTextDescription.labelText"),
+            literal("Do you want to take the elevator to the top of the Mega Ramp?")
+        );
     }
 
     /// Review 10-15 minor 8: leaving the map forgets the scene's NIS screen; the next scene opens it afresh.
@@ -1529,6 +1864,52 @@ mod tests {
             assert!(open[OVERLAY].has("SetState"), "{movie:?}");
             assert!(s.loaded && s.overlay == Some(movie));
         }
+    }
+
+    /// L11: the film overlay's constructor registers its 'film' component (RegisterUIComponent, filmtreatment.swf),
+    /// a HUD screen that clear closes.
+    #[test]
+    fn the_film_overlay_registers_the_film_treatment() {
+        let (_, components) = overlay_movies(Movie::Film).unwrap();
+        assert!(components.contains(&(FILM_TREATMENT, "filmtreatment")), "{components:?}");
+        assert!(HUD.contains(&FILM_TREATMENT));
+    }
+
+    /// L11: the film treatment stays hidden until the replay review (SetState 3: its 'intro', whose frame shows it,
+    /// and mcReplayText's ID_COMMON_REPLAY_CAPS); the overlay hiding (SetState 0, Show(false)) plays its 'outro' to its
+    /// hidden end, once: SetState with an unchanged state does nothing.
+    #[test]
+    #[ignore = "requires $SKATE3_ASSET_ROOT/private/hud-skate1/tutorial"]
+    fn the_film_replay_shows_the_treatment() {
+        let root = parts::tests::asset_root();
+        let (mut s, mut open, facts) = (Skate1Screens::default(), BTreeMap::new(), Facts::default());
+        s.open_overlay(&mut open, &root, &[], Some(Movie::Film)).unwrap();
+        let shown = |open: &BTreeMap<String, Screen>| matches!(parts::tests::get(&open[FILM_TREATMENT], "", "_visible"), Value::Bool(true));
+        let frame = |open: &BTreeMap<String, Screen>| match parts::tests::get(&open[FILM_TREATMENT], "", "_currentframe") {
+            Value::Number(f) => f,
+            other => panic!("{other:?}"),
+        };
+        let advance = |open: &mut BTreeMap<String, Screen>, n: usize| {
+            for _ in 0..n {
+                for screen in open.values_mut() {
+                    screen.advance().unwrap();
+                }
+            }
+        };
+        advance(&mut open, 2);
+        assert!(!shown(&open), "hidden until the replay");
+        s.overlay_state(&mut open, &facts, Movie::Film, 3).unwrap();
+        assert!(shown(&open));
+        assert_eq!(parts::tests::text_of(&open[FILM_TREATMENT], "mcReplayText.labelText"), "ID_COMMON_REPLAY_CAPS");
+        advance(&mut open, 40);
+        assert_eq!(frame(&open), 30., "the intro stops on its frame 29 (0-based)");
+        assert!(shown(&open));
+        s.overlay_state(&mut open, &facts, Movie::Film, 0).unwrap();
+        advance(&mut open, 10);
+        s.overlay_state(&mut open, &facts, Movie::Film, 0).unwrap();
+        assert!(frame(&open) > 31., "an unchanged state does not restart the outro: {}", frame(&open));
+        advance(&mut open, 20);
+        assert!(!shown(&open), "the outro ends hidden");
     }
 
     /// B2 (Pushing & Timing showed no controller): lesson 1's HUD calls to its end, then lesson 2's from Load to its

@@ -357,6 +357,7 @@ if install_to:
                'runtime/spectator_mode.json']
     for rel in sorted(set().union(hud1.payloads(manifest), *map(hud1.payloads, imported.values()))) + runtime:
         place(HUD_OUT/rel, install_to/'private/hud-skate1/online'/rel)
-    for wav in sorted((HUD_OUT/'sfx').glob('*.wav')):
-        place(wav, install_to/'private/hud-skate1/online/sfx'/wav.name)
+    # Bug 12-02: gains.json was left out, so the countdown played 10 dB over the -15 dB set above in every install.
+    for sound in [*sorted((HUD_OUT/'sfx').glob('*.wav')), HUD_OUT/'sfx'/'gains.json']:
+        place(sound, install_to/'private/hud-skate1/online/sfx'/sound.name)
     print('installed', len(scripts), 'scripts, modes.json, centralhud and the import-merged', sorted(imported), 'into', install_to)

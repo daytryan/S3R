@@ -191,6 +191,12 @@ fn advance(hud: Option<ResMut<Skate1Hud>>, skater: Res<SkaterRuntime>, time: Res
 }
 
 impl Skate1Hud {
+    /// A personal best from outside the trick display (the Hall of Meat bill's best 15, 0x823538C0 -> 0x82330988);
+    /// the next tick's commit shows it as the others.
+    pub(crate) fn submit_best(&mut self, index: usize, value: f32) {
+        self.stats.1.submit(index, value);
+    }
+
     /// A script or geometry error: reload the trick display fresh next frame (the Skate 3 one covers a frame),
     /// giving up on this map after a few, so a hard fault cannot reload forever.
     fn recover(&mut self, error: &str) {

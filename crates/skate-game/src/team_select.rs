@@ -318,6 +318,8 @@ pub(crate) struct Natives {
     /// `Game.OnMenuHilight(menu, index)` and `TeamManagement.SelectLogo(index, preview)` since the last take.
     pub hilight: Option<(i64, i64)>,
     pub logo_pick: Option<(usize, bool)>,
+    /// FE 66's slot (Unlock_GetTeammateToEdit).
+    pub unlock: usize,
 }
 impl Natives {
     /// The movies' native calls this screen answers (None: not one of them).
@@ -349,6 +351,10 @@ impl Natives {
             }
             ("TeamManagement", "GetNumTeamLogos") => Value::Number(self.logos.len() as f64),
             ("TeamManagement", "GetLogoAssetID") => text(self.logos.get(index(0)).map_or("missingtexture", String::as_str)),
+            // FE 66 (screen 112): the page's slot (0x825C3CB0), and whether the page is mid-transition (0x825C3D28:
+            // state+0x8C || state+0x8D), which its constructor reads: never while a page is built.
+            ("TeamManagement", "Unlock_GetTeammateToEdit") => Value::Number(self.unlock as f64),
+            ("TeamManagement", "GetIsUnlockScreenInTransition") => Value::Bool(false),
             ("TeamManagement", "SelectLogo") => {
                 self.logo_pick = Some((index(0), arg(1) == Value::Bool(true)));
                 Value::Undefined
@@ -475,10 +481,13 @@ impl Popup {
 pub(crate) enum Naming {
     Team,
     Member(usize),
+    /// A teammate page's name entry (FE 66, 0x8264FBB4: before any of its rows runs).
+    Unlock,
 }
+/// An open FE 46 request (text_entry::Request, Q-KEYBOARD) and what its text is for.
 pub(crate) struct Keyboard {
     pub entry: TextEntry,
-    pub header: String,
+    pub request: crate::text_entry::Request,
     pub purpose: Naming,
 }
 
@@ -498,7 +507,29 @@ struct Importer {
     hilight: usize,
 }
 
-/// FE slots 63 and 68 with the keyboard and popups over them.
+/// FE 66, the reward chain's teammate pages (screen 112, unlock_teammate.swf; stage1_screens 4): a page a new teammate.
+struct Unlock {
+    screen: Screen,
+    /// The career export's screens folder: the movie's own textures are under it.
+    root: PathBuf,
+    /// `[0x83025EC8]`: the page shown; R+0x18: how many.
+    counter: usize,
+    pages: usize,
+    /// Page 0's slot (Unlock_GetTeammateToEdit 0x825C3CB0: count + counter - pages at counter 0).
+    first: usize,
+    /// This page's slot, and whether it held a saved member when the page came up (lead ruling SI2 11-08).
+    slot: usize,
+    saved: bool,
+    /// state+0x5C: the name FE 46 gave on this page (callback 0x82650398); cleared for the next page (0x8264FCF8).
+    name: Option<String>,
+    /// state+0x80: the row picked; state+0x84: it runs once the portrait is in (0x8264FA44).
+    picked: usize,
+    run: bool,
+    /// state+0x4C: the portrait is drawing (0x82652C38); SetState(10) when it lands.
+    drawing: bool,
+}
+
+/// FE slots 63, 66 and 68 with the keyboard and popups over them.
 pub(crate) struct Manager {
     pub data: Data,
     pub team: Team,
@@ -537,7 +568,22 @@ pub(crate) struct Manager {
     /// ALL_VALID_ALPHANUMERIC_CHARACTERS (keyboard type-0 validation).
     valid: String,
     out: Vec<Out>,
+    /// The Skate 3 story's unlocked teammates while it runs (TeamUi::story): the cards show the boss and those only.
+    pub story: Option<usize>,
+    unlock: Option<Unlock>,
+    /// The teammate pages closed (TeamUi::unlocked).
+    pub unlocked: bool,
+    /// A teammate page's preset pick, `[P+0x2C]->vt[3](0, n-1)` (0x826502B4): uniform in 0..n (tests seed it).
+    pub pick: Box<dyn FnMut(usize) -> usize + Send + Sync>,
 }
+
+/// unlock_teammate's states (SetState) and rows (its AddItem order).
+const SCREEN_UNLOCK_SIGN: f64 = 0.;
+const SCREEN_UNLOCK_NEXT: f64 = 1.;
+const SCREEN_UNLOCK_PHOTO: f64 = 10.;
+const UNLOCK_CUSTOMIZE: usize = 0;
+const UNLOCK_PRESETS: usize = 1;
+const UNLOCK_CONTINUE: usize = 2;
 
 /// The card's options picker (UpdateMenu's mMenuPicker).
 const OPTIONS: &str = "mTeamManagement.mContent.mPlayerCards.mSkaterInfo.mMenuPicker";
@@ -580,6 +626,10 @@ impl Manager {
             },
             valid,
             out: Vec::new(),
+            story: None,
+            unlock: None,
+            unlocked: false,
+            pick: Box::new(crate::skate3_career::speech::xorshift()),
         }
     }
     /// The photo job key of one of this manager's images.
@@ -597,9 +647,9 @@ impl Manager {
     }
     /// The natives' view of the team (before a screen loads and after anything changes).
     fn sync(&mut self) {
-        let logos = self.logos();
+        let (logos, members) = (self.logos(), self.members());
         let n = &mut self.natives;
-        n.count = self.team.count();
+        n.count = members;
         n.team_name = self.team.name.clone();
         n.names = (0..n.count).map(|k| self.team.member_name(k).to_owned()).collect();
         n.logo = logos.iter().find(|l| l.key == self.team.logo).map_or_else(|| "missingtexture".into(), |l| l.texture.clone());
@@ -610,8 +660,18 @@ impl Manager {
             (t.count, t.team_name, t.names, t.logo, t.logos) = (n.count, n.team_name.clone(), n.names.clone(), n.logo.clone(), n.logos.clone());
             (t.selected, t.mode) = (n.selected, n.mode);
         }
+        if let Some(unlock) = self.unlock.as_mut() {
+            let t = &mut unlock.screen.bindings.team;
+            (t.count, t.team_name, t.names, t.logo, t.logos) = (n.count, n.team_name.clone(), n.names.clone(), n.logo.clone(), n.logos.clone());
+            t.unlock = unlock.slot;
+        }
+    }
+    /// The members the cards show: the story's unlocked ones while it runs ([`Team::shown`]), else all.
+    fn members(&self) -> usize {
+        self.team.shown(self.story)
     }
     fn set_state(&mut self, state: f64) -> Result<(), String> {
+        let members = self.members();
         let Some(screen) = self.screen.as_mut() else { return Ok(()) };
         screen.set_state(state)?;
         // Select Skater (the engine's: retail's player is always the boss) on a card the player does not skate as: a
@@ -620,7 +680,7 @@ impl Manager {
         let selected = self.natives.selected;
         if [SCREEN_TEAMMATES, SCREEN_TEAMMATE_INFO].contains(&state)
             && self.natives.mode == 0
-            && selected < self.team.count()
+            && selected < members
             && selected != self.team.active
         {
             screen.call_clip(OPTIONS, "AddItem", vec![Value::Text(SELECT_SKATER.into())])?;
@@ -630,7 +690,8 @@ impl Manager {
         Ok(())
     }
     fn drain_sounds(&mut self) {
-        for screen in self.screen.iter_mut().chain(self.import.as_mut().map(|i| &mut i.screen)) {
+        let unlock = self.unlock.as_mut().map(|u| &mut u.screen);
+        for screen in self.screen.iter_mut().chain(self.import.as_mut().map(|i| &mut i.screen)).chain(unlock) {
             self.out.extend(screen.take_sounds().into_iter().map(Out::Sound));
         }
     }
@@ -658,7 +719,7 @@ impl Manager {
         self.exit = false;
         self.natives.mode = mode;
         if mode != 2 {
-            for k in 0..self.team.count() {
+            for k in 0..self.members() {
                 self.queue_photo(k);
             }
         }
@@ -680,6 +741,12 @@ impl Manager {
     }
     /// Back from the CAS (Edit Skater): slot 63 enters again.
     pub(crate) fn reenter(&mut self) -> Result<(), String> {
+        // A teammate page's Customize or Presets: back on the page (vt[26] -> 0x82650170(state, 0)), its slot wearing
+        // the edited or imported look.
+        if self.unlock.is_some() {
+            self.away = false;
+            return self.show_page();
+        }
         self.enter(0)
     }
     fn queue_photo(&mut self, member: usize) {
@@ -695,13 +762,21 @@ impl Manager {
         if self.again.remove(&member) {
             self.queue_photo(member);
         }
-        let Some(texture) = texture else { return };
+        let Some(texture) = texture else {
+            self.portrait_in(member);
+            return;
+        };
         // Each look has its own cache file, so the canvas (which caches textures by path) shows a changed look's.
         self.natives.images.insert(photo_name(member), texture.clone());
         if let Some(screen) = self.screen.as_mut() {
             let movie = &mut screen.bindings.movie;
-            screen.bindings.team.set_image(movie, &photo_name(member), texture);
+            screen.bindings.team.set_image(movie, &photo_name(member), texture.clone());
         }
+        if let Some(unlock) = self.unlock.as_mut() {
+            let movie = &mut unlock.screen.bindings.movie;
+            unlock.screen.bindings.team.set_image(movie, &photo_name(member), texture);
+        }
+        self.portrait_in(member);
     }
     /// An Import Skater preview is rendered.
     pub(crate) fn preview_ready(&mut self, key: &str, texture: Option<Texture>) -> Result<(), String> {
@@ -727,7 +802,7 @@ impl Manager {
         self.queue_photo(member);
     }
     pub(crate) fn is_open(&self) -> bool {
-        self.screen.is_some() || self.import.is_some() || self.away
+        self.screen.is_some() || self.import.is_some() || self.unlock.is_some() || self.away
     }
 
     fn open_popup(&mut self, popup: Popup) -> Result<(), String> {
@@ -740,12 +815,20 @@ impl Manager {
         self.sound("core_popup");
         Ok(())
     }
+    /// FE 46 (0x826397D8) through text_entry::Request, the one place every keyboard opens (Q-KEYBOARD).
     fn open_keyboard(&mut self, purpose: Naming) {
-        let (header, default) = match purpose {
+        let (title, default) = match purpose {
             Naming::Team => ("ID_TEAM_MANAGEMENT_ENTER_NEW_TEAM_NAME", self.team.name.clone()),
             Naming::Member(k) => ("ID_TEAM_MANAGEMENT_ENTER_NEW_TEAMMATE_NAME", self.team.member_name(k).to_owned()),
+            // 0x8264FBB4..0x8264FC30: no default (0x820627D6 is ""), 0x10 characters. Lead ruling SI2 11-08: a saved
+            // member's page shows its name, so its keyboard opens on it.
+            Naming::Unlock => {
+                let saved = self.unlock.as_ref().filter(|u| u.saved).map(|u| self.team.member_name(u.slot).to_owned());
+                ("ID_TEAM_MANAGEMENT_ENTER_NEW_TEAMMATE_NAME", saved.unwrap_or_default())
+            }
         };
-        self.keyboard = Some(Keyboard { entry: TextEntry::new(&default, crate::boot_flow::TEAM_NAME_MAX), header: self.data.text(header), purpose });
+        let request = crate::text_entry::Request { title: title.to_owned(), default, limit: crate::boot_flow::TEAM_NAME_MAX };
+        self.keyboard = Some(Keyboard { entry: request.open(), request, purpose });
     }
     /// Text typed on the PC keyboard while the on-screen keyboard is open.
     pub(crate) fn type_text(&mut self, text: &str) {
@@ -794,6 +877,9 @@ impl Manager {
         if self.import.is_some() {
             return self.import_input(key);
         }
+        if self.unlock.is_some() {
+            return self.unlock_input(key);
+        }
         if self.screen.is_none() {
             return Ok(());
         }
@@ -834,7 +920,7 @@ impl Manager {
         self.drain_sounds();
         // OnMenuHilight 0x82651e50 (menu 0, the cards): wrapped into the unlocked cards, then SetState 11.
         if let Some((0, index)) = hilight {
-            let count = self.team.count() as i64;
+            let count = self.members() as i64;
             self.natives.selected = index.rem_euclid(count.max(1)) as usize;
             self.sync();
             self.set_state(SCREEN_TEAMMATE_INFO)?;
@@ -862,7 +948,7 @@ impl Manager {
             return Ok(());
         }
         self.dirty = true;
-        for k in 0..self.team.count() {
+        for k in 0..self.members() {
             self.queue_photo(k);
         }
         self.set_state(SCREEN_TEAM_LOGO)
@@ -911,6 +997,7 @@ impl Manager {
                 self.sync();
                 self.set_state(SCREEN_TEAMMATE_INFO)?;
             }
+            Naming::Unlock => self.unlock_named(text)?,
         }
         Ok(())
     }
@@ -948,6 +1035,10 @@ impl Manager {
         if let Some(import) = self.import.as_mut() {
             import.screen.advance()?;
         }
+        if let Some(unlock) = self.unlock.as_mut().filter(|_| !self.away) {
+            unlock.screen.advance()?;
+        }
+        self.unlock_update()?;
         if let Some((_, popup)) = self.popup.as_mut() {
             popup.advance()?;
         }
@@ -1180,6 +1271,141 @@ impl Manager {
         self.show_preview(true)
     }
 
+    // -- The teammate pages (FE 66, screen 112) --
+
+    /// FE 66's enter (0x8264F5D8): the counter from -1 to 0, screen 112 loaded, then vt[26] (0x82650170(state, 0)).
+    /// `json`: unlock_teammate's manifest; `screens`: its export's folder; `boot`: the boot data's folder (the logos'
+    /// and thumbnails' textures are relative to it); `first`: page 0's slot; `pages`: one a new teammate.
+    pub(crate) fn open_unlock(&mut self, json: &Json, screens: PathBuf, boot: &std::path::Path, first: usize, pages: usize) -> Result<(), String> {
+        let mut screen = Screen::load(json, 0., &self.team.boss, Vec::new())?;
+        // The team's images, absolute: the page draws its own textures from the career export's folder.
+        screen.bindings.team.images = (self.natives.images.iter())
+            .map(|(name, t)| (name.clone(), Texture { rgba: boot.join(&t.rgba).to_string_lossy().into_owned(), ..t.clone() }))
+            .collect();
+        (self.exit, self.away, self.unlocked) = (false, false, false);
+        let unlock = Unlock { screen, root: screens, counter: 0, pages: pages.max(1), first, slot: first, saved: false, name: None, picked: 0, run: false, drawing: false };
+        self.unlock = Some(unlock);
+        self.begin_page()?;
+        self.show_page()
+    }
+    /// A page's slot gets its member (0x82650170's two branches): the one it holds, saved before (lead ruling SI2
+    /// 11-08: shown instead of a preset), or a new member wearing a uniform random preset of list 5 (Preset Skaters,
+    /// `[P+0x2C]->vt[3](0, n-1)`), saved at once. The preset's own name stands until the name entry (INFERRED: the
+    /// slot's name before the commit at 0x8264F96C is not traced).
+    fn begin_page(&mut self) -> Result<(), String> {
+        let Some(unlock) = self.unlock.as_ref() else { return Ok(()) };
+        // The next free slot when the saved team has fewer members than the story counted (a team.json made anew).
+        let slot = (unlock.first + unlock.counter).min(self.team.count()).min(MEMBERS - 1);
+        let saved = slot < self.team.count();
+        if !saved {
+            let presets = &self.data.team.presets;
+            let Some(last) = presets.len().checked_sub(1) else { return Err("no Preset Skaters (list 5)".into()) };
+            let preset = presets[(self.pick)(presets.len()).min(last)].clone();
+            crate::team_data::write_look(&self.settings, slot, &preset.profile).map_err(|e| format!("teammate {slot}'s look: {e}"))?;
+            let name = self.data.text(&preset.name);
+            self.team.add_member(&name);
+            self.save();
+        }
+        let unlock = self.unlock.as_mut().unwrap();
+        (unlock.slot, unlock.saved, unlock.name, unlock.run) = (slot, saved, None, false);
+        Ok(())
+    }
+    /// 0x82650170: SetState(0) (FillInfoSignTeamMember: the slot's title and text, the team's logo), then the slot's
+    /// portrait (state+0x4C 1..5): SetState(10) once it is in ([`Self::portrait_in`]). The photo is the look's, so a
+    /// drawn one comes back from the cache at once.
+    fn show_page(&mut self) -> Result<(), String> {
+        self.sync();
+        let Some(unlock) = self.unlock.as_mut() else { return Ok(()) };
+        unlock.screen.set_state(SCREEN_UNLOCK_SIGN)?;
+        unlock.drawing = true;
+        let slot = unlock.slot;
+        self.drain_sounds();
+        self.queue_photo(slot);
+        Ok(())
+    }
+    /// The page's portrait is in (state+0x4C back to 0): Sate_UpdateProfilePhoto (SetState 10) loads it.
+    fn portrait_in(&mut self, member: usize) {
+        let Some(unlock) = self.unlock.as_mut().filter(|u| u.drawing && u.slot == member) else { return };
+        unlock.drawing = false;
+        if let Err(error) = unlock.screen.set_state(SCREEN_UNLOCK_PHOTO) {
+            bevy::log::error!("Teammate page: {error}");
+        }
+        self.drain_sounds();
+    }
+    /// Keys on a teammate page: the movie's UpdateInput takes Up, Down and A (AptNext); FE 66 has no back. A row's A
+    /// (OnMenuSelect 0x8264FB90): the name first (FE 46) while this page has none, else the row runs.
+    fn unlock_input(&mut self, key: Key) -> Result<(), String> {
+        let Some(unlock) = self.unlock.as_mut().filter(|u| !u.run) else { return Ok(()) };
+        let Some(apt) = key.apt().filter(|_| matches!(key, Key::Up | Key::Down | Key::A)) else { return Ok(()) };
+        let picked = unlock.screen.input_pad(apt)?;
+        self.drain_sounds();
+        let Some(row) = picked else { return Ok(()) };
+        let unlock = self.unlock.as_mut().unwrap();
+        unlock.picked = row;
+        // 0x8264FBA4: an empty name buffer asks for the name; one entered (even empty, then asked again) runs the row.
+        if unlock.name.as_deref().is_none_or(str::is_empty) {
+            self.open_keyboard(Naming::Unlock);
+        } else {
+            unlock.run = true;
+        }
+        Ok(())
+    }
+    /// FE 46's text (callback 0x82650398, then the update's commit 0x8264F96C): the name goes to the slot (its strcmp:
+    /// an unchanged one writes nothing), Continue draws the portrait again (0x82650170(state, 1)), and the row runs.
+    fn unlock_named(&mut self, text: &str) -> Result<(), String> {
+        let Some(unlock) = self.unlock.as_mut() else { return Ok(()) };
+        (unlock.name, unlock.run) = (Some(text.to_owned()), true);
+        let (slot, picked) = (unlock.slot, unlock.picked);
+        if text != self.team.member_name(slot) {
+            self.team.set_member_name(slot, text);
+            self.dirty = true;
+        }
+        if picked == UNLOCK_CONTINUE {
+            self.show_page()?;
+        }
+        Ok(())
+    }
+    /// The update's row dispatch (0x8264FA44..0x8264FB18), once the portrait is in: Customize (FE 15, the CAS on the
+    /// slot: 0x8264FC70), Presets (FE 68, Import Skater in mode 1 for the slot: 0x8264FA84..0x8264FAE0), Continue
+    /// (0x8264FCF8).
+    fn unlock_update(&mut self) -> Result<(), String> {
+        let ready = |u: &&mut Unlock| u.run && !u.drawing;
+        let Some(unlock) = self.unlock.as_mut().filter(ready) else { return Ok(()) };
+        if self.keyboard.is_some() || self.popup.is_some() {
+            return Ok(());
+        }
+        unlock.run = false;
+        let (slot, picked) = (unlock.slot, unlock.picked);
+        match picked {
+            UNLOCK_CUSTOMIZE => {
+                self.away = true;
+                self.out.push(Out::EditSkater(slot));
+                Ok(())
+            }
+            UNLOCK_PRESETS => self.start_import(slot, 1),
+            _ => self.unlock_next(),
+        }
+    }
+    /// 0x8264FCF8: the next page (SetState 1, State_SetUpScreenForNextTeammate, then 0x82650170), or after the last the
+    /// pop (the reward chain goes on: 0x827CD298), the team saved as it stands.
+    fn unlock_next(&mut self) -> Result<(), String> {
+        let Some(unlock) = self.unlock.as_mut() else { return Ok(()) };
+        unlock.counter += 1;
+        unlock.name = None;
+        if unlock.counter >= unlock.pages {
+            self.unlock = None;
+            if std::mem::take(&mut self.dirty) {
+                self.save();
+            }
+            self.unlocked = true;
+            self.out.push(Out::Closed);
+            return Ok(());
+        }
+        unlock.screen.set_state(SCREEN_UNLOCK_NEXT)?;
+        self.begin_page()?;
+        self.show_page()
+    }
+
     /// The frame bottom to top: the screen, the keyboard, the popup.
     pub(crate) fn draws(&self, font: Option<&crate::apt_text::Font>) -> Vec<Draw> {
         let mut out = Vec::new();
@@ -1189,9 +1415,13 @@ impl Manager {
         let screen = self.import.as_ref().map(|i| &i.screen).or(self.screen.as_ref());
         if let Some(Ok(draws)) = screen.map(Screen::draws) {
             out.extend(draws);
+        } else if let Some(Ok(mut draws)) = self.unlock.as_ref().map(|u| u.screen.draws()) {
+            // The career export's movie: its textures are under its own folder (the team's images come absolute).
+            crate::apt_screen::rooted(&mut draws, &self.unlock.as_ref().unwrap().root);
+            out.extend(draws);
         }
         if let (Some(keyboard), Some(font)) = (self.keyboard.as_ref(), font) {
-            out.extend(crate::boot::keyboard_panel(font, &keyboard.entry, &keyboard.header, &self.data.team_management["buttons"]));
+            out.extend(keyboard.request.draws(&keyboard.entry, font, |id| self.data.text(id), &self.data.team_management["buttons"]));
         }
         if let Some((_, popup)) = &self.popup {
             if let Ok(draws) = crate::apt_scene::draw(&popup.bindings.movie, &popup.vm, &popup.bindings.shapes) {
@@ -1227,6 +1457,19 @@ pub(crate) struct TeamUi {
     editing: bool,
     /// The player's look is back: its selections, and since when (the skater wears it a frame or two later).
     restored: Option<(Json, std::time::Instant)>,
+    /// The Skate 3 story's unlocked teammates while it runs (skate3_career::teammates sets it each frame; None outside
+    /// it): Edit Skaters shows the boss and these only (lead ruling SI2 11-08).
+    pub story: Option<usize>,
+    /// The reward chain's teammate pages to open (skate3_career::teammates), and that they closed.
+    pub unlock: Option<UnlockPages>,
+    pub unlocked: bool,
+}
+/// The teammate pages (FE 66) the career asks for: page 0's slot, how many, and the career export's screens folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnlockPages {
+    pub first: usize,
+    pub pages: usize,
+    pub screens: PathBuf,
 }
 impl TeamUi {
     /// Whether the online look must not be sent now (decision L2: only the player's skater is published, the boss or
@@ -1257,6 +1500,21 @@ impl Swap {
         let worn = models.active.clone();
         models.wear(None);
         worn
+    }
+    /// Free Play's list (story mode Task 36): member `k`'s look on the player's skater, on the stock model, nothing
+    /// saved; [`Swap::restore`] puts the player's profile and `model` back.
+    pub(crate) fn member(
+        k: usize,
+        settings: &std::path::Path,
+        customiser: &mut crate::customiser::Customiser,
+        models: &mut crate::custom_models::CustomModels,
+        parts: &crate::customiser_parts::Parts,
+        model: Option<String>,
+    ) -> Self {
+        models.wear(None);
+        let look = member_profile(settings, k, parts);
+        let (path, look) = customiser.swap_profile(crate::team_data::look_path(settings, k), look);
+        Self { path, look, model }
     }
     /// The CAS closed: the player's profile and character come back.
     pub(crate) fn restore(self, customiser: &mut crate::customiser::Customiser, models: &mut crate::custom_models::CustomModels) {
@@ -1310,11 +1568,12 @@ fn places(config: &crate::config::Config) -> (PathBuf, PathBuf) {
     (settings, root)
 }
 
-/// The team as saved (migrated from an older career on first use), with the game data's defaults.
-pub(crate) fn load_team(data: &Data, settings: &std::path::Path) -> Team {
+/// The team as saved (migrated from an older career on first use), with the game data's defaults; `alone`: a new team
+/// in the Skate 3 story starts with the boss alone (lead ruling SI2 11-08).
+pub(crate) fn load_team(data: &Data, settings: &std::path::Path, alone: bool) -> Team {
     let (team_name, logo, teammates) = data.defaults();
     let boss = data.text("ID_DEFAULT_PLAYER_NAME");
-    let defaults = crate::team_data::Defaults { team_name: &team_name, boss: &boss, logo: &logo, teammates };
+    let defaults = crate::team_data::Defaults { team_name: &team_name, boss: &boss, logo: &logo, teammates, alone };
     Team::load(settings, &defaults)
 }
 
@@ -1481,7 +1740,8 @@ fn interact(
 ) {
     use bevy::prelude::*;
     ui.closed_this_frame = false;
-    if std::mem::take(&mut ui.request) {
+    let pages = ui.unlock.take();
+    if std::mem::take(&mut ui.request) || pages.is_some() {
         let (settings, root) = places(&config);
         if screens.0.is_none() {
             let data = match Data::load(&root) {
@@ -1489,10 +1749,15 @@ fn interact(
                 Err(error) => {
                     error!("Edit Skaters unavailable ({error}); prepare it with the launcher's boot stage");
                     ui.closed_this_frame = true;
+                    // The career is never left waiting on pages that cannot show.
+                    ui.unlocked |= pages.is_some();
                     return;
                 }
             };
-            let Ok(output) = outputs.single() else { return };
+            let Ok(output) = outputs.single() else {
+                ui.unlock = pages;
+                return;
+            };
             let canvas = crate::apt_canvas::Canvas::new(&mut commands, &mut images, &mut composites, &window, root.clone(), LAYER, -20);
             commands.spawn((
                 MaterialNode(canvas.composite.clone()),
@@ -1506,15 +1771,30 @@ fn interact(
             let font = crate::apt_text::TextAssets::load(&data.team_management)
                 .ok()
                 .and_then(|t| t.font_named("Futura Std Medium").and_then(|id| t.fonts.get(&id).cloned()));
-            let team = load_team(&data, &settings);
+            let team = load_team(&data, &settings, ui.story.is_some());
             let manager = Manager::new(data, team, settings.clone(), friends.0.clone());
             screens.0 = Some(Host { manager, canvas, root, font, accumulated: 0., swapped: None });
         }
         let host = screens.0.as_mut().unwrap();
-        host.manager.team = load_team(&host.manager.data, &settings);
-        if let Err(error) = host.manager.open() {
+        host.manager.team = load_team(&host.manager.data, &settings, ui.story.is_some());
+        host.manager.story = ui.story;
+        let opened = match &pages {
+            // The reward chain's teammate pages (FE 66), on this host: they share its team, photos, keyboard, CAS and
+            // Import Skater.
+            Some(p) => {
+                let path = p.screens.join("runtime/unlock_teammate.json");
+                let json = std::fs::read(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+                    .and_then(|b| serde_json::from_slice::<Json>(&b).map_err(|e| format!("{}: {e}", path.display())));
+                json.and_then(|json| host.manager.open_unlock(&json, p.screens.clone(), &host.root, p.first, p.pages))
+            }
+            None => host.manager.open(),
+        };
+        if let Err(error) = opened {
             error!("Edit Skaters: {error}");
             ui.closed_this_frame = true;
+            ui.unlocked |= pages.is_some();
+            host.manager.unlock = None;
             return;
         }
     }
@@ -1632,6 +1912,7 @@ fn render(
             Served::Done => {}
         }
     }
+    ui.unlocked |= std::mem::take(&mut host.manager.unlocked);
     // The CAS closed: the boss's profile comes back and slot 63 enters again. (After the outs: the frame that opens
     // the CAS has served its EditSkater by now, so `open` is already set.)
     if host.manager.away && !customiser.open {
@@ -1899,7 +2180,7 @@ pub(crate) mod tests {
         let root = root()?;
         let data = Data::load(&root).unwrap();
         let settings = dir(name);
-        let team = load_team(&data, &settings);
+        let team = load_team(&data, &settings, false);
         Some((Manager::new(data, team, settings.clone(), friends), root, settings))
     }
     /// Every preview asked for, drawn (a background art stands in); returns their keys and members.
@@ -1988,6 +2269,174 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(settings);
     }
 
+    /// unlock_teammate's manifest from the career export (SKATE3_CAREER_DIR) and its screens folder, else None.
+    fn unlock_movie() -> Option<(Json, PathBuf)> {
+        let screens = PathBuf::from(std::env::var_os("SKATE3_CAREER_DIR")?).join("screens");
+        let json = serde_json::from_slice(&std::fs::read(screens.join("runtime/unlock_teammate.json")).ok()?).ok()?;
+        Some((json, screens))
+    }
+    /// The page's portrait stand-in for the renders: a background art, absolute (the page draws under the career
+    /// export's folder; the engine draws the real photo).
+    fn fake_portraits(m: &mut Manager, root: &std::path::Path) {
+        for out in m.take() {
+            if let Out::Photo(k) = out {
+                let art = m.data.team.thumbnails.get(&format!("team_profile_background_{}", k.min(4))).cloned();
+                m.photo_ready(k, art.map(|t| Texture { rgba: root.join(&t.rgba).to_string_lossy().into_owned(), ..t }));
+            }
+        }
+    }
+    fn page_texts(m: &Manager) -> Vec<String> {
+        texts(&m.unlock.as_ref().expect("a teammate page is up").screen)
+    }
+
+    /// SI2 (lead ruling 11-08): each Teammates page adds exactly one member. A new story team is the boss alone; page
+    /// 1 gives slot 1 a uniform random preset of list 5 (seeded), draws its portrait, asks the name first (FE 46: no
+    /// default, 16 characters) whichever row is picked, then runs it: Presets opens Import Skater for the slot in mode
+    /// 1, and Continue closes the last page. The next chain's page adds slot 2 the same way.
+    /// Shots: si2-page, si2-name, si2-presets (SKATE_BOOT_OUT).
+    #[test]
+    fn each_teammates_step_adds_exactly_one_member() {
+        let (Some((json, screens)), Some(root)) = (unlock_movie(), root()) else { return };
+        let data = Data::load(&root).unwrap();
+        let settings = dir("unlock-new");
+        let team = load_team(&data, &settings, true);
+        assert_eq!(team.count(), 1, "a new story team is the boss alone");
+        let mut m = Manager::new(data, team, settings.clone(), std::sync::Arc::new(std::sync::Mutex::new(friends())));
+        m.pick = Box::new(|n| 6 % n);
+        m.story = Some(1);
+        m.open_unlock(&json, screens.clone(), &root, 1, 1).unwrap();
+        assert_eq!((m.team.count(), m.team.member_name(1)), (2, "Skater 07"), "page 1 adds one member: preset 07, its name for now");
+        assert_eq!(crate::team_data::read_look(&settings, 1).as_ref(), Some(&m.data.team.presets[6].profile), "wearing preset 07");
+        assert_eq!(Team::load(&settings, &crate::team_data::tests::defaults()).count(), 2, "saved at once");
+        fake_portraits(&mut m, &root);
+        frames(&mut m, 100);
+        let shown = page_texts(&m);
+        for want in ["New Teammate!", "It's time to sign your first teammate", "Customize Teammate", "Preset Skaters", "Continue"] {
+            assert!(shown.iter().any(|t| t.contains(want)), "{want} missing from {shown:?}");
+        }
+        snap(&m, &root, "si2-page");
+        // Presets (row 1): the name comes first.
+        m.input(Key::Down).unwrap();
+        m.input(Key::A).unwrap();
+        let keyboard = m.keyboard.as_ref().expect("the name comes first");
+        let request = (keyboard.request.title.as_str(), keyboard.entry.text.as_str(), keyboard.entry.max);
+        assert_eq!(request, ("ID_TEAM_MANAGEMENT_ENTER_NEW_TEAMMATE_NAME", "", 16));
+        snap(&m, &root, "si2-name");
+        m.keyboard.as_mut().unwrap().entry.text = "Reda".into();
+        m.input(Key::Start).unwrap();
+        frames(&mut m, 1);
+        assert_eq!(m.team.member_name(1), "Reda");
+        let import = m.import.as_ref().expect("Presets opens Import Skater");
+        assert_eq!((import.member, import.mode), (1, 1), "FE 68 for slot 1, mode 1 (a new teammate)");
+        fake_previews(&mut m);
+        frames(&mut m, 60);
+        snap(&m, &root, "si2-presets");
+        m.input(Key::B).unwrap();
+        assert!(m.import.is_none() && m.unlock.is_some(), "B on Import Skater is back on the page");
+        fake_portraits(&mut m, &root);
+        frames(&mut m, 2);
+        // Continue (row 2, the page back on row 0): the page has its name, so no keyboard; the last page closes.
+        m.input(Key::Down).unwrap();
+        m.input(Key::Down).unwrap();
+        m.input(Key::A).unwrap();
+        assert!(m.keyboard.is_none(), "the name was entered on this page");
+        frames(&mut m, 1);
+        assert!(m.unlocked && m.unlock.is_none() && m.take().contains(&Out::Closed), "the last page closes");
+        let saved = Team::load(&settings, &crate::team_data::tests::defaults());
+        assert_eq!((saved.count(), saved.member_name(1)), (2, "Reda"), "saved: the boss and Reda");
+        // The next chain's page: slot 2, one more.
+        m.story = Some(2);
+        m.pick = Box::new(|n| 2 % n);
+        m.open_unlock(&json, screens, &root, 2, 1).unwrap();
+        assert_eq!((m.team.count(), m.team.member_name(2)), (3, "Skater 03"));
+        fake_portraits(&mut m, &root);
+        assert!(page_texts(&m).iter().any(|t| t.contains("You have another roster spot open")), "slot 2's text");
+        let _ = std::fs::remove_dir_all(settings);
+    }
+
+    /// SI2 portrait (lead 11-09): what draws a new teammate's portrait in the game. The page asks for Out::Photo(slot)
+    /// (0x82650170 before SetState 10); serve() makes it card_job: the slot's saved look (the preset 0x82650170 wrote)
+    /// in team_profile_0k over its background, which team_photo's PhotoPlugin draws offscreen (a camera into an Image
+    /// target, read back into the photo cache); collect_photos hands it to photo_ready, whose SetState(10)
+    /// (UpdateNewTeammateProfilePhoto) loads GetTeamData()[3 + slot] = photo_name(slot) into mContent.mImage. Here the
+    /// engine draws the very job the page asks for, on the GPU (SKATE3_ASSET_ROOT, SKATE_BOOT_ROOT, SKATE3_CAREER_DIR).
+    /// Shot si2-page-portrait.png (SKATE_BOOT_OUT).
+    #[test]
+    #[ignore = "GPU: draws the portrait offscreen (SKATE3_ASSET_ROOT, SKATE_BOOT_ROOT, SKATE3_CAREER_DIR)"]
+    fn the_teammate_pages_portrait_is_the_engines_photo_of_its_look() {
+        let (Some((json, screens)), Some(root)) = (unlock_movie(), root()) else { return };
+        let assets = PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("SKATE3_ASSET_ROOT"));
+        let data = Data::load(&root).unwrap();
+        let settings = dir("unlock-portrait");
+        let team = load_team(&data, &settings, true);
+        let mut m = Manager::new(data, team, settings.clone(), std::sync::Arc::new(std::sync::Mutex::new(friends())));
+        m.pick = Box::new(|n| 6 % n);
+        m.story = Some(1);
+        m.open_unlock(&json, screens, &root, 1, 1).unwrap();
+        assert!(m.take().contains(&Out::Photo(1)), "the page asks for slot 1's portrait");
+        let parts = crate::team_photo::test_parts(&assets);
+        let look = crate::team_data::read_look(&settings, 1).expect("slot 1's look, saved by the page");
+        let job = card_job(&m.data.team, &root, &settings, 1, look, &parts, m.job_key(&photo_name(1))).expect("its card job");
+        m.photo_keys.insert(job.key.clone(), Some(1));
+        let mut app = crate::team_photo::gpu_app(&assets, parts);
+        let finished = crate::team_photo::draw_for_tests(&mut app, std::slice::from_ref(&job));
+        let (file, [w, h]) = finished.iter().find(|d| d.key == job.key).and_then(|d| d.file.clone()).expect("the portrait is drawn");
+        let mut photos = crate::team_photo::Photos::default();
+        photos.finished = finished;
+        collect_photos(&mut m, &mut photos);
+        assert_eq!(m.image(&photo_name(1)).map(|t| t.rgba.clone()), Some(file.to_string_lossy().into_owned()), "the page's image is the photo");
+        // The skater: pixels the photo changed from its background art.
+        let photo = std::fs::read(&file).unwrap();
+        let (art, _) = job.background.clone().expect("team_profile_01 has a background");
+        let art = std::fs::read(art).unwrap();
+        let changed = photo.chunks(4).zip(art.chunks(4)).filter(|(p, a)| p.iter().zip(a.iter()).take(3).any(|(x, y)| x.abs_diff(*y) > 40)).count();
+        assert!((w, h) == (128, 256) && changed > 2_000, "a {w} x {h} photo with the skater ({changed} px)");
+        frames(&mut m, 100);
+        snap(&m, &root, "si2-page-portrait");
+        let _ = std::fs::remove_dir_all(settings);
+    }
+
+    /// SI2 (lead ruling 11-08): a saved team of five keeps all four teammates saved; in the story Edit Skaters shows
+    /// only the unlocked ones, and a page whose slot holds a saved member presents it (its portrait; its name in the
+    /// keyboard) instead of a preset, with the same three rows: Customize opens the CAS on it and comes back to the page.
+    #[test]
+    fn a_saved_member_stays_saved_and_its_unlock_presents_it() {
+        let (Some((json, screens)), Some((mut m, root, settings))) = (unlock_movie(), manager("unlock-saved")) else { return };
+        let before = m.team.clone();
+        assert_eq!(before.count(), 5);
+        m.story = Some(1);
+        m.open().unwrap();
+        assert_eq!(m.natives.count, 2, "the story's Edit Skaters: the boss and teammate 1");
+        m.input(Key::Left).unwrap();
+        assert_eq!(m.natives.selected, 1, "the hilight wraps within the shown cards");
+        m.input(Key::B).unwrap();
+        frames(&mut m, 1);
+        m.take();
+        m.story = Some(2);
+        m.pick = Box::new(|_| panic!("a saved member's page picks no preset"));
+        m.open_unlock(&json, screens, &root, 2, 1).unwrap();
+        assert_eq!(m.team, before, "nothing added or renamed");
+        assert!(m.take().contains(&Out::Photo(2)), "the saved member's portrait");
+        m.photo_ready(2, None);
+        m.input(Key::A).unwrap();
+        assert_eq!(m.keyboard.as_ref().map(|k| k.entry.text.as_str()), Some("Skater 02"), "its name in the keyboard");
+        m.input(Key::Start).unwrap();
+        frames(&mut m, 1);
+        assert!(m.away && m.take().contains(&Out::EditSkater(2)), "Customize: the CAS on slot 2");
+        m.reenter().unwrap();
+        assert!(m.unlock.is_some() && m.take().contains(&Out::Photo(2)), "back on the page, its portrait redrawn");
+        m.photo_ready(2, None);
+        m.input(Key::Down).unwrap();
+        m.input(Key::Down).unwrap();
+        m.input(Key::A).unwrap();
+        frames(&mut m, 1);
+        assert!(m.unlocked, "Continue closes the page");
+        let saved = Team::load(&settings, &crate::team_data::tests::defaults());
+        assert_eq!(saved, before, "all four teammates saved as they were");
+        assert_eq!(saved.shown(Some(2)), 3);
+        let _ = std::fs::remove_dir_all(settings);
+    }
+
     /// Slot 63 from the crossbar: cards, hilight wrap, options, rename, the logo grid, B without popup 303 and the save.
     #[test]
     fn edit_skaters_runs_as_retail() {
@@ -2025,7 +2474,7 @@ pub(crate) mod tests {
         m.input(Key::Down).unwrap();
         m.input(Key::A).unwrap();
         let keyboard = m.keyboard.as_ref().expect("Change Name opens the keyboard");
-        assert_eq!((keyboard.entry.text.as_str(), keyboard.header.as_str()), ("Skater 01", "Enter Skater's Name"));
+        assert_eq!((keyboard.entry.text.as_str(), m.data.text(&keyboard.request.title).as_str()), ("Skater 01", "Enter Skater's Name"));
         snap(&m, &root, "team-2-change-name-keyboard");
         m.keyboard.as_mut().unwrap().entry.text = "Kid".into();
         m.input(Key::Start).unwrap();

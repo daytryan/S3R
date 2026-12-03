@@ -40,11 +40,9 @@ fn update(
         });
     let existing: BTreeSet<_> = pending.iter().map(|v| v.0).collect();
     let mut targets = BTreeMap::new();
-    for (&id, car) in &vehicles.simulation.vehicles {
+    for id in sounding(&vehicles, |peer| crate::player_list::quiet(peer) || crate::player_list::ghost(peer)) {
+        let car = &vehicles.simulation.vehicles[&id];
         let a = &car.definition.engine_audio;
-        if !a.enabled || !super::network::occupied(&vehicles, id) {
-            continue;
-        }
         let Some((p, _)) = vehicles.simulation.pose(id) else {
             continue;
         };
@@ -117,5 +115,47 @@ fn update(
             commands.entity(entity).despawn();
             state.mix.remove(&voice.0);
         }
+    }
+}
+/// The cars whose engines may be heard: occupied, with engine audio.
+fn sounding(vehicles: &super::Vehicles, silent: impl Fn(u64) -> bool) -> Vec<u64> {
+    let mut heard = BTreeSet::new();
+    // Audit 11-24: another player's cars ignored Mute and Block, and one player sounded 8 "occupied" cars at once; a
+    // player sits in one. A remote car's owner is "@<actor>:<mod>".
+    vehicles
+        .owned
+        .iter()
+        .filter(|(_, i)| {
+            let car = vehicles.simulation.vehicles.get(&i.id);
+            car.is_some_and(|c| c.definition.engine_audio.enabled) && super::network::occupied(vehicles, i.id)
+        })
+        .filter(|((owner, _), _)| {
+            let Some(peer) = owner.strip_prefix('@') else { return true };
+            let peer = peer.split_once(':').and_then(|(p, _)| p.parse::<u64>().ok());
+            peer.is_some_and(|p| !silent(p) && heard.insert(p))
+        })
+        .map(|(_, i)| i.id)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Vehicles, network::vehicle_for_test};
+    use super::*;
+
+    /// A muted, hidden or blocked player's cars are silent, and another player sounds one occupied car at most (they
+    /// can only sit in one); our own car and an unmuted player's car still sound.
+    #[test]
+    fn a_muted_players_car_is_silent_and_a_player_sounds_one_car() {
+        let mut v = Vehicles::default();
+        let ours = vehicle_for_test(&mut v, "kart", "kart", true);
+        let a = vehicle_for_test(&mut v, "@7:kart", "a", true);
+        let b = vehicle_for_test(&mut v, "@7:kart", "b", true);
+        let muted = vehicle_for_test(&mut v, "@8:kart", "a", true);
+        let parked = vehicle_for_test(&mut v, "@9:kart", "a", false);
+        let heard = sounding(&v, |peer| peer == 8);
+        assert!(heard.contains(&ours));
+        assert!(!heard.contains(&muted) && !heard.contains(&parked));
+        assert_eq!(heard.iter().filter(|id| [a, b].contains(id)).count(), 1, "{heard:?}");
     }
 }

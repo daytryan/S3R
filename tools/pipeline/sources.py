@@ -1,4 +1,4 @@
-"""The 18 required source items: find them in any folder layout, identify them by what is inside, verify them.
+"""The 16 required source items: find them in any folder layout, identify them by what is inside, verify them.
 
 Discs:    the SHA-256 of default.xex identifies the disc; deep verify checks every disc file's size and SHA-256.
 Packages: STFS header title ID (0x360) and header SHA-1 (0x32C) identify the package; it is then checked for
@@ -27,8 +27,6 @@ ITEMS = [  # (id, Skate Source Files folder, label, kind, STFS title ID)
     ('s2-dlc-filmer', '05', 'Skate 2 Filmer Pack', 'stfs', '4541087F'),
     ('s2-dlc-throwback', '05', 'Throwback Pack', 'stfs', '4541087F'),
     ('s1-disc', '06', 'Skate. (Europe)', 'iso', None),
-    ('mod-newsanvan', '07', 'RPCS3 New San Van mod', 'mod', None),
-    ('mod-skate1map', '08', 'Skate1Map mod', 'mod', None),
 ]
 PREFERRED = {'s3-dlc-sanvan': '8576AE23'}  # canonical San Van Party Pack (copy B) when both copies are present
 

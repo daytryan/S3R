@@ -19,6 +19,7 @@ WORK_ROOT = Path(os.environ.get('SKATE_WORK') or here/'work')        # ponytail:
 TABLES = Path(os.environ.get('SKATE_TABLES') or here)                 # tables re-derived from the player's discs
 sys.path[:0] = [str(repo), str(repo/'tools'), str(repo/'tools/vendor/utt'), str(here)]
 from s2big import Big
+import world_painter as wp
 import vendor.skate3_ui.project as project
 from vendor.skate3_ui.big import BigArchive
 from vendor.skate3_ui.scene_graph import AssetCache, SceneFlattener
@@ -77,14 +78,12 @@ MAPLOCS = (('subway', 'mini_icon_trainstation'), ('megapark', 'mini_icon_megapar
 # hud_minimap's mDistrictArray: the key GetMiniMapDistrict returns -> its label (english.big).
 DISTRICTS = (('financial', 'ID_DISTRICT_FINANCIAL'), ('suburbs', 'ID_DISTRICT_SUBURBS'), ('oldTown', 'ID_DISTRICT_OLDTOWN'),
              ('urbanres', 'ID_DISTRICT_URBAN'), ('industry', 'ID_DISTRICT_INDUSTRY'), ('outskirts', 'ID_DISTRICT_OUTSKIRTS'))
-# GetMiniMapDistrict (0x82456840) reads an index the exe latches at world entry (0x824642a4) from a zone query
-# (0x82323b18 -> 0x8285a058); its zone hashes map only to suburbs/urbanres/financial/oldTown/industry (zones 5 and 6
-# and 'no world' -> industry), so the plate never reads 'outskirts'.
-# ponytail: the zone volumes weren't found (no FNV-1/1a hit over BAM.loc names); the nearest BAM.loc locator's
-# district category stands in (as old_grading.py's Skate 1 zones), Outskirts -> industry (inferred: the only zone left).
-DISTRICT_OF = {'DIST_financial': 'financial', 'DIST_Suburbs': 'suburbs', 'DIST_Old_Town': 'oldTown',
-               'DIST_UrbanRes': 'urbanres', 'DIST_Outskirts': 'industry', 'Financial_XGames': 'financial',
-               'Old_Town_PlanB': 'oldTown'}
+# GetMiniMapDistrict (0x82456840) reads an index the exe latches at world entry (0x824642a4): 0x82323b18 asks
+# WorldPainter's district layer which region holds the skater (by name hash) -> zone (suburbs 4, oldtown 3, urbanres 2,
+# planb 6, xgames 5, financial or no region 1), 0x82323e00 turns the zone into the index (5, 6 and 'no skater' ->
+# industry), so the plate never reads 'outskirts' and an unpainted spot reads 'financial'.
+PLATE_OF = {'district_financial': 'financial', 'district_suburbs': 'suburbs', 'district_oldtown': 'oldTown',
+            'district_urbanres': 'urbanres', 'district_xgames': 'industry', 'district_planb': 'industry'}
 
 
 class S1Archive:
@@ -218,10 +217,15 @@ def movie(c, name, s3):
             apt_name = ch['font']['name']
             fonts[apt_name], mappings[apt_name] = gfn_font(GFN[apt_name])
     # Skate 1's HUD text is all capitals ("OLLIE" in the Xenia capture); trick names arrive as string IDs, so the
-    # strings they resolve to are capitalised here.
+    # strings they resolve to are capitalised here. A trick id Skate 1 has reads Skate 1's text (english.big: of the
+    # names only the unnamed spins differ, 'FS SPIN' / 'BS SPIN'); the rest (Skate 3's own tricks) keep Skate 3's. The
+    # cab and flip ids the engine's composer appends already read as Skate 1's composer (0x824728f8) literals.
     import re
     caps = lambda s: ''.join(p if p.startswith(('{', '<')) else p.upper() for p in re.split(r'(\{[^}]*\}|<[^>]*>)', s))
-    language = {k: caps(v) for k, v in s3['language'].items()}
+    tricks = [k for k in s3['language'] if k.startswith('ID_TRICK_') and not k.endswith('_DESC')]
+    skate1 = english(tricks)
+    print(len(set(tricks) - set(skate1)), 'trick ids keep Skate 3 text (Skate 1 lacks them)')
+    language = {k: caps(v) for k, v in (s3['language'] | skate1).items()}
     for t in {(p['texture']['rgba'], p['texture']['width'], p['texture']['height']) for prims in shapes.values() for p in prims}:
         if t[0] != WHITE:
             bleed(*t)
@@ -312,8 +316,9 @@ def check(stems):
             for rel in set(minimap_pages(manifest)) - set(sizes):
                 assert (OUT/rel).read_bytes()[:8] == b'\x89PNG\r\n\x1a\n', f'{stem}: {rel} is not a PNG'
             d = manifest['district']
-            assert len(d['plates']) == len(d['names']) and all(0 <= p[2] < len(d['plates']) for p in d['points'])
-            assert all(d['plates'][p[2]] for p in d['points']), f'{stem}: a district point has no plate'
+            assert len(d['plates']) == len(d['names']) and all(0 <= r[4] < len(d['plates']) for r in d['rects'])
+            assert all(d['plates'][r[4]] for r in d['rects']), f'{stem}: a painted district has no plate'
+            assert d.get('points') == [], f'{stem}: no district points (build 12 would drop the whole minimap)'
             assert d['intro'][-1] == [1.0, 0.0], f'{stem}: the plate intro does not end at rest'
         else:
             sizes = {p['texture']['rgba']: [p['texture']['width'], p['texture']['height']]
@@ -483,8 +488,9 @@ def tiles():
 
 def district(c, strings):
     """hud_minimap's district plate: its text field (districtText in mcDistrictName) laid out for each district name
-    as the engine lays out Skate 1 text, at the field's resting place (after the intro), plus the BAM.loc points the
-    engine picks the nearest of."""
+    as the engine lays out Skate 1 text, at the field's resting place (after the intro), plus the district layer's
+    painted squares (world x0, z0, x1, z1, plate) the engine finds the skater in, the last that holds it: the first
+    covers the world (no region: financial)."""
     bundle = c.load_bundle(CANDIDATES['minimap'])
     chars = {ch['id']: ch for ch in bundle['characters'].values()}
 
@@ -541,10 +547,14 @@ def district(c, strings):
         plates.append(quads)
     argb = int(t['color_argb'].lstrip('#'), 16)
     keys = [k for k, _ in DISTRICTS]
-    points = [[x, z, keys.index(DISTRICT_OF[cat])] for _, x, z, cat in bam_locations() if cat in DISTRICT_OF]
+    painted = wp.load_skate1((s1game/STREAM).parent, Path(STREAM).name).get(wp.DISTRICT, ())
+    rects = [[-1e9, -1e9, 1e9, 1e9, keys.index('financial')]]
+    rects += [[x0, z0, x1, z1, keys.index(PLATE_OF[wp.S1_REGIONS[word]])]
+              for _, leaves in painted for x0, z0, x1, z1, word in leaves if word]
+    # `points`: exes before 11-05 (build 12) require it and drop the whole minimap without it; empty = no plate there.
     return {'texture': font['texture'], 'size': [atlas['width'], atlas['height']],
-            'colour': [((argb >> n) & 255)/255 for n in (16, 8, 0, 24)], 'names': names, 'plates': plates, 'points': points,
-            'intro': intro}
+            'colour': [((argb >> n) & 255)/255 for n in (16, 8, 0, 24)], 'names': names, 'plates': plates, 'rects': rects,
+            'points': [], 'intro': intro}
 
 
 def english(labels):

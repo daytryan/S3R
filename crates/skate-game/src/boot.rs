@@ -18,7 +18,7 @@ use bevy::{
     asset::RenderAssetUsages,
     input::{ButtonState, keyboard::KeyboardInput},
     prelude::*,
-    render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    render::render_resource::{Extent3d, TextureDimension},
     window::PrimaryWindow,
 };
 use std::{
@@ -119,7 +119,7 @@ impl Preview {
             Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             TextureDimension::D2,
             &[0, 0, 0, 255],
-            TextureFormat::Rgba8UnormSrgb,
+            crate::apt_canvas::FORMAT,
             RenderAssetUsages::default(),
         ));
         Ok(Self { frames: Mutex::new(frames), image, key, centre, started: Instant::now(), shown: 0 })
@@ -144,7 +144,7 @@ impl Preview {
         let [width, height] = PREVIEW_SIZE;
         let size = Extent3d { width, height, depth_or_array_layers: 1 };
         self.image =
-            images.add(Image::new(size, TextureDimension::D2, frame, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::RENDER_WORLD));
+            images.add(Image::new(size, TextureDimension::D2, frame, crate::apt_canvas::FORMAT, RenderAssetUsages::RENDER_WORLD));
         true
     }
     fn draw(&self) -> Draw {
@@ -220,6 +220,22 @@ pub(crate) fn load_career(settings: &std::path::Path) -> Career {
     crate::saves::load_json::<Career>(&settings.join("career.json")).ok().unwrap_or_default()
 }
 
+/// The career.json [`first_boot`] leaves, read before the boot runs (`Career::open` at plugin build, review 11-07
+/// I10): the file's own record; a fresh install's default (its opening runs); else (missing on an install with
+/// settings, damaged, or unreadable) the returning record first_boot writes or keeps.
+pub(crate) fn settled_career(settings: &std::path::Path) -> Career {
+    match crate::saves::load_json::<Career>(&settings.join("career.json")) {
+        crate::saves::Loaded::Loaded(c) | crate::saves::Loaded::Restored(c, _) => c,
+        crate::saves::Loaded::Missing if fresh_install(settings) => Career::default(),
+        _ => Career { intro_done: true, team_name: None, tutorial: None },
+    }
+}
+
+/// None of the settings an earlier run writes.
+fn fresh_install(settings: &std::path::Path) -> bool {
+    !["graphics.json", "gameplay.json", "character.json"].iter().any(|f| settings.join(f).exists())
+}
+
 pub(crate) struct BootPlugin;
 impl Plugin for BootPlugin {
     fn build(&self, app: &mut App) {
@@ -260,7 +276,7 @@ fn first_boot(settings: &std::path::Path, default_team: &str) -> bool {
         crate::saves::Loaded::Loaded(c) | crate::saves::Loaded::Restored(c, _) => return !c.intro_done,
         crate::saves::Loaded::Unreadable => return false,
         crate::saves::Loaded::Damaged(_) => {}
-        crate::saves::Loaded::Missing => if !["graphics.json", "gameplay.json", "character.json"].iter().any(|f| settings.join(f).exists()) {
+        crate::saves::Loaded::Missing => if fresh_install(settings) {
             return true;
         },
     }
@@ -351,10 +367,9 @@ fn setup(
     if skip_intro {
         flow.skip_intro();
     }
-    // Spec 11.1: with the Skate 3 career on, a new career asks Unlock Everything?, on unlocks.json's answer.
-    if let Some(career) = career.as_ref().filter(|c| c.state.is_some()) {
-        flow.ask_unlock_everything(career.store.everything);
-    }
+    // Spec 11.1 / D4: with the Skate 3 career on, a new career asks Unlock Everything? (on unlocks.json's answer) and an
+    // old install's career with no Coach Frank answer is asked it on this returning boot; without its export, nothing.
+    flow.career(career.as_ref().filter(|c| c.state.is_some()).map(|c| (c.store.everything, c.coach_frank)));
     flow.set_default_boss(&Some(text("ID_DEFAULT_PLAYER_NAME")).filter(|t| !t.is_empty()).unwrap_or_else(|| "The Legend".into()));
     // A returning boot plays only the EA logo and (when idle) the attract video.
     let stems: &[Movie] = if first { &[Movie::EaIntro, Movie::Attract, Movie::Intro, Movie::CoachFrankIntro] } else { &[Movie::EaIntro, Movie::Attract] };
@@ -747,7 +762,9 @@ fn team_manager<'a>(b: &'a mut Boot, world: &Game<'_>) -> Option<&'a mut crate::
     if b.team.is_none() {
         match crate::team_select::Data::load(&b.root) {
             Ok(data) => {
-                let mut team = crate::team_select::load_team(&data, &b.settings);
+                // Lead ruling SI2 11-08: a new team in the Skate 3 story is the boss alone (its Teammates pages add the rest).
+                let story = world.career.as_ref().is_some_and(|c| c.state.is_some());
+                let mut team = crate::team_select::load_team(&data, &b.settings, story);
                 if let Some(name) = b.flow.outcome().team_name.clone() {
                     team.name = name;
                 }
@@ -1059,8 +1076,16 @@ fn carry_out(
                 }
             } else if let Some(career) = world.career.as_mut() {
                 let career = &mut **career;
+                // D4: the question's answer begins the old install's career and is saved as its answer.
+                if let Some(tutorial) = outcome.tutorial.filter(|_| career.coach_frank) {
+                    crate::skate3_career::glue::coach_frank_answered(career, tutorial);
+                    let saved = Career { tutorial: Some(tutorial), ..load_career(&b.settings) };
+                    if let Err(error) = save_career(&b.career, &saved) {
+                        warn!("Career save {}: {error}", b.career.display());
+                    }
+                }
                 if let Some(state) = career.state.as_mut() {
-                    crate::skate3_career::glue::resume(state, &mut career.core);
+                    career.resume_map = crate::skate3_career::glue::resume(state, &mut career.core);
                 }
             }
             if outcome.first_boot {

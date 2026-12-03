@@ -382,7 +382,8 @@ impl Parts {
                 }
             }
         }
-        crate::custom_graphic::sanitize(&mut result, |id| lib.graphics.contains_key(id));
+        // Audit 11-24: game art lives with the tattoos; sanitize now drops a design naming an image neither has.
+        crate::custom_graphic::sanitize(&mut result, |id| lib.graphics.contains_key(id) || lib.tattoos.contains_key(id));
         fill_style_defaults(&mut result);
         let gender = profile["gender"].as_str().unwrap_or("male");
         if let Some(hair) = profile.get("hair_choice") {
@@ -542,11 +543,14 @@ impl Parts {
                             .min_by_key(|(id, _)| *id)
                     })
                     .flatten();
-                let (id, p) = matches.first().copied().or(tight).ok_or("Choose another sock length")?;
-                selections.insert(
-                    "Leg".into(),
-                    serde_json::json!({"asset_id":id,"material_id":p.materials[0]}),
-                );
+                // No legs are cut for the worn socks (the "tiny" ones tight pants put on, then shorts): these legs stay
+                // and the socks follow them below. Refusing here left such a skater unable to wear any shorts.
+                if let Some((id, p)) = matches.first().copied().or(tight) {
+                    selections.insert(
+                        "Leg".into(),
+                        serde_json::json!({"asset_id":id,"material_id":p.materials[0]}),
+                    );
+                }
             }
         }
         // Socks follow the legs (retail CASSimManager 0x82540d28): none without bare legs (long pants cover them),
@@ -1786,6 +1790,11 @@ mod sock_tests {
         let tights = wear(&shorts, "Pants", worn("tights", "m"));
         assert!(tights["selections"].get("Leg").is_none(), "tiny socks take the legs off");
         assert_eq!(tights["selections"]["Sock"], worn("tiny", "tiny"), "tight pants: tiny socks");
+        // Player report: after tight pants, every pair of shorts was refused ("Choose another sock length").
+        let back = wear(&tights, "Pants", worn("shorts", "m"));
+        assert_eq!(back["selections"]["Pants"], worn("shorts", "m"), "shorts go on over the tiny socks");
+        assert!(back["selections"].get("Leg").is_some(), "with bare legs under them");
+        assert_eq!(wear(&wear(&tights, "Pants", worn("jeans", "m")), "Pants", worn("shorts", "m"))["selections"]["Pants"], worn("shorts", "m"));
         let mut bare = shorts.clone();
         bare["selections"]["Sock"] = Value::Null;
         let bare = wear(&parts.resolve(&bare).unwrap(), "Pants", worn("tights", "m"));

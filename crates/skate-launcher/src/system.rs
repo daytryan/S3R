@@ -119,6 +119,45 @@ pub fn drive(path: &Path) -> String {
     }
 }
 
+/// The player's Documents folder, wherever Windows keeps it (OneDrive can hold it). The game saves replays under it.
+pub fn documents() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath}};
+    let mut path = std::ptr::null_mut();
+    let ok = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, 0, std::ptr::null_mut(), &mut path) } >= 0;
+    let found = (ok && !path.is_null()).then(|| unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)))
+    });
+    unsafe { CoTaskMemFree(path as _) };  // Windows' own copy of the path, also when it failed
+    found
+}
+
+/// A screen. `name` is Windows' device name for it (`\\.\DISPLAY1`): what the game saves as its monitor (display.rs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Monitor { pub name: String, pub width: u32, pub height: u32, pub primary: bool }
+
+/// Every screen Windows shows the desktop on.
+pub fn monitors() -> Vec<Monitor> {
+    use windows_sys::Win32::{Foundation::{LPARAM, RECT}, Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW}};
+    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> i32 {
+        let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO) } != 0 {
+            let (r, name) = (info.monitorInfo.rcMonitor, info.szDevice);
+            let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            unsafe { &mut *(list as *mut Vec<Monitor>) }.push(Monitor {
+                name: String::from_utf16_lossy(&name[..len]), width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32,
+                primary: info.monitorInfo.dwFlags & 1 != 0,  // MONITORINFOF_PRIMARY
+            });
+        }
+        1  // go on to the next screen
+    }
+    let mut list: Vec<Monitor> = Vec::new();
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(each), &mut list as *mut _ as LPARAM) };
+    list
+}
+
 /// "16 GB" (installed memory), for the support bundle.
 pub fn memory_text() -> String {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -131,6 +170,19 @@ pub fn memory_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names are the ones the game saves (`\\.\DISPLAY1`), and one screen is the main one.
+    #[test]
+    fn windows_lists_the_screens_by_their_device_names() {
+        let screens = monitors();
+        assert!(!screens.is_empty() && screens.iter().all(|m| m.name.starts_with(r"\\.\DISPLAY") && m.width > 0 && m.height > 0), "{screens:?}");
+        assert_eq!(screens.iter().filter(|m| m.primary).count(), 1, "{screens:?}");
+    }
+
+    #[test]
+    fn windows_says_where_documents_is() {
+        assert!(documents().is_some_and(|d| d.is_absolute() && d.is_dir()));
+    }
 
     #[test]
     fn a_process_is_found_by_its_exact_exe_and_waited_for() {

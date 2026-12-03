@@ -27,6 +27,19 @@ impl Value {
             _ => f64::NAN,
         }
     }
+    /// APT's ToNumber (TU3 0x82e5f430; Skate 2's 0x82809420 and Skate 1's 0x82971c78 are the same code): undefined
+    /// is 0, an object 1, text the CRT's atof (0x82f4dc50 -> strtod: its numeric prefix, else 0), not Flash 7's NaN.
+    /// The arithmetic handlers take their operands through it (Add 0x82E6BEE8, Subtract 0x82E6C078, Multiply
+    /// 0x82E6C208, Divide 0x82E6C324). User preview 11-08 P7: dialog 33's `contentHeight - 10` with contentHeight unset
+    /// is -10 in retail.
+    pub fn apt_number(&self) -> f64 {
+        match self {
+            Self::Text(s) => atof(s),
+            Self::Object(_) => 1.0,
+            Self::Undefined => 0.0,
+            _ => self.number(),
+        }
+    }
     pub fn truth(&self) -> bool {
         match self {
             Self::Undefined => false,
@@ -45,6 +58,32 @@ impl Value {
             Self::Object(_) => "[object Object]".into(),
         }
     }
+}
+
+/// The CRT's atof: leading white space, then the longest `[+-]digits[.digits][(e|E)[+-]digits]` prefix; 0 without one.
+fn atof(s: &str) -> f64 {
+    let s = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let b = s.as_bytes();
+    let digits = |mut i: usize| {
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        i
+    };
+    let start = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let whole = digits(start);
+    let mut end = if b.get(whole) == Some(&b'.') { digits(whole + 1) } else { whole };
+    if end == start || (end == start + 1 && whole == start) {
+        return 0.0;
+    }
+    if matches!(b.get(end), Some(b'e' | b'E')) {
+        let sign = end + 1 + usize::from(matches!(b.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(sign);
+        if exponent > sign {
+            end = exponent;
+        }
+    }
+    s[..end].parse().unwrap_or(0.0)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -285,7 +324,7 @@ impl Vm {
         let transform = matches!(key, "_x" | "_y" | "_xscale" | "_yscale" | "_width" | "_height" | "_rotation" | "_alpha");
         let clip = matches!(self.objects.get(object).map(|o| &o.kind), Some(ObjectKind::Native(n)) if n.starts_with("movie:"));
         // ponytail: an Object is dropped, where Flash would coerce it through valueOf; add that if a screen needs it.
-        if transform && clip && !value.number().is_finite() {
+        if transform && clip && (value == Value::Undefined || !value.number().is_finite()) {
             return Ok(());
         }
         self.set(object, key, value)?;
@@ -699,10 +738,13 @@ impl Vm {
                         0x47 if matches!(a, Value::Text(_)) || matches!(b, Value::Text(_)) => {
                             Value::Text(a.text() + &b.text())
                         }
-                        0x47 => Value::Number(a.number() + b.number()),
-                        0x0b => Value::Number(a.number() - b.number()),
-                        0x0c => Value::Number(a.number() * b.number()),
-                        0x0d => Value::Number(a.number() / b.number()),
+                        // Retail's ToNumber on both (0x82E6BEE8 / 0x82E6C078 / 0x82E6C208 / 0x82E6C324) ...
+                        0x47 => Value::Number(a.apt_number() + b.apt_number()),
+                        0x0b => Value::Number(a.apt_number() - b.apt_number()),
+                        0x0c => Value::Number(a.apt_number() * b.apt_number()),
+                        // ... and a zero divisor pushes undefined (0x82E6C33C..0x82E6C344).
+                        0x0d if b.apt_number() == 0. => Value::Undefined,
+                        0x0d => Value::Number(a.apt_number() / b.apt_number()),
                         0x48 => Value::Bool(a.number() < b.number()),
                         0x67 => Value::Bool(a.number() > b.number()),
                         0x66 => Value::Bool(a == b),
@@ -961,6 +1003,39 @@ mod tests {
         assert_eq!(vm.get(clip, "_y").number(), 12.);
         vm.script_set(&mut NoHost, clip, "_alpha", Value::Bool(true)).unwrap();
         assert_eq!(vm.get(clip, "_alpha").number(), 1.);
+    }
+
+    /// User preview 11-08 P7: APT's ToNumber (0x82e5f430), not Flash 7's: undefined 0, objects 1, text by atof.
+    #[test]
+    fn numbers_convert_as_apt_does() {
+        assert_eq!(Value::Undefined.apt_number(), 0.);
+        assert_eq!(Value::Object(3).apt_number(), 1.);
+        assert_eq!((Value::Bool(true).apt_number(), Value::Bool(false).apt_number()), (1., 0.));
+        for (text, n) in [("12", 12.), ("12px", 12.), (" -3.5e2x", -350.), ("-.5", -0.5), ("7.", 7.), ("1e", 1.), ("abc", 0.), ("", 0.), (".", 0.), ("-", 0.)] {
+            assert_eq!(Value::Text(text.into()).apt_number(), n, "{text:?}");
+        }
+    }
+
+    /// 1108d P7: the four arithmetic actions take retail's ToNumber (undefined - 10 is -10, "12px" * 2 is 24) and a
+    /// zero divisor gives undefined (0x82E6C340); the comparisons keep their own rules (two words are not equal).
+    #[test]
+    fn arithmetic_takes_apts_tonumber_and_comparisons_do_not() {
+        let run = |a: serde_json::Value, b: serde_json::Value, op: u8| {
+            let code: Vec<Instruction> = serde_json::from_value(serde_json::json!([
+                {"offset": 0, "opcode": 150, "values": [a, b]},
+                {"offset": 1, "opcode": op},
+                {"offset": 2, "opcode": 62}
+            ]))
+            .unwrap();
+            Vm::default().run(&code, &mut NoHost).unwrap()
+        };
+        let undefined = || serde_json::json!({"kind": 3, "value": null});
+        let text = |t: &str| serde_json::json!({"kind": 1, "value": t});
+        let num = |n: f64| serde_json::json!({"kind": 7, "value": n});
+        assert_eq!(run(undefined(), num(10.), 0x0b), Value::Number(-10.));
+        assert_eq!(run(text("12px"), num(2.), 0x0c), Value::Number(24.));
+        assert_eq!(run(num(1.), num(0.), 0x0d), Value::Undefined);
+        assert_eq!(run(text("Stadium"), text("Park"), 0x49), Value::Bool(false));
     }
 
     /// Skate 1's HUD scripts push a register with a kind-4 Push value (SWF ActionPush's register type).

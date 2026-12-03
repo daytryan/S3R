@@ -482,7 +482,29 @@ class RowsTest(unittest.TestCase):
             "indicator": "signup", "own": {"cash": 100, "boards": 5, "rewards": ["rwd_one", "rwd_two"]},
             "kill": {"cash": 7, "boards": 9, "rewards": []}, "online_bonus": 250, "killable": False, "lot": None,
             "lot_rows": [], "disabled": False, "global": 3, "signup_half": 10.0, "end_teleport": "row_a_end",
-            "end_world": "dist_one", "pack": None, "exits": []}})
+            "end_world": "dist_one", "pack": None, "exits": [], "tags": [], "teams": False, "map_category": None}})
+
+    def test_a_row_carries_its_challenge_map_tags_teams_and_category(self):
+        """Task 29: MapCategoryTags, Teams and MapCategory (through the parents), the category's CategoryName and CategoryOrder
+        from skatercollections (through its parents); a category no record names stays None."""
+        fix = Fix()
+        tags = {"type": "EA::Reflection::Text", "data": "00010001",
+                "array": {"capacity": 1, "element_size": 4, "alignment": 4, "items": ["00002447"], "text_items": ["GettingStarted"]}}
+
+        def category(name):
+            return {"type": "Attrib::Gen::ClassRefSpec_map_category", "data": "%016X%016X" % (H(name), 0)}
+        fix.sc.append(rec(c.MAP_CATEGORIES, "default", **{c.CATEGORY_NAME: text("#Missing Category Name"), c.CATEGORY_ORDER: int_(0)}))
+        fix.sc.append(rec(c.MAP_CATEGORIES, "ftl", "default", **{c.CATEGORY_NAME: text("ID_PATH_NAME_FTL"), c.CATEGORY_ORDER: int_(16500)}))
+        fix.sc.append(rec(c.MAP_CATEGORIES, "races", "default", **{c.CATEGORY_ORDER: int_(23000)}))
+        fix.add("ftl_tmpl", "career_tmpl", {c.MAP_CATEGORY: category("ftl")})
+        fix.row("row_ftl", "ftl_tmpl", fields={c.TAGS: tags})
+        fix.row("row_race", fields={c.TEAMS: bool_(True), c.MAP_CATEGORY: category("races")})
+        fix.row("row_lost", fields={c.MAP_CATEGORY: category("nowhere")})
+        got = self.rows(fix)
+        self.assertEqual({k: (v["tags"], v["teams"], v["map_category"]) for k, v in got.items()}, {
+            "row_ftl": (["GettingStarted"], False, {"name": "ID_PATH_NAME_FTL", "order": 16500}),
+            "row_race": ([], True, {"name": "#Missing Category Name", "order": 23000}),
+            "row_lost": ([], False, None)})
 
     def test_a_field_not_on_the_row_is_the_nearest_parent_s(self):
         fix = Fix()
@@ -806,6 +828,65 @@ class FeLocationsTest(unittest.TestCase):
         self.assertEqual(ctx.exception.name, "schoolstart")
 
 
+class LocationListTest(unittest.TestCase):
+    def test_every_placed_record_lists_with_its_unlocked_flag_and_its_worlds_park_flag(self):
+        fix = minimal_world()
+        b = fix.sc_bin
+        fix.sc += [
+            rec(c.WORLD_CLASS, "dist_park", "default_skate3", **{c.IS_SKATE_PARK: bool_(True)}),
+            rec(c.FE_LOCATIONS, "dist_one_lot", "base_start", **{c.FE_LOCATION: loc(b, "lot_locator"), c.LOCATION_UNLOCKED: bool_(True)}),
+            rec(c.FE_LOCATIONS, "lot_child", "dist_one_lot", **{c.FE_LOCATION: loc(b, "child_locator")}),
+            rec(c.FE_LOCATIONS, "a_park", "default", **{c.WORLD: world_ref("dist_park"), c.FE_LOCATION: loc(b, "park_locator")}),
+        ]
+        got = {r["name"]: r for r in c.location_list(fix.db())}
+        self.assertNotIn("default", got, "no locator")
+        self.assertNotIn("base_start", got, "its locator is the default's empty one")
+        self.assertEqual(got["schoolstart"], {"name": "schoolstart", "world": "dist_two", "location": "school_locator", "unlocked": False, "park": False})
+        self.assertEqual((got["dist_one_lot"]["unlocked"], got["lot_child"]["unlocked"]), (True, True), "through the parent")
+        self.assertEqual((got["a_park"]["park"], got["gamestart"]["park"]), (True, False))
+        self.assertEqual([r["name"] for r in c.location_list(fix.db())], ["schoolstart", "gamestart", "dist_one_lot", "lot_child", "a_park"],
+                         "record order")
+
+
+class LookFileTest(unittest.TestCase):
+    def test_each_pair_is_a_career_look_over_its_hex_keyed_shape_and_style(self):
+        lesswiggle = {"half": 0.1, "intensity": [1, 0.7], "clip": [2, 5, 90, 10]}
+        medium = {"half": 0.0875, "intensity": [1, 0.7], "clip": [4, 9, 100, 0]}
+        found = {"shapes": {"%016X" % H("arrow_nonfade"): [[0, 0], [1, 1]], "02CED9657D9BAF21": [[0, 1], [1, 0]]},
+                 "styles": {"%016X" % H("default"): {"name": "default", "texture": "visual_indicator_blue.png", "tint": [1, 1, 1, 1],
+                                                     "background": "visual_indicator_bg_blue.png"}},
+                 "profiles": {"%016X" % H("arrow_nonfade"): lesswiggle, "02CED9657D9BAF21": medium},
+                 "offsets": {"%016X" % H("arrow_nonfade"): [0, 1, 0], "02CED9657D9BAF21": [0, 1, 0]}}
+        pairs = [("arrow_nonfade", "default"), ("Hash_02CED9657D9BAF21", "default")]
+        got = c.look_file(found, pairs)
+        self.assertEqual(got["locators"], {
+            "career:arrow_nonfade:default": {"shape": "career:%016X" % H("arrow_nonfade"), "style": "career:%016X" % H("default"),
+                                             "profile": lesswiggle, "offset": [0, 1, 0]},
+            "career:Hash_02CED9657D9BAF21:default": {"shape": "career:02CED9657D9BAF21", "style": "career:%016X" % H("default"),
+                                                     "profile": medium, "offset": [0, 1, 0]}})
+        self.assertEqual(got["styles"]["career:%016X" % H("default")], {
+            "texture": "private/skate3-career/indicator/visual_indicator_blue.png", "tint": [1, 1, 1, 1],
+            "background": "private/skate3-career/indicator/visual_indicator_bg_blue.png"})
+        self.assertEqual(sorted(got["shapes"]), sorted(["career:%016X" % H("arrow_nonfade"), "career:02CED9657D9BAF21"]))
+
+    def test_each_rows_sign_up_marker_is_its_signupindicator_in_the_default_style(self):
+        """1108d P14: 0x82D54244..0x82D542FC hands the row's SignUpIndicator to 0x82D4F0B0 with style -1 ("default")."""
+        rows = {"ftl": {"indicator": "follow"}, "film": {"indicator": "spotfilm"}, "anyw": {"indicator": ""}, "tele": {"indicator": "teleport"}}
+        self.assertEqual(c.signup_pairs(rows), {("follow", "default"), ("spotfilm", "default"), ("teleport", "default")})
+
+    def test_only_the_colour_swatches_lose_their_alpha(self):
+        """1108d P8: vitextures.rx2's backgrounds (visual_indicator_background, visual_indicator_bg_*) keep the disc's alpha."""
+        import skate3_online
+        got = {n: skate3_online.swatch(n) for n in ("visual_indicator_blue", "visual_indicator_orange", "visual_indicator_bg_blue",
+                                                    "visual_indicator_background", "volume_indicator_orange")}
+        self.assertEqual(got, {"visual_indicator_blue": True, "visual_indicator_orange": True, "visual_indicator_bg_blue": False,
+                               "visual_indicator_background": False, "volume_indicator_orange": False})
+
+    def test_the_hex_of_a_name_and_of_a_hash_spelling(self):
+        self.assertEqual((c.key_hex("Hash_02CED9657D9BAF21"), c.key_hex("arrow_nonfade")), ("02CED9657D9BAF21", "03E671FA364B1D9F"))
+        self.assertEqual((c.key_hex("left_chevron"), c.key_hex("default")), ("F4F7728CEA0DC79B", "D7EDBD362D7D2152"))
+
+
 class CharactersTest(unittest.TestCase):
     def test_the_roster_is_the_valid_pro_and_other_skaters_in_record_order(self):
         got, key = c.characters(minimal_world().db())
@@ -989,8 +1070,9 @@ class ExportTest(Scripted):
             c.export(CareerFake(minimal_world(), bank()), Path(d), language=self.LANGUAGE)
             got = json.loads((Path(d) / "career.json").read_text(encoding="utf-8"))
             self.assertEqual(sorted(got), ["actions", "all_characters_key", "characters", "fe_locations", "groups", "indicators",
-                                           "locators", "reward_sites", "rewards", "rows", "stategraphs", "version", "volumes",
-                                           "worlds"])
+                                           "locations", "locators", "reward_sites", "rewards", "rows", "stategraphs", "version",
+                                           "volumes", "worlds"])
+            self.assertEqual([r["name"] for r in got["locations"]], ["schoolstart", "gamestart"])
             self.assertEqual(sorted(got["rows"]), ["challenge_a", "challenge_b"])
             self.assertEqual(got["fe_locations"]["gamestart"], {"world": "dist_one", "location": "game_locator"})
             # every world a row or an fe_location names is in `worlds` (engine map: the online map table; dist_two has none here)
@@ -1026,7 +1108,7 @@ class ExportTest(Scripted):
     def test_export_without_a_language_writes_no_strings(self):
         with tempfile.TemporaryDirectory() as d:
             c.export(CareerFake(minimal_world(), bank()), Path(d))
-            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["career.json", "scripts"])
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["career.json", "posters.json", "scripts"])
 
     def test_a_package_row_named_like_a_disc_row_is_a_key_collision(self):
         base = minimal_world()
@@ -1714,6 +1796,64 @@ class RowFilesTest(Scripted):
         self.assertEqual(o["hints"], [])
         self.assertEqual(o["failures"], [])
 
+    def test_an_objective_carries_its_hal_text_and_parameter(self):
+        """P13a: tObjectiveDefinition words 3 / 4 (0x8264D130, the objective ctor 0x82c738a4): the objective text's HAL id and its
+        parameter; none (offset 0) is None."""
+        texts = lambda hal, param: {c.OBJECTIVE_DEFINITION: {"type": "Sk8::Challenge::tObjectiveDefinition", "data": "%08X%08X%08X%08X%08X" % (  # noqa: E731
+            self.b.s("return true"), 0, 16, hal, param)}}
+        self.fix.chal.append(rec(c.OBJECTIVE, "lesson_1", "lesson", **texts(self.b.s("ID_CHALLENGE_FTL_FAILURE"), self.b.s("100"))))
+        self.fix.chal.append(rec(c.OBJECTIVE, "lesson_2", "lesson", **texts(self.b.s("ID_TEXT"), 0)))
+        self.fix.chal.append(rec(c.OBJECTIVE, "lesson_3", "lesson", **texts(0, 0)))
+        self.lesson(["lesson_1", "lesson_2", "lesson_3"])
+        got = [(o["key"], o["hal"], o["param"]) for g in self.one()["groups"]["Objectives"] for o in g["objectives"]]
+        self.assertEqual(got, [("lesson_1", "ID_CHALLENGE_FTL_FAILURE", "100"), ("lesson_2", "ID_TEXT", None), ("lesson_3", None, None)])
+
+    def test_an_objective_carries_its_highlight_definition(self):
+        """P13b: tHighlightDefinition (AddHighlightUsingDefinition 0x82BCCEB0): pre / post roll, scenes A and B with their place, and
+        AllowAutoHighlightTiming; a scene placed away from the origin plays as `<objective>|a`; without the field None and off."""
+        f = lambda x: struct.unpack(">I", struct.pack(">f", x))[0]  # noqa: E731
+        nis = lambda name, at, d: [self.b.s(name), 0x100, 0, 0, *map(f, at), 0, *map(f, d), 0, 0, 0, 0, 0]  # noqa: E731
+        words = [f(3.0), f(0.5), 0, 0, *nis("photo_generic_mid", (148.401, 64.275, -149.288), (0., 0., 1.)),
+                 *nis("highlight_generic_owned_right", (0., 0., 0.), (0., 0., 0.))]
+        self.objective("lesson_1", **{c.HIGHLIGHT: {"type": "Sk8::Challenge::tHighlightDefinition", "data": "".join("%08X" % w for w in words)},
+                                      c.AUTO_HIGHLIGHT: bool_(True)})
+        self.objective("lesson_2")
+        self.lesson(["lesson_1", "lesson_2"])
+        a, b = (o for g in self.one()["groups"]["Objectives"] for o in g["objectives"])
+        self.assertEqual(a["highlight"], {"pre": 3.0, "post": 0.5,
+                                          "a": {"scene": "photo_generic_mid", "at": [148.401, 64.275, -149.288], "dir": [0.0, 0.0, 1.0],
+                                                "play": "lesson_1|a"},
+                                          "b": {"scene": "highlight_generic_owned_right", "at": [0.0, 0.0, 0.0], "dir": [0.0, 0.0, 0.0],
+                                                "play": "highlight_generic_owned_right"}})
+        self.assertTrue(a["auto_highlight"])
+        self.assertEqual((b["highlight"], b["auto_highlight"]), (None, False))
+
+    def test_the_photo_steps_are_the_step_record_s_arrays(self):
+        """P13b: FE state 2's steps (0x82617458) are skatercollections' Hash_5CFA2765DFA23B43 arrays, named by hash64."""
+        arr = lambda *v: {"type": "EA::Reflection::Float", "array": {"items": ["%08X" % struct.unpack(">I", struct.pack(">f", x))[0] for x in v]}}  # noqa: E731
+        record = {"class": c.PHOTO_STEPS, "key": c.PHOTO_STEPS, "parent": "", "fields": {
+            "BrightnessValues": arr(-0.2, 0., 0.2), "ContrastValues": arr(-0.5, 0., 1.), "SaturationValues": arr(-1., 0.), "DepthOfFieldValues": arr(0., 0.05)}}
+
+        class Db:
+            collections = staticmethod(lambda rel: [record] if rel == "skatercollections" else [])
+        self.assertEqual(c.photo_steps(Db()), {"brightness": [-0.2, 0.0, 0.2], "contrast": [-0.5, 0.0, 1.0], "saturation": [-1.0, 0.0], "dof": [0.0, 0.05]})
+
+    def test_the_objective_hud_masks_are_the_local_data_s(self):
+        """P13a: the group ctor's three local-data fields (0x82c5fde0, 0x82c5fd60, Hash_E82A28BE11734CFA): the statuses listed, the
+        statuses listed once changed, the flag; absent, every status and off."""
+        status = lambda n: {"type": "Sk8::Challenge::tObjectiveStatusField", "data": "%08X" % n}  # noqa: E731
+        self.objective("lesson_1")
+        self.lesson(["lesson_1"], local={c.HUD_LISTED: status(6), c.HUD_CHANGED: status(14), c.HUD_ALL: bool_(True)},
+                    **{c.OBJECTIVES_ENABLED: bool_(True), c.SKATEPARK_TUTORIAL: bool_(True)})
+        self.assertEqual((self.one()["objective_hud"], self.one()["objectives_enabled"]), ({"listed": 6, "changed": 14, "all": True}, True))
+        self.assertTrue(self.one()["skatepark_tutorial"])
+        self.reset()
+        self.objective("lesson_1")
+        self.lesson(["lesson_1"])
+        self.assertEqual((self.one()["objective_hud"], self.one()["objectives_enabled"]),
+                         ({"listed": 0xFFFFFFFF, "changed": 0xFFFFFFFF, "all": False}, False))
+        self.assertFalse(self.one()["skatepark_tutorial"])
+
     def test_hints_come_in_list_order_with_their_own_events_in_the_same_order(self):
         self.failure("hint_b", "return false", (20, "tutorial_push", "ID_B", 0))
         self.failure("hint_a", "return vars.once", (4, "", "", 0), (3, "", "", 0))
@@ -2054,6 +2194,33 @@ class CareerDataTest(unittest.TestCase):
         self.assertEqual([r for r in STAGE_ONE if r not in self.rows], [])
         self.assertEqual(len(STAGE_ONE), 14)
 
+    def test_the_follow_lines_carry_their_speech_tuning(self):
+        # User preview 11-08 P1: aud_speecheventtuning 308_follow_chatter / 309 / 310 (main cast events 7, 8, 9) and the cameraman's oob.
+        tuning = c.speech_tuning(self.db)
+        gate = lambda bank, event: {k: tuning[bank][str(event)][k] for k in ("speaker_gap", "repeat", "repeat_reda", "chance")}  # noqa: E731
+        self.assertEqual(gate("maincast", 7), {"speaker_gap": 13.0, "repeat": 10.0, "repeat_reda": 10.0, "chance": 100.0})
+        for event in (8, 9):
+            self.assertEqual(gate("maincast", event), {"speaker_gap": 4.0, "repeat": 10.0, "repeat_reda": 10.0, "chance": 100.0})
+        self.assertEqual(gate("cameraman", 0x800F), {"speaker_gap": 0.0, "repeat": 15.0, "repeat_reda": 15.0, "chance": 100.0})
+        self.assertEqual((len(tuning["maincast"]), len(tuning["cameraman"])), (64, 46))
+
+    @unittest.skipUnless(os.environ.get("SKATE3_ASSETS"), "set SKATE3_ASSETS to the install's assets folder (read only)")
+    def test_the_leaders_are_lit_as_the_roster_pros_are(self):
+        # User preview 11-08 P2: the career's Reda / Shingo / Benny rows are the native roster's own (same recipes, same vault rows).
+        import skate3_career_cast as cc
+        assets = Path(os.environ["SKATE3_ASSETS"])
+        with tempfile.TemporaryDirectory(prefix="cast-lighting-") as work:
+            files, rows = cc.cast_lighting(Path(os.environ["SKATE3_DISC"]), assets, work, keys=["giovanni_reda", "shingo"])
+            self.assertEqual(json.loads(Path(files["cast/lighting.json"]).read_text(encoding="utf-8")), json.loads(json.dumps(rows)))
+        roster = next((assets / "private/customisation/sets").glob("*/native-lighting.json"), None)
+        if roster is None:
+            self.skipTest("no native-lighting.json in this install")
+        pros = json.loads(roster.read_text(encoding="utf-8"))
+        for pro, key in (("reda", "giovanni_reda"), ("shingo", "shingo")):
+            self.assertEqual({s: (r["shader"], [list(p) for p in r["params"]]) for s, r in rows[key].items()},
+                             {s: (r["shader"], [list(p) for p in r["params"]]) for s, r in pros[pro].items()}, key)
+            self.assertTrue(all(r["specular"].startswith("private/skate3-career/cast/") for r in rows[key].values() if r["specular"]))
+
     def test_tele_world_to_school_is_disabled_and_the_stage_rows_are_not(self):
         self.assertIs(self.rows["tele_world_to_school"]["disabled"], True)
         self.assertEqual([r for r in STAGE_ONE if self.rows[r]["disabled"]], [])
@@ -2065,6 +2232,15 @@ class CareerDataTest(unittest.TestCase):
         for r in UNIVERSITY:
             self.assertEqual(self.rows[r]["kill"], {"cash": 0, "boards": 0, "rewards": []}, r)
             self.assertIs(self.rows[r]["killable"], False, r)       # gates Q4: Owned is the only win
+
+    def test_the_locations_carry_each_records_unlocked_flag_and_its_worlds_park_flag(self):
+        got = {r["name"]: r for r in c.location_list(self.db)}
+        flags = {k: (got[k]["unlocked"], got[k]["park"]) for k in ("schoolstart", "dist_skateschool", "gamestart", "dist_maloof_street",
+                                                                     "dist_university_campusstart", "dist_downtown_aletown", "dist_industrial_quarry",
+                                                                     "startpark")}
+        self.assertEqual(flags, {"schoolstart": (True, False), "dist_skateschool": (False, False), "gamestart": (False, False),
+                                 "dist_maloof_street": (False, False), "dist_university_campusstart": (True, False),
+                                 "dist_downtown_aletown": (True, False), "dist_industrial_quarry": (True, False), "startpark": (False, True)})
 
     def test_fe_locations_are_the_two_the_opening_uses(self):
         self.assertEqual(self.fe, {"schoolstart": {"world": "dist_skateschool", "location": "tele_world_to_school_dest_locator_01"},
@@ -2123,7 +2299,7 @@ class CareerDataTest(unittest.TestCase):
     def test_every_row_has_the_fields_the_game_reads_and_rewards_are_names(self):
         keys = {"key", "title", "description", "kind", "graph", "world", "location", "map_start", "start", "offboard", "indicator",
                 "own", "kill", "online_bonus", "killable", "lot", "lot_rows", "disabled", "global", "signup_half", "end_teleport",
-                "end_world", "pack", "exits"}
+                "end_world", "pack", "exits", "tags", "teams", "map_category"}
         self.assertTrue(all(set(r) == keys for r in self.rows.values()))
         self.assertEqual(len(self.rows), 312)
         self.assertTrue(all(r["pack"] is None for r in self.rows.values()))
@@ -2440,6 +2616,52 @@ class StoryRowsDataTest(unittest.TestCase):
 
     def test_every_stage_one_row_has_a_file(self):
         self.assertEqual(sorted(self.files), sorted(c.STAGE_ONE))
+
+    def test_the_highlights_are_the_definitions_and_the_replay_scenes(self):
+        # P13b / SI6 (research-1108e Q1.3; TU3 0x82BCCEB0, 0x8285F220): photo_univ_08_0 plays photo_generic_mid placed at its definition (A),
+        # highlight_generic_owned_right for a Killed It (B); the photo scene's eight PhotoShot keys (FREEZE_CMD 4) hold 10 frames each; its
+        # look is the avatar's (space 0), placed, not NaN; the lessons' Replay events play highlight_generic_front / _killed; the steps are
+        # the disc's.
+        o = self.objectives("photo_univ_08", "ObjectivesOwned")[0]
+        self.assertEqual((o["highlight"]["pre"], o["highlight"]["post"], o["auto_highlight"]), (3.0, 0.0, True))
+        self.assertEqual(o["highlight"]["a"], {"scene": "photo_generic_mid", "at": [148.401, 64.275, -149.288], "dir": [0.0, 0.0, 0.0],
+                                              "play": "photo_univ_08_0|a"})
+        with tempfile.TemporaryDirectory(prefix="skate3-highlights-") as work:
+            files, summary = c.highlights_part(self.disc, self.db, self.files, work)
+            scenes = files["highlights/tutorial.json"]["scenes"]
+            self.assertEqual(sorted(scenes), ["film_generic", "highlight_generic_front", "highlight_generic_killed", "highlight_generic_owned_right",
+                                              "photo_generic_mid", "photo_univ_08_0|a"])
+            placed = scenes["photo_univ_08_0|a"]
+            self.assertEqual((placed["origin"], placed["turn"], placed["kind"], placed["duration"], placed["replay"]),
+                             ([148.401, 64.275, -149.288], 0.0, 6, 5.0, True))
+            camera = json.loads(Path(files["highlights/scene/camera/photo_generic_mid.json"]).read_text(encoding="utf-8"))
+            self.assertEqual(camera["freeze"], [[t, 4, 10] for t in (1.33814, 1.69047, 2.02892, 2.35668, 2.68742, 3.0, 3.35477, 3.67453)])
+            self.assertEqual((camera["space"], camera["look_space"], camera["samples"][0][4:8]), (3, 0, [0.0, 0.0, 0.0, 0.0]))
+            self.assertTrue(all(x == x for s in camera["samples"] for x in s), "no NaN")
+        self.assertEqual(files["highlights/photo.json"], {"brightness": [-0.2, -0.15, -0.1, -0.05, 0.0, 0.05, 0.1, 0.15, 0.2],
+                                                         "contrast": [-0.5, -0.375, -0.25, -0.125, 0.0, 0.25, 0.5, 0.75, 1.0],
+                                                         "saturation": [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0],
+                                                         "dof": [0.0, 0.05, 0.1, 0.15, 0.2]})
+        self.assertEqual(summary, {"scenes": 5, "placed": 1})
+
+    def test_the_objectives_carry_their_texts_and_the_rows_their_hud_masks(self):
+        # P13a (research-1108e Q1): photo_univ_08's one objective is "Trick Off The Banked Ledge"; Follow the Leader's carries
+        # FTLMaxFollowDistance as its parameter; the lessons list completed objectives (flag off), the film / photo / follow rows
+        # every status but Disabled (flag on).
+        text = lambda row, field: [(o["key"], o["hal"], o["param"]) for o in self.objectives(row, field)]  # noqa: E731
+        self.assertEqual(text("photo_univ_08", "ObjectivesOwned"), [("photo_univ_08_0", "ID_CHALLENGE_PHOTO_UNIV_08_OBJ1", None)])
+        self.assertEqual(text("film_univ_05", "ObjectivesOwned"), [("film_univ_05_0", "ID_CHALLENGE_FILM_UNIV_05_OBJ0", None),
+                                                                  ("film_univ_05_1", "ID_CHALLENGE_FILM_UNIV_05_OBJ1", None)])
+        self.assertEqual(text("ftl_univ_02", "ObjectivesOwned"), [("ftl_univ_02_0", "ID_CHALLENGE_FTL_FAILURE", "100")])
+        self.assertEqual(text("ftl_univ_03", "ObjectivesOwned"), [("ftl_univ_03_0", "ID_CHALLENGE_FTL_FAILURE", "50")])
+        self.assertIn(("tut_sksc_03_12", "ID_CHALLENGE_TUT_SCHOOL_03_OBJ_10", "3"), text("tut_sksc_03", "Objectives"))
+        hud = {r: tuple(self.files[r]["objective_hud"].values()) for r in ("tut_sksc_01", "tut_sksc_02", "photo_univ_08", "ftl_univ_02")}
+        self.assertEqual(hud, {"tut_sksc_01": (14, 14, False), "tut_sksc_02": (6, 14, False), "photo_univ_08": (30, 30, True),
+                               "ftl_univ_02": (30, 30, True)})
+        # Mission.IsObjectivesEnabled's flag: on for the rows with a poster, off for the lessons and teleports.
+        self.assertEqual({r for r in c.STAGE_ONE if self.files[r]["objectives_enabled"]}, {"ftl_univ_02", "ftl_univ_03", "photo_univ_08", "film_univ_05"})
+        # Mission.IsInSkateParkTutorial: off on every stage-1 row (the disc sets it 0 on each).
+        self.assertEqual({r for r in c.STAGE_ONE if self.files[r]["skatepark_tutorial"]}, set())
 
     def test_lesson_failure_records_are_hints(self):
         # stage1_traces 4.1: every lesson failure record is in the Hash_ECAEB8E619A68AF3 list, all 57 Hash_B69AF085F7A6D275 lists
@@ -2980,7 +3202,8 @@ class ExportSpeechTest(Scripted):
         with tempfile.TemporaryDirectory() as d:
             summary = c.export(CareerFake(minimal_world(), bank()), Path(d), speech=speech)
             self.assertEqual(summary["speech"], {"wavs": 1, "bytes": 8})
-            self.assertEqual(json.loads((Path(d) / "speech/speech.json").read_text(encoding="utf-8")), {"scripted": {}, "banks": {}, "conditions": {}})
+            self.assertEqual(json.loads((Path(d) / "speech/speech.json").read_text(encoding="utf-8")),
+                             {"scripted": {}, "banks": {}, "conditions": {}, "tuning": {"maincast": {}, "cameraman": {}}})
             self.assertEqual((Path(d) / "speech/one.wav").read_bytes(), b"RIFFxxxx")
             self.assertTrue((Path(d) / "career.json").exists())
 
@@ -3519,7 +3742,7 @@ class SceneBedsDataTest(unittest.TestCase):
 
 # ---------------------------------------------------------------- the menu movies and the Follow the Leader paths (Task 10)
 MOVIES = ("endchallengeoptions endchallenge_small challengefailed_small photoselect skate101 unlockoverlay unlock_milestone unlock_teammate "
-          "challenge_signup hudtutorial spawnskater freeskate_options sk8popup").split()
+          "challenge_signup hudtutorial hudminimap actionoverlay2 spawnskater freeskate_options sk8popup").split()
 
 
 def fake_cache(root, movies, textures=None, unresolved=(), kind="skate3-retail-screen"):
@@ -3537,10 +3760,11 @@ def fake_cache(root, movies, textures=None, unresolved=(), kind="skate3-retail-s
 
 
 class ScreenTableTest(unittest.TestCase):
-    def test_thirteen_movies_each_a_screen_under_data_fe_source(self):
+    def test_fifteen_movies_each_a_screen_under_data_fe_source(self):
         # presentation 1.5 (screens 23 challenge_signup, 33 endchallengeoptions, 34 endchallenge_small, 36 challengefailed_small, 37 skate101,
         # 89 photoselect, 109 unlockoverlay, 111 unlock_milestone, 112 unlock_teammate), freeplay 2.4 (spawnskater), 5.1 (freeskate_options),
-        # the spec's screen 50 (hud2/hudtutorial) and the popup movie sk8popup.
+        # the spec's screen 50 (hud2/hudtutorial), screen 53 (hud2/hudminimap, P16), screen 59 (hud2/actionoverlay2, SI3) and the popup
+        # movie sk8popup.
         self.assertEqual(sorted(c.SCREEN_MOVIES), sorted(MOVIES))
         for name, path in c.SCREEN_MOVIES.items():
             self.assertTrue(path.startswith("screens/") and path.endswith("/" + name), (name, path))
@@ -3631,7 +3855,7 @@ class ScreensPartTest(unittest.TestCase):
         for name in c.SCREEN_MOVIES:
             self.assertTrue(Path(files[f"screens/runtime/{name}.json"]).is_file(), name)
             self.assertNotIn(b"\r", Path(files[f"screens/runtime/{name}.json"]).read_bytes(), name)
-        self.assertEqual(summary["movies"], 13)
+        self.assertEqual(summary["movies"], 15)
         self.assertEqual(summary["files"], len(files))
         self.assertEqual(summary["bytes"], sum(Path(p).stat().st_size for p in files.values()))
 
@@ -3769,8 +3993,8 @@ class ScreensDataTest(unittest.TestCase):
                 self.assertIn("screens/" + rel, self.files, (name, rel))
 
     def test_the_summary_counts_the_movies_and_bytes(self):
-        self.assertEqual(self.summary["movies"], 13)
-        self.assertEqual(sum(1 for k in self.files if k.startswith("screens/runtime/") and k.endswith(".json")), 13)
+        self.assertEqual(self.summary["movies"], 15)
+        self.assertEqual(sum(1 for k in self.files if k.startswith("screens/runtime/") and k.endswith(".json")), 15)
         self.assertEqual(self.summary["bytes"], sum(Path(p).stat().st_size for p in self.files.values()))
 
     def test_the_menu_movies_read_the_same_as_the_installed_ones(self):
@@ -3784,6 +4008,65 @@ class ScreensDataTest(unittest.TestCase):
             for font in manifest["fonts"].values():
                 font["definition"].pop("source", None)
         self.assertEqual(mine, theirs)
+
+
+class PosterLinesTest(unittest.TestCase):
+    """SI11: the sign-up poster's lines for any row (SignUp_GetNumObjectives 0x8264C9C8 / SignUp_GetObjectiveTitle 0x8264D130)."""
+
+    class Objectives:       # skate3_online.Objectives' ref / chain / bin over a few records
+        def __init__(self, records, binary):
+            self.records, self.bin = records, binary
+
+        def ref(self, item):
+            return self.records.get(item)
+
+        def chain(self, r):
+            return r["fields"] if r else {}
+
+    def setUp(self):
+        self.bin = b"\x00" * 16 + b"ID_A\x00ID_B\x00ID_C\x00100\x00"
+        hal = {name: 16 + self.bin[16:].index(name.encode()) for name in ("ID_A", "ID_B", "ID_C", "100")}
+
+        def definition(text, param=None):
+            return {"type": "Sk8::Challenge::tObjectiveDefinition", "data": "%08X" * 5 % (0, 0, 0x10, hal[text], hal[param] if param else 0)}
+        objective = lambda text, param=None, shown=None: {"class": c.OBJECTIVE, "fields": {      # noqa: E731
+            c.OBJECTIVE_DEFINITION: definition(text, param), **({c.DISPLAY_IN_HUD: bool_(shown)} if shown is not None else {})}}
+        self.records = {"%016X%016X" % (1, 0): objective("ID_A", "100"), "%016X%016X" % (2, 0): objective("ID_B", shown=False),
+                        "%016X%016X" % (3, 0): objective("ID_C", shown=True)}
+        group = lambda ids, points=None: {"class": c.OBJECTIVE_GROUP, "fields": {      # noqa: E731
+            c.OBJECTIVES: refs("Attrib::RefSpec", ids), **({c.POINT_REQUIREMENT: int_(points)} if points is not None else {})}}
+        self.records["%016X%016X" % (10, 0)] = group([1, 2])
+        self.records["%016X%016X" % (11, 0)] = group([3], points=1000)
+        self.records["%016X%016X" % (12, 0)] = group([3], points=0)
+        self.obj = self.Objectives(self.records, self.bin)
+
+    def lines(self, kind, **fields):
+        return c.poster_lines(self.obj, fields, kind)
+
+    def test_the_groups_shown_objectives_in_order_and_an_item_that_is_no_group_counts_none(self):
+        p = self.lines(38, **{c.OBJECTIVES_ENABLED: bool_(True), c.OBJECTIVES_OWNED: refs("Attrib::RefSpec", [10, 1]),
+                              c.OBJECTIVES_KILLED_IT: refs("Attrib::RefSpec", [11])})
+        self.assertEqual(p, {"enabled": True, "false": [["ID_A", "100"]], "true": [["ID_C", None]]})
+
+    def test_an_empty_owned_list_takes_the_objectives_list_or_list_type_3_s_other_one(self):
+        self.assertEqual(self.lines(7, **{c.OBJECTIVES: refs("Attrib::RefSpec", [1, 2, 3])})["false"], [["ID_A", "100"], ["ID_C", None]])
+        other = {c.OBJECTIVES: refs("Attrib::RefSpec", [1]), c.OFFLINE_LIST: refs("Attrib::RefSpec", [3]),
+                 c.LIST_TYPE: int_(3, "EA::Reflection::UInt32")}
+        self.assertEqual(self.lines(42, **other), {"enabled": False, "false": [["ID_C", None]], "true": []})
+        self.assertEqual(self.lines(42, **{**other, c.LIST_TYPE: int_(1, "EA::Reflection::UInt32")})["false"], [["ID_A", "100"]])
+
+    def test_own_the_spot_lines_are_its_first_group_s_score_and_none_without_one(self):
+        p = self.lines(c.OWN_THE_SPOT, **{c.OBJECTIVES_OWNED: refs("Attrib::RefSpec", [11]), c.OBJECTIVES_KILLED_IT: refs("Attrib::RefSpec", [12])})
+        self.assertEqual(p["false"], [["ID_OBJECTIVE_BEAT_SCORE", "1000"]])
+        self.assertEqual(p["true"], [None], "PointRequirement 0: #OBJECTIVE NOT VALID!")
+
+    def test_a_death_race_lists_its_own_lines_and_one_when_it_has_none(self):
+        time = {"type": "EA::Reflection::Float", "data": "%08X" % struct.unpack(">I", struct.pack(">f", 75.0))[0]}
+        self.assertEqual(self.lines(c.DEATH_RACE, **{c.RACE_TIME: time}),
+                         {"enabled": False, "false": [["ID_OBJECTIVE_DEATH_RACE_OWN", None]], "true": [["ID_OBJECTIVE_DEATH_RACE_KILL", None, 75.0]]})
+        self.assertEqual(self.lines(c.DEATH_RACE)["true"], [], "no time: no Kill line")
+        listed = self.lines(c.DEATH_RACE, **{c.OBJECTIVES_OWNED: refs("Attrib::RefSpec", [10])})
+        self.assertEqual(listed["false"], [["ID_OBJECTIVE_DEATH_RACE_OWN", None]], "every listed line reads the race's own text")
 
 
 @unittest.skipUnless(os.environ.get("SKATE3_DISC"), "set SKATE3_DISC to the extracted Skate 3 disc folder")

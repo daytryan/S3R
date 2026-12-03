@@ -2,6 +2,7 @@
 mod app;
 mod crash;
 mod credentials;
+mod display;
 mod hero;
 mod maintenance;
 mod pc;
@@ -230,6 +231,12 @@ fn main() {
             // a second launcher was opened (single_instance), or the tray icon clicked: this one comes to the front
             Event::UserEvent(message) if message.get("show").is_some() || message["tray"] == "open" => tray::bring_back(&window),
             Event::UserEvent(message) if message["tray"] == "quit" => { app.shutdown(); *flow = ControlFlow::Exit; }
+            // user 11-12: a build or an update ended (pipeline::notify_message, update::notification). Windows says so
+            // unless the launcher is the window in front, where the page already does.
+            Event::UserEvent(message) if message.get("notify").is_some() => {
+                let text = |key: &str| message["notify"][key].as_str().unwrap_or("").to_owned();
+                if !tray::in_front(&window) { tray::notify(&text("title"), &text("text")); }
+            }
             // F6: the build's progress on the taskbar button, red on an error, a flash when it ends
             Event::UserEvent(message) if message.get("building").is_some() =>  // E1: from pipeline::spawn
                 away(&webview, &window, message["building"] == true, &mut shown),
@@ -267,7 +274,10 @@ fn main() {
                 }
                 away(&webview, &window, app.running.lock().unwrap().is_some(), &mut shown);
             }
-            Event::WindowEvent { window_id, event: WindowEvent::Focused(_), .. } if window_id == window.id() => away(&webview, &window, app.running.lock().unwrap().is_some(), &mut shown),
+            Event::WindowEvent { window_id, event: WindowEvent::Focused(focused), .. } if window_id == window.id() => {
+                if focused { tray::dismiss(); }  // an icon that came only for a notification
+                away(&webview, &window, app.running.lock().unwrap().is_some(), &mut shown);
+            }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
                 app.shutdown();
                 *flow = ControlFlow::Exit;
@@ -325,6 +335,13 @@ mod tests {
         assert!(PAGE.contains("id=\"ver\"") && PAGE.contains("set_animations") && PAGE.contains("fresh:"));
     }
 
+    /// User 11-12: both players need the same version online (skate-steam-relay directory.rs), so the page says what
+    /// playing the old version costs while an update waits.
+    #[test]
+    fn a_waiting_update_says_what_the_old_version_cannot_do() {
+        assert!(PAGE.contains("id=\"old-note\"") && PAGE.contains("you can only play online with others still on version"));
+    }
+
     /// The window has no Windows frame, so every button the page's title bar shows must be an op main.rs carries out.
     #[test]
     fn every_title_bar_button_is_a_real_window_op() {
@@ -373,7 +390,7 @@ mod tests {
             out
         };
         let rows: Vec<Vec<String>> = table.lines().filter(|l| l.trim_start().starts_with('(')).map(quoted).collect();
-        assert_eq!(rows.len(), 18, "the pipeline lists 18 items");
+        assert_eq!(rows.len(), 16, "the pipeline lists 16 items");
         for row in &rows {
             let (id, label) = (&row[0], &row[2]);
             assert!(PAGE.contains(&format!("id: '{id}', label: ")), "page is missing item {id}");

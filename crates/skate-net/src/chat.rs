@@ -49,6 +49,8 @@ fn mark(c: char) -> bool {
 pub fn scrub(text: &str) -> String {
     let mut marks = 0;
     text.chars()
+        // Audit 11-24 (S-T8): the blank braille cell draws as a space but is no whitespace (no trim, no word break).
+        .map(|c| if c == '\u{2800}' { ' ' } else { c })
         .filter(|&c| !hidden(c))
         .filter(|&c| {
             marks = if mark(c) { marks + 1 } else { 0 };
@@ -130,9 +132,17 @@ mod tests {
         for blank in ["\u{200B}\u{200B}", "\u{3164}", "\u{2800}\u{2800}", "\u{301}\u{301}", "\u{115F}", "\u{202E} "] {
             assert_eq!(clean(blank), None, "{blank:?} shows nothing");
         }
-        for ok in ["ti\u{1EBF}ng Vi\u{1EC7}t", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{2764}\u{FE0F}", "\u{1F44D}\u{1F3FD}", "\u{1F1EF}\u{1F1F5}", "\u{5E9}\u{5C1}\u{5BC}", "e\u{301}\u{302}", "\u{2800}\u{2801}", "\u{D55C}\u{AD6D}\u{C5B4} \u{4E2D}\u{6587}", "<3 :) $5"] {
+        for ok in ["ti\u{1EBF}ng Vi\u{1EC7}t", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "\u{2764}\u{FE0F}", "\u{1F44D}\u{1F3FD}", "\u{1F1EF}\u{1F1F5}", "\u{5E9}\u{5C1}\u{5BC}", "e\u{301}\u{302}", "\u{2801}\u{2802}", "\u{D55C}\u{AD6D}\u{C5B4} \u{4E2D}\u{6587}", "<3 :) $5"] {
             assert_eq!(valid(ok), Some(ok), "{ok:?} kept");
         }
+    }
+
+    /// Audit 11-24 (S-T8): the blank braille cell U+2800 draws as a space but is not whitespace, so it passed the scrub:
+    /// gaps no trim removes, and in names a word break the reserved-name check did not see. It is a space.
+    #[test]
+    fn a_blank_braille_cell_is_a_space() {
+        assert_eq!(clean("a\u{2800}b\u{2800}").as_deref(), Some("a b"), "the bar sends a space");
+        assert_eq!(valid("a\u{2800}b"), None, "refused on arrival");
     }
 
     #[test]

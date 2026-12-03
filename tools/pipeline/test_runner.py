@@ -886,11 +886,11 @@ class Runner(unittest.TestCase):
             (install/'maps').mkdir()
             (install/'maps.json').write_text(json.dumps([{'name': 'University'}, {'name': 'Downtown'}]), encoding='utf-8')
             ctx = types.SimpleNamespace(install=install, shared=runner._MARKER)
-            for name in ('Skate_1_San_Vanelona', 'Skate_2_School', 'Maloof_Money_Cup_NYC', 'Skate_2_School'):
+            for name in ('Skate_1_San_Vanelona', 'Skate_2_Maloof', 'Maloof_Money_Cup_NYC', 'Skate_2_Maloof'):
                 (install/'maps'/f'{name}.skate').write_bytes(name.encode())
                 stages.catalog_map(ctx, name)
             self.assertEqual([m['name'] for m in json.loads((install/'maps.json').read_text(encoding='utf-8'))],
-                             ['University', 'Downtown', 'Maloof_Money_Cup_NYC', 'Skate_2_School', 'Skate_1_San_Vanelona'])
+                             ['University', 'Downtown', 'Maloof_Money_Cup_NYC', 'Skate_2_Maloof', 'Skate_1_San_Vanelona'])
 
     def test_a_failure_stops_the_stage_running_beside_it_and_is_reported_once(self):
         started = time.monotonic()
@@ -971,6 +971,18 @@ class Runner(unittest.TestCase):
         saved = (self.base/runner.HASHES).read_text()
         self.assertNotIn('old.pcm', saved)
         self.assertIn('x.txt', saved)  # a, b and c's receipted files stay
+
+    def test_a_finished_build_forgets_receipts_no_stage_owns(self):
+        """A release that drops a stage or a root (the RPCS3 mod's four parks and pad glyphs) leaves their receipts
+        behind. The game's start check reads every receipt, so one such file gone meant a game that refuses to start
+        with no stage to rebuild it. The files stay; only their receipts go."""
+        self.assertTrue(self.build(table([])))
+        marker = json.loads((self.base/'installation.json').read_text())
+        marker['outputs']['stages']['maps/Skate_2_Center.skate'] = {'size': 1, 'sha256': 'x'}
+        (self.base/'installation.json').write_text(json.dumps(marker))
+        self.assertTrue(self.build(table([])))
+        saved = json.loads((self.base/'installation.json').read_text())['outputs']['stages']
+        self.assertEqual(sorted(saved), [f'assets/private/{n}/x.txt' for n in 'abc'])
 
     def test_storage_counts_the_build_cache_and_the_build_tools(self):
         """D4: the launcher's "cache" (work/cache + work/convert) and "tools" (data/tools) piles."""

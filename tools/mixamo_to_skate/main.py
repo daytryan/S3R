@@ -44,8 +44,10 @@ def main(argv=None):
     parser.add_argument('--noninteractive',action='store_true')
     parser.add_argument('--library-import',type=Path,help='Import into the game character library')
     parser.add_argument('--result',type=Path,help='Game import result file')
+    parser.add_argument('--name',help='Library name for the imported model (default: the file name)')
+    parser.add_argument('--refresh-online',type=Path,help='Write missing online copies in this game library')
     args = parser.parse_args(argv)
-    if args.library_import:
+    if args.library_import or args.refresh_online:
         from library_import import run
         return run(args,app_root())
     gui = not args.noninteractive and (not args.files or getattr(sys,'frozen',False))

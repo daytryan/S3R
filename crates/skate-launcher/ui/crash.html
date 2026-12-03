@@ -7,11 +7,14 @@
   --deck-2: #22252a;
   --rail: #0e0f12;
   --line: #2c2f36;
+  --line-2: #3b3f47;
   --chalk: #ecebe5;
-  --dust: #9a9da5;
+  --dust: #a3a6ad;
   --coping: #f4c234;
+  --coping-hi: #f8d15a;
   --coping-ink: #1b1505;
-  --bad: #ec5f5f;
+  --coping-dark: #c99a1c;
+  --bad: #f07272;
   --display: "Big Shoulders Display", Bahnschrift, "Arial Narrow", Impact, sans-serif;
   --body: "Barlow", "Segoe UI", system-ui, sans-serif;
   --mono: "IBM Plex Mono", "Cascadia Mono", ui-monospace, Consolas, monospace;
@@ -32,7 +35,7 @@ p, h1, h2 { margin: 0; }
 .wbtns { margin-left: auto; display: flex; align-self: stretch; }
 .wbtns button { width: 46px; border: 0; background: none; color: var(--dust); display: grid; place-items: center; cursor: default; transition: background-color .15s, color .15s; }
 .wbtns button:hover { background: var(--deck-2); color: var(--chalk); }
-.wbtns button.close:hover { background: var(--bad); color: #fff; }
+.wbtns button.close:hover { background: #c42b1c; color: #fff; }
 .wbtns svg { width: 10px; height: 10px; }
 
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 14px; padding: 22px 24px 20px; border-top: 3px solid var(--bad); }
@@ -41,11 +44,12 @@ main { animation: rise .2s var(--snap); }
 .head { font: 800 clamp(24px, 4.4vw, 32px)/1.05 var(--display); letter-spacing: .02em; text-transform: uppercase; overflow-wrap: anywhere; }
 .log { flex: 1; min-height: 0; margin: 0; overflow: auto; background: var(--grip); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font: 12px/1.55 var(--mono); color: var(--dust); white-space: pre; }
 .go { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
-.primary { border: 0; border-radius: 6px; background: var(--coping); color: var(--coping-ink); font: 900 19px/1 var(--display); letter-spacing: .04em; text-transform: uppercase; padding: 12px 22px 11px; cursor: pointer; box-shadow: inset 0 -3px 0 #c99a1c; transition: background-color .15s, transform .1s; }
-.primary:hover:not(:disabled) { background: #f7cd52; }
-.primary:active:not(:disabled) { transform: translateY(1px); box-shadow: inset 0 -1px 0 #c99a1c; }
+/* the launcher's Play button and its outlined buttons, at this window's size */
+.primary { border: 0; border-radius: 8px; background: var(--coping); color: var(--coping-ink); font: 600 16px/1 var(--body); letter-spacing: .06em; text-transform: uppercase; padding: 14px 24px; cursor: pointer; box-shadow: inset 0 -3px 0 var(--coping-dark); transition: background-color .15s, transform .1s; }
+.primary:hover:not(:disabled) { background: var(--coping-hi); }
+.primary:active:not(:disabled) { transform: translateY(1px); box-shadow: inset 0 -1px 0 var(--coping-dark); }
 .primary:disabled { cursor: default; filter: saturate(.4) brightness(.8); }
-.ghost { background: none; border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; color: var(--chalk); font-weight: 600; cursor: pointer; transition: border-color .2s, background-color .2s; }
+.ghost { background: none; border: 1px solid var(--line-2); border-radius: 8px; padding: 10px 16px; color: var(--chalk); font-weight: 600; cursor: pointer; transition: border-color .2s, background-color .2s; }
 .ghost:hover { border-color: var(--dust); background: var(--deck-2); }
 .ghost.end { margin-left: auto; }
 .note { color: var(--dust); font-size: 13px; }

@@ -18,7 +18,55 @@ with patch.dict(sys.modules, {'rx2_fast': None}):
     spec.loader.exec_module(scalar)
 
 
+import rx2_parser
+
+
+def rx2_texture(width, height, raw, packed):
+    """A one-texture Xbox RX2: TOC (data record, texture record), the texture's info block with its fetch constant at
+    +28 (tiled, A8R8G8B8, size, word 5 bit 11 = packed mips), then the data."""
+    info = bytearray(52)
+    info[28], info[35] = 0x80, 0x86
+    struct.pack_into('>I', info, 36, (width - 1) | (height - 1) << 13)
+    struct.pack_into('>I', info, 48, packed << 11)
+    table = 0x60
+    head = bytearray(table)
+    head[:7] = rx2_parser.MAGIC_X360
+    struct.pack_into('>I', head, 0x20, 2)
+    struct.pack_into('>I', head, 0x30, table)
+    struct.pack_into('>I', head, 0x44, table + 48 + 52)
+    toc = struct.pack('>5iI', 0, 0, len(raw), 0, 0, 0x10031) + struct.pack('>5iI', table + 48, 0, 0, 0, 0, 0x200E8)
+    return bytes(head) + toc + bytes(info) + raw
+
+
+def packed_tile(width, height, x0, y0):
+    """A tiled 32x32 A8R8G8B8 tile holding a width x height image at (x0, y0); the image's RGBA as decoded."""
+    tile, image = bytearray(32 * 32 * 4), bytearray()
+    for y in range(height):
+        for x in range(width):
+            r, g = 1 + 7 * x, 1 + 13 * y
+            at = ((y0 + y) * 32 + x0 + x) * 4
+            tile[at:at + 4] = bytes((255, r, g, 9))  # A R G B
+            image += bytes((r, g, 9, 255))
+    return scalar._tile360(bytes(tile), 32, 4), bytes(image)
+
+
 class TextureDecodeTests(unittest.TestCase):
+    def test_a_packed_mips_base_level_sits_16_texels_into_its_tile(self):
+        # Xenos packs every level whose short side is 16 texels or less into one 32x32 tile, the base level 16 texels
+        # across when square or taller, 16 down when wider (Skate 2's 8x8 flares, 32x16 and 128x16 fences).
+        for width, height, x0, y0 in ((8, 8, 16, 0), (16, 16, 16, 0), (32, 16, 0, 16), (8, 16, 16, 0)):
+            raw, image = packed_tile(width, height, x0, y0)
+            for decoder in (scalar, rx2_parser):
+                with self.subTest(size=(width, height), decoder=decoder.__name__):
+                    texture, = decoder.parse_rx2(rx2_texture(width, height, raw, packed=1)).textures
+                    self.assertEqual(texture.rgba, image)
+
+    def test_a_small_texture_without_packed_mips_starts_at_the_tile_corner(self):
+        raw, image = packed_tile(8, 8, 0, 0)
+        for decoder in (scalar, rx2_parser):
+            texture, = decoder.parse_rx2(rx2_texture(8, 8, raw, packed=0)).textures
+            self.assertEqual(texture.rgba, image)
+
     def test_padding_cannot_overwrite_visible_rows(self):
         for width, pitch in ((w, p) for w in (4, 8, 16, 32) for p in (2, 4, 8, 16)):
             with self.subTest(width=width, pitch=pitch):

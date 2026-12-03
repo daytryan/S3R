@@ -253,6 +253,15 @@ pub(crate) fn bounds(p: ContactPrimitive) -> (Vec3, f32) {
         }
     }
 }
+/// The fastest another player's body part or car moves (m/s) and spins (rad/s) as far as our collisions go.
+pub(crate) const PROXY_SPEED: f32 = 60.;
+pub(crate) const PROXY_SPIN: f32 = 100.;
+/// Audit 11-09: at a real skater's speeds at most. The wire allows 250 m/s and 500 rad/s, and a modified player's parts
+/// at those flung whoever they touched.
+fn limit(v: [f32; 3], max: f32) -> [f32; 3] {
+    let length = Vec3::from_array(v).length();
+    if length > max { v.map(|x| x * max / length) } else { v }
+}
 #[derive(Default)]
 pub(crate) struct Proxies {
     pub bodies: Vec<BodySnapshot>,
@@ -331,9 +340,10 @@ impl Proxies {
             };
             b.rates.world_inverse_inertia =
                 world_inverse_inertia(b.rates.basis, b.inertia.inverse_tensor);
-            b.rates.position = add(vector(wire.pose.p), vector(wire.velocity.map(|v| v * age)));
-            b.rates.linear_velocity = vector(wire.velocity);
-            b.rates.angular_velocity = vector(wire.angular);
+            let (linear, angular) = (limit(wire.velocity, PROXY_SPEED), limit(wire.angular, PROXY_SPIN));
+            b.rates.position = add(vector(wire.pose.p), vector(linear.map(|v| v * age)));
+            b.rates.linear_velocity = vector(linear);
+            b.rates.angular_velocity = vector(angular);
             b.rates.force_acceleration = Vector3::ZERO;
             b.rates.torque_acceleration = Vector3::ZERO;
             b.state_flags = 4;
@@ -397,8 +407,9 @@ impl Proxies {
         ]);
         body.rates.world_inverse_inertia =
             world_inverse_inertia(body.rates.basis, body.inertia.inverse_tensor);
-        body.rates.linear_velocity = vector(shape.velocity);
-        body.rates.angular_velocity = vector(shape.angular);
+        // Audit 11-24 (G-5): a remote car at the same limits as a remote skater's parts.
+        body.rates.linear_velocity = vector(limit(shape.velocity, PROXY_SPEED));
+        body.rates.angular_velocity = vector(limit(shape.angular, PROXY_SPIN));
         body.rates.force_acceleration = Vector3::ZERO;
         body.rates.torque_acceleration = Vector3::ZERO;
         body.state_flags = 4;

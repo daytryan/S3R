@@ -31,6 +31,14 @@
 //! [`Interp::hooks`]; it runs the function natively, sets the result registers, and the
 //! interpreter resumes at LR. Anything the interpreter cannot decode or reach is an [`Error`] naming
 //! the address, never a silent skip.
+//!
+//! ## Without the interpreter
+//!
+//! The instruction set is the `interpreter` feature: the oracle the ports are checked against, in
+//! tests and dev builds that ask for it. The shipped game builds without it, and in a dev build
+//! `SKATE_AUDIO_NATIVE` runs the same way ([`native`]): [`Interp::call`] then only runs hooks (the
+//! ports and the hosted services) and stops with an [`Error`] at anything else.
+#![cfg_attr(not(any(test, feature = "interpreter")), allow(dead_code, unused_imports))]
 
 use std::arch::x86_64::*;
 use std::collections::HashSet;
@@ -154,6 +162,68 @@ pub struct CallTrace {
     /// Each open call's site (the linking branch), parallel to `stack`; a branch to `site + 4`
     /// closes it (so tail calls and helper-ended epilogues pop exactly the frames they end).
     pub sites: Vec<u32>,
+    /// With `count`: the instructions each call ran itself, by target (the host's own call by its entry).
+    pub instructions: std::collections::BTreeMap<u32, u64>,
+    pub count: bool,
+}
+
+impl CallTrace {
+    /// `pending` instructions to the innermost call opened since `base` (else to `entry`, the host's own call).
+    fn credit(&mut self, entry: u32, base: usize, pending: &mut u64) {
+        if *pending != 0 {
+            let at = if self.stack.len() > base { self.stack[self.stack.len() - 1] } else { entry };
+            *self.instructions.entry(at).or_default() += std::mem::take(pending);
+        }
+    }
+
+    /// Move this trace's counts into the process [`profile`].
+    fn publish(&mut self) {
+        if let Ok(mut profile) = PROFILE.lock() {
+            for (at, n) in std::mem::take(&mut self.calls) {
+                profile.entry(at).or_default()[0] += n;
+            }
+            for (at, n) in std::mem::take(&mut self.instructions) {
+                profile.entry(at).or_default()[1] += n;
+            }
+        }
+    }
+}
+
+/// Whether code no hook serves stops instead of being interpreted: always without the `interpreter`
+/// feature (the shipped game); with it, under `SKATE_AUDIO_NATIVE` (and never while
+/// `SKATE_AUDIO_SHADOW` needs the originals).
+pub fn native() -> bool {
+    if !cfg!(any(test, feature = "interpreter")) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SKATE_AUDIO_NATIVE").is_some() && std::env::var_os("SKATE_AUDIO_SHADOW").is_none())
+}
+
+/// `SKATE_AUDIO_INTERPRETED` (development; never with [`native`] or under `SKATE_AUDIO_SHADOW`): the
+/// audio as it ran before the native port, for timing against it: no side or engine port, and the
+/// engine's reverb process, reverb task and modulators as original code.
+pub fn interpreted() -> bool {
+    if native() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SKATE_AUDIO_INTERPRETED").is_some() && std::env::var_os("SKATE_AUDIO_SHADOW").is_none())
+}
+
+/// `SKATE_AUDIO_PROFILE`: every interpreter counts each guest call's own instructions into [`profile`] (the native
+/// port's measurement, user 11-05).
+pub fn profiling() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SKATE_AUDIO_PROFILE").is_some())
+}
+
+static PROFILE: std::sync::Mutex<std::collections::BTreeMap<u32, [u64; 2]>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// While [`profiling`]: (calls, own instructions) for every guest function any interpreter has run.
+pub fn profile() -> std::collections::BTreeMap<u32, [u64; 2]> {
+    PROFILE.lock().map(|p| p.clone()).unwrap_or_default()
 }
 
 impl Default for Interp {
@@ -270,41 +340,8 @@ fn lvsr(sh: u32) -> u128 {
     from_bytes(std::array::from_fn(|k| (16 - sh + k as u32) as u8))
 }
 
-/// `lfs`: single to double **by bits**. A format conversion, not arithmetic, so the hardware
-/// keeps denormals and signalling NaNs exactly; `f32 as f64` would be `cvtss2sd` under the call's
-/// DAZ and flush them. (A port's `lfs ; stfs` pair folds away in LLVM and keeps them too.)
-fn lfs_value(bits: u32) -> f64 {
-    let sign = ((bits >> 31) as u64) << 63;
-    let exp = (bits >> 23) & 0xFF;
-    let mant = (bits & 0x7F_FFFF) as u64;
-    match exp {
-        0xFF => f64::from_bits(sign | (0x7FF << 52) | (mant << 29)),
-        0 => {
-            // mant * 2^-149: both operands and the product are normal doubles, so DAZ/FTZ can't bite.
-            let v = mant as f64 * f64::from_bits((1023 - 149) << 52);
-            f64::from_bits(sign | v.to_bits())
-        }
-        _ => f64::from_bits(sign | ((exp as u64 + 1023 - 127) << 52) | (mant << 29)),
-    }
-}
-
-/// `stfs`: double to single bits, rounding like [`fp::single_to_bits`] but without the call's FTZ,
-/// so a value in the single-denormal range is stored denormal as the hardware stores it, and a NaN
-/// keeps its payload unquieted.
-fn stfs_bits(x: f64) -> u32 {
-    let b = x.to_bits();
-    let sign = ((b >> 63) as u32) << 31;
-    if x.is_nan() {
-        return sign | 0x7F80_0000 | ((b >> 29) as u32 & 0x7F_FFFF);
-    }
-    let a = x.abs();
-    if a != 0.0 && a < f32::MIN_POSITIVE as f64 {
-        // |x| * 2^149 is exact; rounding it to an integer is the single's denormal mantissa (2^23
-        // rounds up into the smallest normal, whose bits are the same integer).
-        return sign | (a * f64::from_bits((1023 + 149) << 52)).round_ties_even() as u32;
-    }
-    (x as f32).to_bits()
-}
+/// `lfs` and `stfs`: the format conversions the ports use too ([`crate::fp`]), by bits.
+use crate::fp::{single_from_bits as lfs_value, single_to_bits as stfs_bits};
 
 /// Scalar float lane view.
 #[inline]
@@ -327,7 +364,7 @@ impl Interp {
             step_limit: 200_000_000,
             steps: 0,
             mxcsr: vmx::VMX_CSR,
-            trace: None,
+            trace: profiling().then(|| CallTrace { count: true, ..CallTrace::default() }),
             fused_vmx: false,
         }
     }
@@ -394,6 +431,9 @@ impl Interp {
         let csr = vmx::get_mxcsr();
         vmx::set_mxcsr(self.mxcsr | rounding_bits(self.cpu.fpscr));
         let result = self.run(g, host);
+        if let Some(trace) = self.trace.as_mut().filter(|_| profiling()) {
+            trace.publish();
+        }
         vmx::set_mxcsr(csr);
         self.cpu.lr = saved_lr;
         self.cpu.pc = saved_pc;
@@ -401,11 +441,20 @@ impl Interp {
         result.map(|()| self.cpu.r[3])
     }
 
+    #[cfg_attr(not(any(test, feature = "interpreter")), allow(unused_variables))]
     fn run(&mut self, g: &mut Guest, host: &mut dyn Host) -> Result<()> {
         let budget = self.steps + self.step_limit;
+        // CallTrace::count: instructions owed to the innermost open call, credited whenever it changes.
+        let entry = self.cpu.pc;
+        let (counting, base) = self.trace.as_ref().map_or((false, 0), |t| (t.count, t.stack.len()));
+        let mut pending = 0u64;
         if self.hooks.contains(&self.cpu.pc) {
             self.run_hook(g, host, self.cpu.pc)?;
         }
+        if self.cpu.pc != RETURN_SENTINEL && native() {
+            return Err(Error::new(self.cpu.pc, "not ported: the audio runs without the interpreter"));
+        }
+        #[cfg(any(test, feature = "interpreter"))]
         while self.cpu.pc != RETURN_SENTINEL {
             if self.steps >= budget {
                 return Err(Error::new(
@@ -414,6 +463,7 @@ impl Interp {
                 ));
             }
             self.steps += 1;
+            pending += u64::from(counting);
             let pc = self.cpu.pc;
             let w = g.fetch(pc).map_err(|e| Error::new(pc, format!("fetch: {}", e.message)))?;
             match self.step(g, w) {
@@ -425,10 +475,12 @@ impl Interp {
                         if w & 1 != 0 && (op == 16 || op == 18 || (op == 19 && (xo == 16 || xo == 528))) {
                             *trace.calls.entry(target).or_default() += 1;
                             if !hooked {
+                                trace.credit(entry, base, &mut pending);
                                 trace.stack.push(target);
                                 trace.sites.push(pc);
                             }
                         } else if let Some(depth) = trace.sites.iter().rposition(|s| s.wrapping_add(4) == target) {
+                            trace.credit(entry, base, &mut pending);
                             trace.stack.truncate(depth);
                             trace.sites.truncate(depth);
                         }
@@ -447,6 +499,9 @@ impl Interp {
                     return Err(self.with_stack(e));
                 }
             }
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.credit(entry, base, &mut pending);
         }
         Ok(())
     }
@@ -538,6 +593,7 @@ impl Interp {
     // ------------------------------------------------------------------------------ one step
 
     /// Execute one instruction. `Ok(Some(target))` is a taken branch.
+    #[cfg(any(test, feature = "interpreter"))]
     fn step(&mut self, g: &mut Guest, w: u32) -> Result<Option<u32>> {
         let pc = self.cpu.pc;
         let op = w >> 26;

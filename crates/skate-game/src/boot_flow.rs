@@ -315,6 +315,8 @@ pub(crate) struct Flow {
     unlock_popup: Option<bool>,
     /// Coach Frank asks about Skate School: only with story mode in the build (its lessons are career rows).
     skate_school: bool,
+    /// D4 (`Not retail (user 10-20)`): a returning install whose career has no Coach Frank answer is asked it once.
+    coach_frank: bool,
     /// Settings > Gameplay > Skip Intro ([`Flow::skip_intro`]): the load goes straight on, past Press Start.
     skip_intro: bool,
     out: Vec<Command>,
@@ -341,6 +343,7 @@ impl Flow {
             default_boss: "The Legend".into(),
             unlock_popup: None,
             skate_school: crate::skate3_career::STORY_MODE,
+            coach_frank: false,
             skip_intro: false,
             out: Vec::new(),
         };
@@ -385,6 +388,25 @@ impl Flow {
     /// The Skate 3 career is on: a new career asks Unlock Everything?, its cursor on `saved` (Earn It when false).
     pub(crate) fn ask_unlock_everything(&mut self, saved: bool) {
         self.unlock_popup = Some(saved);
+    }
+    /// D4: the career has no Coach Frank answer (career.json `tutorial: null`): a returning boot asks it before the load
+    /// (the same screen, CoachFrank; Yes stays for the basics).
+    pub(crate) fn ask_coach_frank(&mut self) {
+        self.coach_frank = self.skate_school;
+    }
+    /// The career's questions on this boot: `career` is (Unlock Everything's saved answer, no Coach Frank answer yet)
+    /// with the Skate 3 career on (spec 11.1, D4). Without the career's export Coach Frank offers no Skate School, as a
+    /// build without story mode: its lessons are career rows, and an export added later asks the question then (D4).
+    pub(crate) fn career(&mut self, career: Option<(bool, bool)>) {
+        match career {
+            Some((everything, unanswered)) => {
+                self.ask_unlock_everything(everything);
+                if unanswered {
+                    self.ask_coach_frank();
+                }
+            }
+            None => self.skate_school = false,
+        }
     }
     /// Unlock Everything? opens on Unlock Everything (else Earn It).
     pub(crate) fn unlock_cursor_on_yes(&self) -> bool {
@@ -496,6 +518,10 @@ impl Flow {
                 if self.first_boot {
                     self.step = Step::Welcome(WelcomeState::Difficulty);
                     self.emit(Command::Open(Screen::Welcome));
+                } else if std::mem::take(&mut self.coach_frank) {
+                    // D4: the question alone (no Coach Frank movie); its answer finishes as on a new career.
+                    self.step = Step::CoachFrank;
+                    self.emit(Command::Open(Screen::CoachFrank));
                 } else {
                     self.finish();
                 }
@@ -1172,6 +1198,33 @@ pub(crate) mod tests {
         assert_eq!(f.cover(), 1.);
     }
 
+    /// D4: a returning install whose career has no Coach Frank answer is asked it once after the autosave notice (the
+    /// screen alone, no movie), and the answer finishes the boot; without the ask nothing changes.
+    #[test]
+    fn an_old_install_without_an_answer_is_asked_coach_franks_question_once() {
+        for (ask, pick) in [(true, 0), (true, 1), (false, 0)] {
+            let mut f = flow(false);
+            if ask {
+                f.ask_coach_frank();
+            }
+            to_title(&mut f);
+            press_start(&mut f, Source::Pad(0));
+            ticks(&mut f, 1, true);
+            f.popup_select();
+            f.take();
+            let asked = ask && f.skate_school;
+            if asked {
+                assert_eq!(ticks(&mut f, 1, true), [Command::Open(Screen::CoachFrank)]);
+                f.menu_select(pick);
+                assert_eq!(f.take(), [Command::Close(Screen::CoachFrank), Command::LoadingTag(true)]);
+            } else {
+                assert_eq!(ticks(&mut f, 1, true), [Command::LoadingTag(true)]);
+            }
+            let tutorial = asked.then_some(pick == 0);
+            assert_eq!(ticks(&mut f, 25, true), [Command::Finish(Outcome { first_boot: false, team_name: None, tutorial, boss_name: None })]);
+        }
+    }
+
     /// The FE audio state the top slot's collection sets (bed 23 plays while it is 10).
     #[test]
     fn audio_state_follows_the_top_fe_slot() {
@@ -1440,5 +1493,26 @@ pub(crate) mod tests {
         assert_eq!(Movie::CoachFrankIntro.volume(), 0.6);
         assert_eq!(Movie::Intro.skip_after(), Some(f32::from_bits(0x461C_4000) as u32));
         assert_eq!(Movie::Attract.skip_after(), Some(f32::from_bits(0x459C_4000) as u32));
+    }
+
+    /// Minor (final review 11-07): without the career's export a new boot's Coach Frank offers no Skate School and loads
+    /// the game, as a build without story mode does; with the career its questions stay.
+    #[test]
+    fn without_the_careers_export_coach_frank_is_skipped() {
+        let mut f = flow(true);
+        f.career(None);
+        f.take();
+        f.step = Step::CreateSkater;
+        f.create_skater_closed();
+        assert_eq!(f.take(), [Command::LoadingTag(true)]);
+        assert!(matches!(f.step, Step::GameLoad { .. }));
+        assert_eq!(f.outcome.tutorial, None);
+        let mut g = flow(true);
+        g.career(Some((true, false)));
+        assert!(g.unlock_cursor_on_yes(), "Unlock Everything? on its saved answer");
+        g.take();
+        g.step = Step::CreateSkater;
+        g.create_skater_closed();
+        assert_eq!(g.step == Step::CoachFrankMovie, crate::skate3_career::STORY_MODE, "the career's boot keeps Coach Frank");
     }
 }

@@ -414,7 +414,7 @@ fn push_to_talk(
     let pad = crate::input::platform::PTT_PAD_HELD.swap(0, Relaxed) != 0;
     // The loopback test's clip talks all the time.
     let held = voice.hooks.clip.is_some() || ptt_held(&keys, &mouse, menu.ptt_key(), pad, focused, typing);
-    voice.shared.ptt.store(held, Relaxed);
+    voice.shared.set_ptt(held);
 }
 
 /// Each frame: start, restart or stop the engine; hand it the session and the settings; read back what it publishes.
@@ -470,11 +470,15 @@ fn run(
         }
         let dump = voice.hooks.dump.as_deref().and_then(|path| Dump::create(path).map_err(|e| error!("SKATE_VOICE_DUMP: {e}")).ok());
         let io = Box::new(Output { send, live: voice.output.clone(), dump });
-        voice.running = Some((engine::spawn(voice.shared.clone(), mic, incoming, io), capture));
+        match engine::spawn(voice.shared.clone(), mic, incoming, io) {
+            Ok(thread) => voice.running = Some((thread, capture)),
+            // `running` stays empty: the retry above starts it again.
+            Err(e) => error!("Voice chat could not start its thread: {e}"),
+        }
     }
     let shared = &voice.shared;
     *lock(&shared.config) = config;
-    *lock(&shared.route) = net.voice_route(crate::player_list::blocked);
+    *lock(&shared.route) = net.voice_route(|endpoint, actor| crate::player_list::blocked(endpoint) || crate::player_list::barred(actor));
     *lock(&shared.listen) = net.voice_listen();
     let bot = |m: &Member| voice.hooks.mute_bot && m.name == "Bot";
     *lock(&shared.volumes) = (roster.members.iter().filter(|m| m.actor != roster.local_actor && !bot(m)))

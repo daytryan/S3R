@@ -213,7 +213,7 @@ fn apply(
     forced: Res<Forced>,
 ) {
     let retail = retail.is_some_and(|r| r.0);
-    let on = retail && !customiser.is_some_and(|c| c.open) && authored_night.is_empty();
+    let on = retail && !customiser.is_some_and(|c| c.in_room()) && authored_night.is_empty();
     // Steps of 30 game seconds (0.4 s real): characters' materials change a few
     // times a second, not every frame.
     let hour = forced.hours.get(forced.shown).copied().or(clock.map(|c| c.hour)).map_or(12., |h| (h * 120.).round() / 120.);

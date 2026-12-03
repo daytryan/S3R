@@ -204,6 +204,9 @@ pub(crate) enum Setting {
     Units,
     /// Retail Game Settings "Subtitles" (ID_GAMESETTINGS_SUBTITLES): the movies' subtitle lines.
     Subtitles,
+    /// Retail Game Settings "Minimap" (ID_GAMESETTINGS_MINIMAP_TOGGLE, profile +0x9E, toggled 0x8260C7A0, default on
+    /// 0x824FFB28): skate3_minimap's IsEnabled reads it outside the career and Party Play (0x82665278).
+    Minimap,
     /// Not retail (3.3): Discord Rich Presence on or off.
     DiscordStatus,
     /// Not retail (online safety 3.12, 3.2): online Text Chat, Chat From (Everyone / Friends) and Custom Models
@@ -351,6 +354,8 @@ pub(crate) struct GraphicsSettings {
     on_screen_help: [bool; 2],
     /// Subtitles (retail game settings +157; 0 for English, so off).
     subtitles: bool,
+    /// Minimap (retail +0x9E; on by default, 0x824FFB28).
+    minimap: bool,
     /// Discord Rich Presence (discord_presence.rs): what you play, shown to your Discord friends. Owner decision: on keeps
     /// the earlier behaviour.
     discord_status: bool,
@@ -439,6 +444,7 @@ impl Default for GraphicsSettings {
             imperial: true,
             on_screen_help: [false; 2],
             subtitles: false,
+            minimap: true,
             discord_status: true,
             chat: true,
             chat_filter: true,
@@ -472,8 +478,12 @@ impl GraphicsSettings {
     /// Not retail (user 10-12): a first run starts in exclusive Fullscreen, measured faster than Borderless on the
     /// RTX 2050 (University 159 -> 176 FPS, Skate 1 San Vanelona 116 -> 122). 1080p, or the monitor's own mode when it
     /// has no 1080p one (fullscreen_mode falls back to Current).
-    fn first_run(device: wgpu::DeviceType) -> Self {
-        let base = Self { display_mode: DisplayMode::Fullscreen, width: 1920, height: 1080, ..Self::default() };
+    /// AMD cards (`vendor` 0x1002) start in Borderless instead (12-02, user: non-NVIDIA cards must not crash): exclusive
+    /// Fullscreen lost the graphics device 2 s after start on a Radeon 680M (driver 23.20; Borderless and Windowed
+    /// ran), as in the 10-26 report from an RX 6700S. Choosing Fullscreen in Settings is unchanged.
+    fn first_run(device: wgpu::DeviceType, vendor: u32) -> Self {
+        let display_mode = if vendor == 0x1002 { DisplayMode::Borderless } else { DisplayMode::Fullscreen };
+        let base = Self { display_mode, width: 1920, height: 1080, ..Self::default() };
         match device {
             wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu => {
                 info!("Integrated GPU: first-run graphics start on FXAA, Low shadows and 4x anisotropy");
@@ -618,6 +628,8 @@ pub(crate) struct Menu {
     pending: Option<(usize, i32)>,
     /// The crossbar consumed this frame's press; the panel must not act on it again.
     handed_off: bool,
+    /// The next Load map is an online pick's (online_session): not a career arrival (spec 6.0).
+    pub(crate) online_pick: bool,
     /// A guest in an online session: the host's difficulty, weather and time of day apply, and the player can't
     /// change them (online_moves).
     pub(crate) guest: bool,
@@ -635,6 +647,9 @@ pub(crate) struct Menu {
     pub(crate) vibration_buzz: bool,
     /// Bumped by every settings change: the paused world (camera::present) renders afresh to show it.
     pub(crate) revision: u64,
+    /// The HUD elements as 0x825DA2A0 last set them when not by the option's own toggle (story mode Task 36, freeplay2
+    /// Q2): Resume Career shows them without writing the option (Some(true)); None follows the option. Never saved.
+    hud_shown: Option<bool>,
     /// Connected displays, by name (list_monitors); the picker's 8-row limit keeps the first seven.
     monitors: Vec<MonitorInfo>,
     /// This GPU runs DLSS (dlss.rs sets it in `dlss` feature builds); false hides the DLSS row and ignores the setting.
@@ -859,7 +874,19 @@ impl Menu {
         FOG[self.settings.fog as usize].1
     }
     pub(crate) fn hud_visible(&self) -> bool {
+        self.hud_shown.unwrap_or(self.settings.hud)
+    }
+    /// Game Settings' HUD option itself ([[0x8306707C]+0xA4], freeplay2 Q2).
+    pub(crate) fn hud_option(&self) -> bool {
         self.settings.hud
+    }
+    /// 0x825DA2A0 from Go Skate! (None: the option's) or Resume Career (Some(true)), never writing the option.
+    pub(crate) fn show_hud(&mut self, shown: Option<bool>) {
+        self.hud_shown = shown;
+    }
+    /// The override [`Menu::show_hud`] set, if any.
+    pub(crate) fn hud_override(&self) -> Option<bool> {
+        self.hud_shown
     }
     /// The game (1, 2 or 3) whose HUD shows on a map made for `map_game`.
     pub(crate) fn hud_game(&self, map_game: u8) -> u8 {
@@ -872,6 +899,10 @@ impl Menu {
     #[cfg(test)]
     pub(crate) fn effects(&self) -> [bool; 5] {
         self.settings.effects
+    }
+    /// Settings > Minimap (skate3_minimap::enabled).
+    pub(crate) fn minimap(&self) -> bool {
+        self.settings.minimap
     }
     pub(crate) fn hall_of_meat(&self) -> bool {
         self.settings.hall_of_meat
@@ -1041,6 +1072,7 @@ impl Menu {
             // ID_GAMESETTINGS_UNITS_METRIC / _IMPERIAL, in the option's value order (0, 1).
             Setting::Units => (vec!["Metric".into(), "Imperial".into()], usize::from(s.imperial)),
             Setting::Subtitles => on_off(s.subtitles),
+            Setting::Minimap => on_off(s.minimap),
             Setting::DiscordStatus => on_off(s.discord_status),
             Setting::Chat => (CHAT_CHOICES.map(String::from).to_vec(), if !s.chat { 0 } else if s.chat_filter { 1 } else { 2 }),
             Setting::ChatFrom => (vec!["Everyone".into(), "Friends".into()], usize::from(s.chat_friends)),
@@ -1232,6 +1264,8 @@ impl Menu {
             Setting::Vibration => self.vibration_buzz |= index == 1 && !self.settings.vibration,
             // Not saved: it runs while a page shows its row (core_menu::keeps_mic_test).
             Setting::MicTest => self.mic_test = index == 1,
+            // 0x8260C8D0: the option's own toggle shows or hides the HUD elements at once (0x825DA2A0).
+            Setting::Hud => self.hud_shown = None,
             _ => {}
         }
         self.settings = self.picked(setting, index);
@@ -1301,6 +1335,7 @@ impl Menu {
             Setting::HallOfMeat => s.hall_of_meat = on,
             Setting::Units => s.imperial = on,
             Setting::Subtitles => s.subtitles = on,
+            Setting::Minimap => s.minimap = on,
             Setting::DiscordStatus => s.discord_status = on,
             Setting::Chat => (s.chat, s.chat_filter) = (index >= 1, index != 2),
             Setting::ChatFrom => s.chat_friends = on,
@@ -1439,7 +1474,10 @@ fn load_settings(config: &crate::config::Config, adapter: &RenderAdapter) -> (Pa
     let path = crate::saves::settings_dir(&config.asset_root).join("graphics.json");  // Not retail (user 10-13)
     let settings = match crate::saves::load_json::<GraphicsSettings>(&path) {
         crate::saves::Loaded::Loaded(s) | crate::saves::Loaded::Restored(s, _) => s,
-        crate::saves::Loaded::Missing => GraphicsSettings::first_run(adapter.get_info().device_type),
+        crate::saves::Loaded::Missing => {
+            let info = adapter.get_info();
+            GraphicsSettings::first_run(info.device_type, info.vendor)
+        }
         crate::saves::Loaded::Damaged(_) | crate::saves::Loaded::Unreadable => GraphicsSettings::default(),
     }
     .validated();
@@ -1650,6 +1688,34 @@ fn publish(settings: &GraphicsSettings) {
     crate::player_list::VOICE_FRIENDS.store(settings.voice_friends_only, Ordering::Relaxed);
     crate::input::platform::PTT_PAD.store(if settings.voice_chat { settings.ptt_pad } else { 0 }, Ordering::Relaxed);
 }
+/// The camera that presents the frame: the world's image (SceneView) and every UI node, the APT canvases' composites
+/// among them (bevy_ui ignores RenderLayers). APT-GAMMA (lead 11-09): its UI pass blends in gamma, as the console's UI
+/// does on its gamma-encoded frame buffer (GammaBlend::Ui, vendor/README.md); an opaque image (the world's frame, a
+/// movie) shows byte for byte as before.
+pub(crate) fn presentation_camera() -> impl Bundle {
+    (Camera2d, Msaa::Off, IsDefaultUiCamera, bevy::render::view::GammaBlend::Ui)
+}
+/// The GAME MENU panel, hidden until opened (labels), on the presentation camera `output`.
+fn spawn_menu(commands: &mut Commands, output: Entity) {
+    commands.spawn((MenuRoot, UiTargetCamera(output), GlobalZIndex(10), Node {
+        display: Display::None, width:percent(100), height:percent(100), align_items:AlignItems::Center,
+        justify_content:JustifyContent::Center, position_type:PositionType::Absolute, ..default()
+    }, BackgroundColor(Color::srgba(0.015,0.025,0.04,0.88)))).with_children(|root| {
+        root.spawn((Node { width:px(560),max_width:percent(95),padding:UiRect::all(px(18)),flex_direction:FlexDirection::Column,row_gap:px(4),border_radius:BorderRadius::all(px(12)),..default() },
+            BackgroundColor(Color::srgb(0.035,0.055,0.08)))).with_children(|panel| {
+            panel.spawn((Text::new("GAME MENU"),TextFont {font_size:32.,..default()},TextColor(Color::WHITE)));
+            panel.spawn((Text::new("GAMEPLAY & GRAPHICS"),TextFont {font_size:16.,..default()},TextColor(Color::srgb(0.4,0.85,0.85))));
+            for i in 0..17 {
+                panel.spawn((Button, MenuRow(i), Node {width:percent(100),min_height:px(26),padding:UiRect::all(px(3)),align_items:AlignItems::Center,border_radius:BorderRadius::all(px(5)),..default()},
+                    BackgroundColor(Color::srgb(0.08,0.11,0.15)))).with_children(|row| {
+                    row.spawn((MenuLabel(i),Text::new(""),TextFont {font_size:18.,..default()},TextColor(Color::WHITE)));
+                });
+            }
+            panel.spawn((StatusLabel,Text::new(""),TextFont {font_size:15.,..default()},TextColor(Color::srgb(0.65,0.75,0.8))));
+            panel.spawn((Text::new("Click to cycle | Up/Down select | Left/Right change\nEsc resume | Changes save automatically"),TextFont {font_size:14.,..default()},TextColor(Color::srgb(0.65,0.75,0.8))));
+        });
+    });
+}
 fn setup(
     mut commands: Commands,
     config: Res<crate::config::Config>,
@@ -1722,9 +1788,7 @@ fn setup(
             ..default()
         });
     }
-    let output = commands
-        .spawn((Camera2d, Msaa::Off, IsDefaultUiCamera))
-        .id();
+    let output = commands.spawn(presentation_camera()).id();
     // perf 10-18: it draws only UI (bevy_ui ignores RenderLayers). On layer 0 every map batch was frustum-tested
     // against it and listed in its VisibleEntities for extraction. SKATE_PRESENT_LAYER0=1 restores that.
     if !std::env::var("SKATE_PRESENT_LAYER0").is_ok_and(|v| v == "1") {
@@ -1741,24 +1805,7 @@ fn setup(
         ImageNode::new(target.clone()),
         UiTargetCamera(output),
     ));
-    commands.spawn((MenuRoot, UiTargetCamera(output), GlobalZIndex(10), Node {
-        display: Display::None, width:percent(100), height:percent(100), align_items:AlignItems::Center,
-        justify_content:JustifyContent::Center, position_type:PositionType::Absolute, ..default()
-    }, BackgroundColor(Color::srgba(0.015,0.025,0.04,0.88)))).with_children(|root| {
-        root.spawn((Node { width:px(560),max_width:percent(95),padding:UiRect::all(px(18)),flex_direction:FlexDirection::Column,row_gap:px(4),border_radius:BorderRadius::all(px(12)),..default() },
-            BackgroundColor(Color::srgb(0.035,0.055,0.08)))).with_children(|panel| {
-            panel.spawn((Text::new("GAME MENU"),TextFont {font_size:32.,..default()},TextColor(Color::WHITE)));
-            panel.spawn((Text::new("GAMEPLAY & GRAPHICS"),TextFont {font_size:16.,..default()},TextColor(Color::srgb(0.4,0.85,0.85))));
-            for i in 0..17 {
-                panel.spawn((Button, MenuRow(i), Node {width:percent(100),min_height:px(26),padding:UiRect::all(px(3)),align_items:AlignItems::Center,border_radius:BorderRadius::all(px(5)),..default()},
-                    BackgroundColor(Color::srgb(0.08,0.11,0.15)))).with_children(|row| {
-                    row.spawn((MenuLabel(i),Text::new(""),TextFont {font_size:18.,..default()},TextColor(Color::WHITE)));
-                });
-            }
-            panel.spawn((StatusLabel,Text::new(""),TextFont {font_size:15.,..default()},TextColor(Color::srgb(0.65,0.75,0.8))));
-            panel.spawn((Text::new("Click to cycle | Up/Down select | Left/Right change\nEsc resume | Changes save automatically"),TextFont {font_size:14.,..default()},TextColor(Color::srgb(0.65,0.75,0.8))));
-        });
-    });
+    spawn_menu(&mut commands, output);
     commands.insert_resource(SceneTarget(target));
     let maps = crate::map_library::discover(&config.asset_root);
     let selected_map = maps
@@ -1787,6 +1834,7 @@ fn setup(
         crossbar: false,
         pending: None,
         handed_off: false,
+        online_pick: false,
         guest: false,
         cohost: false,
         world_request: None,
@@ -1794,6 +1842,7 @@ fn setup(
         seasonal,
         vibration_buzz: false,
         revision: 0,
+        hud_shown: None,
         monitors: Vec::new(),
         dlss_supported: false,
         on_nsv: false,
@@ -1864,6 +1913,7 @@ pub(crate) fn interact(
         || travel.open
         || travel.closed_this_frame
         || customiser.open
+        || customiser.room
         || custom_models.open
         || menu.crossbar
     {
@@ -2018,11 +2068,12 @@ pub(crate) fn interact(
                     menu.status = "Choose Load map to switch".into();
                 }
                 7 => {
+                    let by = if std::mem::take(&mut menu.online_pick) { crate::map_transition::Requester::Other } else { crate::map_transition::Requester::MapLibrary };
                     if net.active() {
                         menu.refuse_map_load(handed_off);
                     } else {
                         net.leave();
-                        transition.request(menu.maps[menu.selected_map].clone());
+                        transition.request_by(menu.maps[menu.selected_map].clone(), by);
                         menu.status = "Loading map...".into();
                     }
                 }
@@ -2038,9 +2089,8 @@ pub(crate) fn interact(
                     menu.multiplayer = true;
                     menu.selected = 0;
                 }
-                // A swapped model would desync what other players see.
-                12 if net.active() => menu.status = "Custom models can't be changed in an online session".into(),
-                12 => custom_models.begin(),
+                // User 11-04: online too (the look goes out once the menu closes, as Edit Skater's does).
+                12 => crate::custom_models::open_menu(&mut custom_models, &mut customiser),
                 13 => menu.status = "Updates are handled by the launcher".into(),
                 14 => travel.open = true,
                 15 => mods.begin(),
@@ -2569,6 +2619,8 @@ fn background_limit(fps: u32, winit: &bevy::winit::WinitSettings, focused: bool)
 
 #[cfg(test)]
 mod background_tests {
+    /// A graphics card vendor id whose first run keeps the default display mode.
+    const NVIDIA: u32 = 0x10DE;
     #[test]
     fn a_handed_off_map_load_refused_online_gives_back_the_world() {
         let mut menu = super::test_menu();
@@ -2582,21 +2634,28 @@ mod background_tests {
     #[test]
     fn integrated_gpus_start_lighter_and_discrete_keep_the_defaults() {
         use super::GraphicsSettings;
-        let light = GraphicsSettings::first_run(wgpu::DeviceType::IntegratedGpu).validated();
+        let light = GraphicsSettings::first_run(wgpu::DeviceType::IntegratedGpu, NVIDIA).validated();
         assert_eq!((light.samples, light.post_aa, light.shadow_quality, light.anisotropy), (1, 1, 0, 4));
         assert_eq!(light.scale, 100, "resolution is left alone");
         for device in [wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::Other, wgpu::DeviceType::VirtualGpu] {
-            let first = GraphicsSettings::first_run(device);
-            let display = GraphicsSettings { display_mode: first.display_mode, width: first.width, height: first.height, ..GraphicsSettings::default() };
+            let first = GraphicsSettings::first_run(device, NVIDIA);
+            let display =GraphicsSettings { display_mode: first.display_mode, width: first.width, height: first.height, ..GraphicsSettings::default() };
             assert_eq!(first, display);
         }
     }
     #[test]
     fn a_first_run_starts_in_exclusive_fullscreen_at_1080p() {
         use super::{DisplayMode, GraphicsSettings};
+        const INTEL: u32 = 0x8086;
         for device in [wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::IntegratedGpu] {
-            let first = GraphicsSettings::first_run(device).validated();
-            assert_eq!((first.display_mode, first.width, first.height), (DisplayMode::Fullscreen, 1920, 1080));
+            for vendor in [NVIDIA, INTEL] {
+                let first = GraphicsSettings::first_run(device, vendor).validated();
+                assert_eq!((first.display_mode, first.width, first.height), (DisplayMode::Fullscreen, 1920, 1080));
+            }
+            // AMD: exclusive Fullscreen lost the device at start (12-02), so Borderless; the lighter integrated rows stay.
+            let amd = GraphicsSettings::first_run(device, 0x1002).validated();
+            assert_eq!(amd.display_mode, DisplayMode::Borderless);
+            assert_eq!(GraphicsSettings { display_mode: DisplayMode::Fullscreen, ..amd }, GraphicsSettings::first_run(device, NVIDIA).validated());
         }
         // A saved file keeps whatever the player chose.
         let saved: GraphicsSettings = serde_json::from_str(r#"{"display_mode":"Borderless"}"#).unwrap();
@@ -2714,6 +2773,7 @@ pub(crate) fn test_menu() -> Menu {
         crossbar: false,
         pending: None,
         handed_off: false,
+        online_pick: false,
         guest: false,
         cohost: false,
         world_request: None,
@@ -2721,6 +2781,7 @@ pub(crate) fn test_menu() -> Menu {
         seasonal: None,
         vibration_buzz: false,
         revision: 0,
+        hud_shown: None,
         monitors: Vec::new(),
         dlss_supported: false,
         on_nsv: false,
@@ -2742,6 +2803,95 @@ pub(crate) fn test_menu() -> Menu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// APT-GAMMA (lead 11-09, the accepted side effect): the presentation camera's own UI blends in gamma with
+    /// GammaBlend::Ui, as the APT screens do: the GAME MENU (its 0.88 dim, panel and text; the rows' labels are samples
+    /// of the main page) and the FPS counter, over a test card, darken as an overlay does on the console's gamma frame
+    /// buffer (a dark overlay at 0.88 leaves 12 % of the stored value, not of the light). Shots before | after in
+    /// SKATE_CORE_MENU_OUT: apt-gamma-native-menu.png, and with SKATE_CORE_MENU_ROOT the Start menu's dimmer vignette at
+    /// 229/255 (core_menu's DIMMER_ALPHA), apt-gamma-native-dimmer.png. Headless; needs a GPU adapter.
+    #[test]
+    fn native_ui_blends_in_gamma_under_gamma_blend_ui() {
+        use crate::apt_gamma_tests as gpu;
+        use bevy::{ecs::system::RunSystemOnce, render::view::GammaBlend};
+        const LABELS: [&str; 17] = [
+            "Resolution          1920 x 1080",
+            "Internal resolution   100%  (1920 x 1080)",
+            "Anti-aliasing        Off",
+            "FPS limit             Unlimited",
+            "Occlusion culling     On",
+            "Difficulty            Normal",
+            "Map                   University",
+            "Load map",
+            "Resume",
+            "Quit game",
+            "Character customiser",
+            "Multiplayer",
+            "Custom models",
+            "Updates",
+            "Teleport…",
+            "Mods",
+            "Time of day           Day",
+        ];
+        let core = std::env::var_os("SKATE_CORE_MENU_ROOT").map(std::path::PathBuf::from);
+        let shoot = |gamma: bool, dimmer: bool| {
+            let mut app = gpu::gpu_app();
+            let target = gpu::new_target(&mut app);
+            let camera = gpu::presentation(&mut app, &target);
+            if gamma {
+                app.world_mut().entity_mut(camera).insert(GammaBlend::Ui);
+            } else {
+                app.world_mut().entity_mut(camera).remove::<GammaBlend>();
+            }
+            gpu::backdrop(&mut app, camera);
+            let world = app.world_mut();
+            if dimmer {
+                let root = core.as_ref().unwrap();
+                let source: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("runtime/core_menu.json")).unwrap()).unwrap();
+                let backdrop = &source["backdrop"];
+                let size = [backdrop["width"].as_u64().unwrap() as u32, backdrop["height"].as_u64().unwrap() as u32];
+                let image = crate::apt_canvas::load_image(root, backdrop["rgba"].as_str().unwrap(), size, TextureFormat::Rgba8UnormSrgb).unwrap();
+                let vignette = world.resource_mut::<Assets<Image>>().add(image);
+                world.spawn((
+                    ImageNode { color: Color::WHITE.with_alpha(229. / 255.), ..ImageNode::new(vignette) },
+                    UiTargetCamera(camera),
+                    GlobalZIndex(10),
+                    gpu::full(),
+                ));
+            } else {
+                let mut state = bevy::ecs::system::SystemState::<Commands>::new(world);
+                spawn_menu(&mut state.get_mut(world), camera);
+                state.apply(world);
+                world.run_system_once(crate::fps_overlay::spawn).unwrap();
+                let mut nodes = world.query_filtered::<&mut Node, With<MenuRoot>>();
+                nodes.single_mut(world).unwrap().display = Display::Flex;
+                let mut labels = world.query::<(&MenuLabel, &mut Text)>();
+                for (label, mut text) in labels.iter_mut(world) {
+                    text.0 = LABELS[label.0].into();
+                }
+                let mut status = world.query_filtered::<&mut Text, With<StatusLabel>>();
+                status.single_mut(world).unwrap().0 = "Settings saved".into();
+            }
+            gpu::settle(&mut app);
+            gpu::read_back(&mut app, &target)
+        };
+        let (before, after) = (shoot(false, false), shoot(true, false));
+        let out = std::env::var_os("SKATE_CORE_MENU_OUT").map(std::path::PathBuf::from);
+        if let Some(out) = &out {
+            gpu::side_by_side(&[&before, &after]).save(out.join("apt-gamma-native-menu.png")).unwrap();
+        }
+        // The dim over the ramp's light end, beside the panel: 12 % of the stored value in gamma.
+        let (b, a) = (before.get_pixel(1200, 300).0, after.get_pixel(1200, 300).0);
+        assert!(a[0] + 20 < b[0] && a[1] + 20 < b[1], "the dim covers more in gamma: before {b:?}, after {a:?}");
+        if core.is_some() {
+            let (before, after) = (shoot(false, true), shoot(true, true));
+            if let Some(out) = &out {
+                gpu::side_by_side(&[&before, &after]).save(out.join("apt-gamma-native-dimmer.png")).unwrap();
+            }
+            let sum = |i: &image::RgbaImage| i.pixels().map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum::<u64>();
+            assert!(sum(&after) < sum(&before), "the dimmer darkens more in gamma");
+        }
+    }
 
     /// v12 list 2: only Skate 3 and Skate 2 rooms; a save on the old Couch or Door room opens Skate 2.
     #[test]
@@ -2900,6 +3050,7 @@ mod tests {
             HallOfMeat,
             Units,
             Subtitles,
+            Minimap,
             DiscordStatus,
             Chat,
             ChatFrom,

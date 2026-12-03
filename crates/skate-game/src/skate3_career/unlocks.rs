@@ -2,7 +2,9 @@
 //!
 //! The retail store mirrors `UNLOCKABLES` (A.1): `{category, fnv1_32(key), new}`. Skate 1/2 tags (`s1:`, `s2:`,
 //! `s2mq:`) never enter it (A.12's 13 collisions); their state is derived every time from [`super::unlock_rules::RULES`]
-//! and the reward names granted, so a table fix applies to old saves with no migration.
+//! and the reward names granted, so a table fix applies to old saves with no migration. D9 (user 11-07): the Skate 3
+//! career unlocks only Skate 3 items; no Skate 3 reward or character opens or flags a Skate 1 / Skate 2 item, which its
+//! own game's story earns ([`Rule::OwnStory`]).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -19,6 +21,9 @@ pub const FILE: &str = "unlocks.json";
 pub const VERSION: u32 = 1;
 /// The categories Unlock Everything opens (B.3): not 2 REPLAY, 8 ENTITLEMENTS, 10 CHALLENGES, 12 DLC_PRODUCT.
 pub const EVERYTHING_CATS: [u8; 9] = [0, 1, 3, 4, 5, 6, 7, 9, 11];
+/// eUNLOCK_CATEGORY LOCATIONS, and IsLocationUnlocked's catch-all key (0x8309a7f4, initialised at 0x82f72140).
+pub const LOCATIONS: u8 = 0;
+pub const ALL_LOCATIONS: &str = "all_locations_unlock";
 pub const CHARACTERS: u8 = 1;
 pub const GESTURES: u8 = 4;
 /// What Reset (0x825046b0) grants a new store: 7 CHARACTERS (strings 0x82241f64..) and 37 gestures (..0x82242210).
@@ -51,10 +56,20 @@ pub enum Rule {
     Rewards(&'static [&'static str]),
     /// That DLC id's parts are installed.
     Dlc(&'static str),
-    /// That retail CHARACTERS key is available (roster outfits, A.13).
+    /// That retail CHARACTERS key is available (A.13; since D9 no table row uses it).
     Character(&'static str),
     /// Never shown, Unlock Everything included (U1).
     Hidden,
+    /// A Skate 1 / Skate 2 item: earned in its own game's story, never through the Skate 3 career (D9, user 11-07;
+    /// roadmap R4). `Not retail (staged builds only)`: open until that game's story ships.
+    OwnStory(Game),
+}
+
+/// The game whose story earns an own-story item (D9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Game {
+    Skate1,
+    Skate2,
 }
 
 /// The rule for `tag`, if the table has one.
@@ -164,7 +179,7 @@ impl Store {
         match rule(tag) {
             Some(Rule::Hidden) => false,
             _ if self.everything => true,
-            None | Some(Rule::Start) => true,
+            None | Some(Rule::Start | Rule::OwnStory(_)) => true,
             Some(r @ Rule::Rewards(_)) => self.rewards_hold(&r),
             Some(Rule::Dlc(id)) => dlc_installed(id),
             Some(Rule::Character(key)) => self.character_available(d, key),
@@ -191,16 +206,22 @@ impl Store {
         self.everything = on;
     }
 
-    /// Missing: Earn It with no entries (boot decides an existing career's default, B.6). Damaged: kept aside, defaults.
-    #[must_use]
-    pub fn load(settings: &Path) -> Self {
-        match saves::load_json::<Self>(&settings.join(FILE)) {
-            Loaded::Loaded(s) | Loaded::Restored(s, _) => s,
+    /// Missing: Earn It with no entries (boot decides an existing career's default, B.6). Review 11-08: damaged with no
+    /// good `.last-good` (kept aside as `.bad-<unix>` by saves) or unreadable is an error and nothing saves a store over
+    /// it this session; the kept copy keeps it so on later launches until Start a New Career moves it to the backups, as
+    /// the career save's (save.rs `load`).
+    ///
+    /// # Errors
+    ///
+    /// The store is damaged or could not be read: why, for the log.
+    pub fn load(settings: &Path) -> Result<Self, String> {
+        let path = settings.join(FILE);
+        match saves::load_json::<Self>(&path) {
+            Loaded::Loaded(s) | Loaded::Restored(s, _) => Ok(s),
+            Loaded::Missing if super::save::set_aside(settings, FILE).is_none() => Ok(Self::default()),
             other => {
-                if let Some(line) = other.problem() {
-                    bevy::log::warn!("{FILE}: {line}");
-                }
-                Self::default()
+                saves::block(&path);
+                Err(other.problem().unwrap_or_else(|| format!("{FILE} was kept aside as damaged")))
             }
         }
     }
@@ -257,8 +278,10 @@ mod tests {
         assert!(!s.grant_reward(&d, "rob_dyrdek"));
         assert_eq!(s, once);
         assert_eq!(s.store, vec![Entry { cat: 1, key: "rob_dyrdek".into(), new: true }]);
-        assert!(s.new_tags.contains("s2:cac_clothing_dyrdek"), "{:?}", s.new_tags);
-        assert!(s.new_tags.contains("s1:pro_rob_dyrdek"));
+        assert!(s.new_tags.is_empty(), "D9: a Skate 3 reward flags no Skate 1 / Skate 2 item: {:?}", s.new_tags);
+        assert!(s.grant_reward(&d, "bs_group_22"));
+        let flagged: BTreeSet<String> = ["s3:cac_promo_drpepper1", "s3:cac_promo_ps3_invite"].map(String::from).into();
+        assert_eq!(s.new_tags, flagged, "U2's Skate 3 keys still flag");
     }
 
     #[test]
@@ -269,9 +292,10 @@ mod tests {
             s.grant_reward(&d, name);
         }
         assert!(s.store.iter().all(|e| !e.key.contains(':')), "{:?}", s.store);
-        // `s2:cac_shoe_lakai_inventory` spells the retail key; the port tag opens by its rule, not the store.
+        // `s2:cac_shoe_lakai_inventory` spells the retail key, but the port tag never rides on it (D9): it is open by its
+        // own story's rule, as `s2:cac_shoe_vans_inventory` is with no Vans reward granted.
         assert!(s.port_available(&d, "s2:cac_shoe_lakai_inventory", &no_dlc));
-        assert!(!s.port_available(&d, "s2:cac_shoe_vans_inventory", &no_dlc));
+        assert!(s.port_available(&d, "s2:cac_shoe_vans_inventory", &no_dlc));
         assert!(!s.earned_retail(6, "cac_shoe_vans_inventory"));
     }
 
@@ -298,7 +322,7 @@ mod tests {
         assert!(!s.character_available(&d, "danny_way"));
         s.grant_reward(&d, "all_characters");
         assert!(s.character_available(&d, "danny_way"));
-        assert!(s.port_available(&d, "s2mq:danny_way", &no_dlc), "the outfit follows its character");
+        assert!(Store::default().port_available(&d, "s2mq:danny_way", &no_dlc), "D9: the Skate 2 outfit waits for no Skate 3 character");
         assert!(Store::reset(false).character_available(&d, "shingo"));
     }
 
@@ -316,18 +340,42 @@ mod tests {
     #[test]
     fn u2_paths_ride_on_retail_rewards() {
         let d = data();
-        assert_eq!(rule("s2mq:dr_pepper"), Some(Rule::Rewards(&["bs_group_22"])));
+        assert_eq!(rule("s2mq:dr_pepper"), Some(Rule::OwnStory(Game::Skate2)), "D9: the Skate 2 character is its own story's");
         assert_eq!(rule("s3:cac_shoe_etnies_inventory"), Some(Rule::Rewards(&["path_gvr"])));
         assert_eq!(rule("s3:cac_dlc_first_gear_pack_inventory"), Some(Rule::Start));
         assert_eq!(rule("s3:cac_hom_points"), Some(Rule::Rewards(&["steak_man"])));
         let mut s = Store::default();
+        assert!(s.port_available(&d, "s2mq:dr_pepper", &no_dlc), "open with no Skate 3 reward");
         assert!(!s.s3_item_available(&d, "cac_promo_drpepper1", "", &no_dlc));
         assert!(s.s3_item_available(&d, "", "cac_dlc_first_gear_pack_inventory", &no_dlc));
         s.grant_reward(&d, "bs_group_22");
         assert!(s.s3_item_available(&d, "cac_promo_drpepper1", "", &no_dlc));
-        assert!(s.port_available(&d, "s2mq:dr_pepper", &no_dlc));
         assert!(s.earned_retail(5, "cac_unlock_bs_group22"), "the retail unlock still lands");
         assert!(s.s3_item_available(&d, "", "", &no_dlc), "no lock is free");
+    }
+
+    /// D9 (user 11-07): the Skate 3 career unlocks only Skate 3 items. No Skate 1 / Skate 2 tag rides on a Skate 3
+    /// reward or character (the 220 that did now follow their own story), so granting every reward the table names flags
+    /// none of them, and each is open with Unlock Everything off (a DLC item once its DLC is in) until its story ships.
+    #[test]
+    fn no_skate3_reward_opens_or_flags_a_skate1_or_skate2_item() {
+        let d = data();
+        let port = |t: &str| ["s1:", "s2:", "s2mq:"].iter().any(|p| t.starts_with(p));
+        let names: BTreeSet<&str> = RULES.iter().filter_map(|(_, r)| if let Rule::Rewards(n) = r { Some(*n) } else { None }).flatten().copied().collect();
+        let mut s = Store::default();
+        for name in names.into_iter().chain(["rob_dyrdek", "lakai_sponsorship", "all_characters", "bs_group_22"]) {
+            s.grant_reward(&d, name);
+        }
+        assert!(s.new_tags.iter().all(|t| !port(t.as_str())), "{:?}", s.new_tags);
+        let tags: Vec<&(&str, Rule)> = RULES.iter().filter(|e| port(e.0)).collect();
+        assert_eq!(tags.len(), 224);
+        assert_eq!(tags.iter().filter(|(_, r)| matches!(r, Rule::OwnStory(_))).count(), 220);
+        for (tag, r) in tags {
+            assert!(matches!(r, Rule::OwnStory(_) | Rule::Start | Rule::Dlc(_)), "{tag}: {r:?}");
+            assert!(!matches!(r, Rule::OwnStory(Game::Skate1)) || tag.starts_with("s1:"), "{tag}");
+            assert_eq!(Store::default().port_available(&d, tag, &no_dlc), !matches!(r, Rule::Dlc(_)), "{tag}");
+            assert!(Store::default().port_available(&d, tag, &|_| true), "{tag}");
+        }
     }
 
     #[test]
@@ -337,13 +385,26 @@ mod tests {
         s.grant_reward(&data(), "rob_dyrdek");
         s.write(&dir).unwrap();
         crate::saves::flush();
-        assert_eq!(Store::load(&dir), s);
+        assert_eq!(Store::load(&dir).unwrap(), s);
         assert_eq!(s.store.len(), 7 + 37 + 1);
+    }
+
+    /// Review 11-08 (declined to judge; constraints Review Focus 3): a damaged store with no good `.last-good` is kept
+    /// aside (`.bad-<unix>`, saves) and loads as an error, on the next launch too, and nothing saves a store over the
+    /// player's unlocks this session, as a damaged career save (save.rs load).
+    #[test]
+    fn a_damaged_store_is_kept_aside_and_not_saved_over() {
+        let dir = scratch("damaged");
+        std::fs::write(dir.join(FILE), "{ not json").unwrap();
+        assert!(Store::load(&dir).is_err(), "this launch");
+        assert!(!dir.join(FILE).exists(), "kept aside");
+        assert!(Store::default().write(&dir).is_err(), "nothing is written in its place this session");
+        assert!(Store::load(&dir).is_err(), "the next launch too");
     }
 
     #[test]
     fn a_missing_store_is_earn_it() {
-        let s = Store::load(&scratch("missing"));
+        let s = Store::load(&scratch("missing")).unwrap();
         assert!(!s.everything);
         assert!(s.store.is_empty());
     }

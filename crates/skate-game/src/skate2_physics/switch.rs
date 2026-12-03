@@ -3,10 +3,12 @@
 //!
 //! `update` runs once per frame (Update):
 //! - The wanted physics is `--physics` at launch, then the menu's saved setting from the first change on. The sim
-//!   (Task 14) starts the first time it is wanted, and again on a switch after its retries stopped. It stays booted
-//!   when the switch goes off (spec 3.4).
+//!   (Task 14) starts the first time it is wanted, or silently once New San Vanelona is in (the pre-boot, fix 11-05),
+//!   at the skater's position (`Boot::spawn`), and again on a switch after its retries stopped. It stays booted when
+//!   the switch goes off (spec 3.4).
 //! - Skate 2 physics may have the skater on New San Vanelona, out of a vehicle and while nothing forces Skate 3
-//!   (`set_force_skate3`: the story mode's missions and challenges). Anywhere else the skater rides Skate 3 physics.
+//!   (`set_force_skate3`, which `follow_modes` sets while a mode in `forced_by` runs). Anywhere else the skater rides
+//!   Skate 3 physics.
 //!   Online (user 10-28, spec P4) the menu holds the session host's choice (online_moves::physics).
 //! - Switching on: once the sim is `Ready`, a `Place` at the engine's root, heading and board velocity, ticked with a
 //!   neutral pad until the port says it settled, then `drive`. After a restart (Amendment F, `replace_due`) the
@@ -32,6 +34,7 @@ use super::settings::{self, Physics};
 use super::sim::HostState;
 use crate::camera::CameraRuntime;
 use crate::graphics_menu::Menu;
+use crate::match_core::Mode;
 use crate::physics::{GamePhysics, SkaterRuntime};
 
 /// Port ticks a placement may take to settle: 3 s. A placement settles in about 4 (Task 4).
@@ -50,8 +53,32 @@ impl Skate2Physics {
     }
 }
 
+/// Whether a running mode keeps Skate 3 physics: a tutorial lesson or story challenge (`LessonMenu`, which the Skate 1,
+/// Skate 2 and Skate 3 lesson ports hold), Party Play, or a match whose mode reads skater state the port does not fill
+/// (the table in `mod.rs`). Skate 2's Death Race and Hall of Meat read only what it fills.
+pub(crate) fn forced_by(lesson: bool, party: bool, mode: Option<Mode>) -> bool {
+    lesson || party || mode.is_some_and(|mode| !matches!(mode, Mode::DeathRace | Mode::HallOfMeat))
+}
+
+/// Before the switch, every frame: `set_force_skate3` while a mode that `forced_by` names runs.
+pub(crate) fn follow_modes(
+    mut s2: ResMut<Skate2Physics>,
+    lesson: Option<Res<crate::challenge::LessonMenu>>,
+    matched: Option<Res<crate::match_core::Match>>,
+    party: Option<Res<crate::party_play::PartyPlay>>,
+) {
+    let forced = forced_by(
+        lesson.is_some_and(|lesson| lesson.active),
+        party.is_some_and(|party| party.active),
+        matched.and_then(|matched| matched.mode),
+    );
+    if s2.force_skate3 != forced {
+        s2.set_force_skate3(forced);
+    }
+}
+
 /// The `Boot` the switch starts the sim with. `ambient` stays off: NSV's city is not part of the switch (Amendment C).
-fn boot(menu: &Menu, free_play: bool) -> Boot {
+fn boot(menu: &Menu, free_play: bool, spawn: Option<([f32; 3], f32)>) -> Boot {
     Boot {
         seed: None,
         exact_delivery: None,
@@ -59,6 +86,7 @@ fn boot(menu: &Menu, free_play: bool) -> Boot {
         gestures: menu.skate2_gestures(),
         ambient: false,
         profile: settings::profile(menu),
+        spawn,
     }
 }
 
@@ -143,6 +171,7 @@ pub(crate) fn update(
     game: Option<Res<GamePhysics>>,
     view: Option<ResMut<CameraRuntime>>,
     mut roster: Option<ResMut<crate::online_roster::OnlineRoster>>,
+    transition: Option<Res<crate::map_transition::MapTransition>>,
     mut local: Local<Switch>,
 ) {
     let (Some(mut menu), Some(config)) = (menu, config) else {
@@ -160,9 +189,23 @@ pub(crate) fn update(
         local.menu = Some(chosen);
     }
     let restart = switched && matches!(s2.state, HostState::Failed(_));
-    if local.wanted && (matches!(s2.state, HostState::Off) || restart) {
-        let boot = boot(&menu, s2.free_play);
+    // A Ready sim does not tick: booted in the background once NSV is in, turning Skate 2 on is instant.
+    let preboot = nsv
+        && matches!(s2.state, HostState::Off)
+        && transition.as_ref().is_none_or(|transition| !transition.busy())
+        && Skate2Physics::data_dir(&config).is_dir();
+    if preboot || (local.wanted && (matches!(s2.state, HostState::Off) || restart)) {
+        // The port starts where the skater stands, so its first placement finds its ground already streamed.
+        let spawn = skater
+            .as_deref()
+            .filter(|_| nsv)
+            .map(|skater| position_heading(&skater.animated_skeleton.roots.animation_to_world));
+        let boot = boot(&menu, s2.free_play, spawn);
         s2.start(&Skate2Physics::data_dir(&config), &boot);
+    }
+    // The pre-boot was silent; the player who turns it on now sees it loading.
+    if switched && local.wanted && matches!(s2.state, HostState::Starting(_)) {
+        s2.notice = Some(super::sim::LOADING.into());
     }
     if let Some(live) = s2.live_boot().cloned() {
         let profile = settings::profile(&menu);
@@ -600,6 +643,150 @@ mod tests {
             assert_eq!(matches!(world.resource::<Skate2Physics>().state, HostState::Starting(_)), starts, "{flag:?}");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// New San Vanelona with the switch's resources and no skater: Skate 3 chosen, the Skate 2 data folder there.
+    fn on_nsv(name: &str) -> (World, Ends, PathBuf) {
+        let root = scratch(name);
+        // `scratch` makes only the settings folder, which sits beside the root.
+        std::fs::create_dir_all(&root).unwrap();
+        let mut world = World::new();
+        let (physics, ends) = faked();
+        world.insert_resource(physics);
+        world.insert_resource(crate::config::Config { skate2_physics_dir: Some(root.clone()), ..config(&root) });
+        world.insert_resource(crate::graphics_menu::test_menu());
+        world.insert_resource(map(SKATE2_MAP, 0));
+        world.init_resource::<crate::online_roster::OnlineRoster>();
+        (world, ends, root)
+    }
+
+    fn state(world: &World) -> &HostState {
+        &world.resource::<Skate2Physics>().state
+    }
+
+    /// Fix 11-05: a Ready sim does not tick, so the switch boots it in the background once New San Vanelona is in,
+    /// and turning Skate 2 physics on is instant.
+    #[test]
+    fn the_sim_preboots_once_new_san_vanelona_is_in() {
+        let (mut world, ends, root) = on_nsv("preboot");
+        // Physics can't apply on another map.
+        *world.resource_mut::<CurrentMap>() = map("Skate_2_Maloof", 0);
+        switch(&mut world);
+        assert!(matches!(state(&world), HostState::Off), "Maloof");
+        // NSV still loading.
+        *world.resource_mut::<CurrentMap>() = map(SKATE2_MAP, 1);
+        let mut loading = crate::map_transition::MapTransition::default();
+        loading.request(crate::map_library::Entry { label: "New San Vanelona".into(), path: None });
+        world.insert_resource(loading);
+        switch(&mut world);
+        assert!(matches!(state(&world), HostState::Off), "the load is under way");
+        // No Skate 2 data: nothing to boot.
+        world.insert_resource(crate::map_transition::MapTransition::default());
+        world.resource_mut::<crate::config::Config>().skate2_physics_dir = Some(root.join("missing"));
+        switch(&mut world);
+        assert!(matches!(state(&world), HostState::Off), "no data folder");
+        world.resource_mut::<crate::config::Config>().skate2_physics_dir = Some(root.clone());
+
+        // In: the sim boots in the background, with nothing on screen, and waits Ready without ticking.
+        switch(&mut world);
+        assert!(matches!(state(&world), HostState::Starting(_)), "pre-booted");
+        assert_eq!(world.resource::<Skate2Physics>().notice, None);
+        assert!(world.resource::<crate::online_roster::OnlineRoster>().chyron.is_none(), "nothing on screen");
+        assert_eq!(ends.lock().unwrap()[0].2.spawn, None, "no skater to start at: the port's own spawn");
+        say(&ends, 0, HostMessage::Ready { boot_ms: 1 });
+        switch(&mut world);
+        assert!(matches!(state(&world), HostState::Ready(_)));
+        assert!(!world.resource::<Skate2Physics>().drives_local(), "Skate 3 keeps the skater");
+        assert!(sent(&ends, 0).iter().all(|m| !matches!(m, EngineMessage::Tick(_))), "never ticked");
+        switch(&mut world);
+        assert_eq!(ends.lock().unwrap().len(), 1, "booted once");
+
+        // Turning Skate 2 on uses that sim.
+        choose(&mut world, Physics::Skate2);
+        switch(&mut world);
+        assert!(matches!(state(&world), HostState::Ready(_)));
+        assert_eq!(ends.lock().unwrap().len(), 1, "no second sim");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switching_on_during_the_preboot_says_it_is_loading() {
+        let (mut world, ends, root) = on_nsv("preboot-on");
+        switch(&mut world);
+        assert!(matches!(state(&world), HostState::Starting(_)), "pre-booting");
+        assert_eq!(world.resource::<Skate2Physics>().notice, None);
+        choose(&mut world, Physics::Skate2);
+        switch(&mut world);
+        assert_eq!(world.resource::<Skate2Physics>().notice.as_deref(), Some("Loading Skate 2 physics..."));
+        assert_eq!(ends.lock().unwrap().len(), 1, "the same sim");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Fix 11-05 (audit: set_force_skate3 was only called by tests). The modes' reads are checked against the table in
+    /// `skate2_physics/mod.rs`; the rulings are in .superpowers/sdd/2026-11-05-s2-physics-fixes/progress.md.
+    #[test]
+    fn story_modes_party_play_and_most_matches_force_skate_3() {
+        assert!(!forced_by(false, false, None), "free skate");
+        assert!(forced_by(true, false, None), "a tutorial lesson or a story challenge");
+        assert!(forced_by(false, true, None), "Party Play");
+        let forced = [
+            Mode::SpotBattle,
+            Mode::BestTrick,
+            Mode::Jam,
+            Mode::Skate,
+            Mode::OneUp,
+            Mode::SpotRace,
+            Mode::Domination,
+            Mode::Contest,
+            Mode::OwnTheSpot,
+            Mode::OwnTheLot,
+            Mode::Film,
+            Mode::Photo,
+        ];
+        for mode in forced {
+            assert!(forced_by(false, false, Some(mode)), "{mode:?}");
+        }
+        for mode in [Mode::DeathRace, Mode::HallOfMeat] {
+            assert!(!forced_by(false, false, Some(mode)), "{mode:?} reads only what the port fills");
+        }
+
+        // The system sets it while a mode runs and clears it when the mode ends.
+        let mut world = World::new();
+        world.insert_resource(faked().0);
+        let run = |world: &mut World| {
+            world.run_system_cached(follow_modes).unwrap();
+            world.resource::<Skate2Physics>().force_skate3
+        };
+        assert!(!run(&mut world), "no mode resources");
+        world.insert_resource(crate::challenge::LessonMenu { active: true, ..Default::default() });
+        assert!(run(&mut world), "a lesson");
+        world.resource_mut::<crate::challenge::LessonMenu>().active = false;
+        world.init_resource::<crate::match_core::Match>();
+        world.resource_mut::<crate::match_core::Match>().mode = Some(Mode::DeathRace);
+        assert!(!run(&mut world), "Death Race");
+        world.resource_mut::<crate::match_core::Match>().mode = Some(Mode::Skate);
+        assert!(run(&mut world), "S.K.A.T.E.");
+        world.resource_mut::<crate::match_core::Match>().mode = None;
+        assert!(!run(&mut world), "the match ended");
+        world.init_resource::<crate::party_play::PartyPlay>();
+        world.resource_mut::<crate::party_play::PartyPlay>().active = true;
+        assert!(run(&mut world), "Party Play");
+    }
+
+    /// Fix 11-05: the pre-boot starts the port where the skater stands, so its first placement finds ground there.
+    #[test]
+    #[ignore = "requires SKATE3_ASSET_ROOT (the stock skater, graphs and camera)"]
+    fn the_preboot_starts_the_port_at_the_skater() {
+        let (mut app, ends) = app("preboot-at");
+        let world = app.world_mut();
+        let data = world.resource::<crate::config::Config>().asset_root.clone();
+        std::fs::create_dir_all(&data).unwrap();
+        world.resource_mut::<crate::config::Config>().skate2_physics_dir = Some(data);
+        tick(world);
+        switch(world);
+        assert!(matches!(world.resource::<Skate2Physics>().state, HostState::Starting(_)), "pre-booted");
+        let at = position_heading(&world.resource::<SkaterRuntime>().animated_skeleton.roots.animation_to_world);
+        assert_eq!(ends.lock().unwrap()[0].2.spawn, Some(at));
     }
 
     #[test]

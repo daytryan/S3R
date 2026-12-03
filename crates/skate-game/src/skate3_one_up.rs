@@ -1426,7 +1426,9 @@ fn step(world: &mut World, game: &mut OneUpGame, data: &ModeData) {
         m.hold = play.rt.pinned.get(who).copied().unwrap_or(true) || play.rt.presenting_now();
         // The results (their rows set: endchallenge_online, Party Play's dialog) own the pad.
         m.gestures = skate3_modes::gestures(&m, play.rt.left || !play.rt.hud.results.is_empty());
-        m.watch = (play.online && play.rt.watching != play.me).then_some(play.rt.watching);
+        // Audit 11-24: not through the core's Results (the host ended the run on a straggler mid-run here).
+        let results_up = matches!(phase, Phase::Results { .. });
+        m.watch = (play.online && !results_up && play.rt.watching != play.me).then_some(play.rt.watching);
         m.score = -play.g.comps.get(play.me).map_or(0, |c| c.letters);
         m.finished = play.rt.left;
         (m.pause_disabled, m.trick_display_hidden) = (play.rt.pause_disabled, play.rt.hud.trick_hidden);
@@ -1434,7 +1436,12 @@ fn step(world: &mut World, game: &mut OneUpGame, data: &ModeData) {
     let view = View { names: &play.names, me: play.me, online: play.online, title: data.text(&play.row.title), label: "1-Up" };
     // Party Play's results are its dialog (above).
     let results = (!play.g.party && !play.rt.hud.results.is_empty()).then(|| results_setup(data, &play.row));
-    play.hud.drive(world, data, &play.rt.hud, &view, results.as_ref(), now);
+    // The DPO's title is "#" .. the leader's or the scorer's id (954-966, 1091-1094): its name, shown as written.
+    let mut hud = play.rt.hud.clone();
+    if let Some(p) = hud.dpo.title.strip_prefix("#P").and_then(|n| n.parse::<usize>().ok()) {
+        hud.dpo.title = crate::apt_text::literal(play.names.get(p).map_or("", String::as_str));
+    }
+    play.hud.drive(world, data, &hud, &view, results.as_ref(), now);
 }
 
 /// show_results' columns (1039-1046): online and Party Play both read HEADER_SKATER (NAME_HEADER is SinglePlayer's).
@@ -1491,6 +1498,7 @@ impl Play {
         }
         if self.online {
             self.inbox.extend(received);
+            crate::match_core::bound(&mut self.inbox, "1-Up events");
             for (from, r) in std::mem::take(&mut self.inbox) {
                 // An event for a run this console hasn't started yet waits for it.
                 if r.run > self.g.run || (r.run == self.g.run && matches!(self.rt.state, St::SetupRun | St::Countdown)) {
@@ -1502,11 +1510,18 @@ impl Play {
                 }
                 // Only the run's own console speaks for it: no spoofed scores or ends. ponytail: teams unchecked (a team's
                 // events and End come from several consoles around a leave); add a per-team owner check if it matters.
-                let sender = teams || competitor == Some(from);
+                // Audit 11-09: teams too, by the run's team (the other team's player ended a run at 0).
+                let sender = if teams { self.g.runs(from) } else { competitor == Some(from) };
                 if !sender {
                     continue;
                 }
                 if let RelayEv::End(best) = r.ev {
+                    // Audit 11-24: a team run ends on its owner's End only; a teammate's waits (it may own the run once
+                    // the owner's leave reaches this console: the take-over's End can come first). It dies with the run.
+                    if teams && self.g.run_owner() != Some(from) {
+                        self.inbox.push((from, r));
+                        continue;
+                    }
                     self.g.remote_end(&mut self.rt, best);
                     skate3_modes::settle(&mut self.g, &mut self.rt);
                     continue;
@@ -1540,11 +1555,10 @@ fn begin(world: &mut World, data: &ModeData, id: &str, row: Row, now: f64) -> Pl
     let first = if online { m.token } else { u64::from((now as f32).to_bits()) } as usize;
     let intro = row.intro.as_ref().and_then(|s| data.intros.get(s)).copied().unwrap_or(0.);
     info!("Skate 3 1-Up: {id} ({}), {} players, this one {me}", if online { "online" } else { "Party Play" }, names.len());
+    // Audit 11-24: the graph keeps its "P<id>" names (OneUp::new), as every other port: the HUD puts the players' names in
+    // for them (skate3_modes::named, the DPO title below); a player really named "P2" read as slot 2's.
     let mut g = OneUp::new(row.clone(), f64::from(intro), names.len(), me, first);
     g.party = !online;
-    for (c, name) in g.comps.iter_mut().zip(&names) {
-        c.name = name.clone();
-    }
     // A team lobby's teams (match_core::Match::teams, the host's assignment); Teams.GetName's EA Online team names are
     // gone: retail's unranked "Red Team" / "Blue Team" (online_moves::TEAM_NAMES).
     if online && m.teams.len() == names.len() {
@@ -1911,6 +1925,33 @@ end
         assert!(log.iter().any(|l| l.ends_with("teamcentral ID_CHALLENGE_CENTRAL_MESSAGE_1UP_SCORESET 0 2 800")), "{log:#?}");
         assert!(log.iter().any(|l| l.ends_with("letters 1 false true")));
         assert!(log.iter().any(|l| l.ends_with("board 1 4 teams")));
+    }
+
+    /// Audit 11-24: in a team run only the run's owner (its team's first player still here) ends it. A teammate's End
+    /// waits, and counts once that teammate owns the run (the owner left: the take-over's End can come before the leave).
+    #[test]
+    fn only_the_team_runs_owner_ends_it() {
+        let r = row(3, 3);
+        let mut g = OneUp::new(r.clone(), 0., 4, 1, 0);
+        g.teams_in = vec![1, 2, 1, 2];
+        let mut rt = Rt::new(St::Initial, 4, 0.);
+        rt.online = true;
+        skate3_modes::start(&mut g, &mut rt);
+        let names = (0..4).map(|p| format!("P{p}")).collect();
+        let mut play = Play { id: "1".into(), row: r, g, rt, names, me: 1, online: true, hud: HudDriver::default(), inbox: Vec::new(), placed: vec![0; 4], intro: None, uncovered: false, sent_end: 0 };
+        while play.rt.state != St::PerformRun {
+            let t = play.rt.due().unwrap();
+            skate3_modes::advance(&mut play.g, &mut play.rt, t);
+        }
+        assert_eq!((play.g.current_team, play.g.run_owner()), (1, Some(0)), "team 1 (players 0 and 2) skates, 0 ends it");
+        let end = Relay { run: play.g.run, ev: RelayEv::End(800) };
+        play.exchange(Vec::new(), false, vec![(2, end)]);
+        assert_eq!(play.rt.state, St::PerformRun, "player 2 skates the run but does not own it");
+        play.rt.gone[0] = true;
+        skate3_modes::dispatch(&mut play.g, &mut play.rt, Msg::Left(0));
+        assert_eq!(play.g.run_owner(), Some(2), "the owner left: player 2 takes the run over");
+        play.exchange(Vec::new(), false, Vec::new());
+        assert_eq!((play.rt.state, play.g.run_best), (St::EndRun, 800), "its End, held, counts now");
     }
 
     /// Plays a Party Play game to its results dialog: each card answered (A); player 1 sets 1200 every round, player 2

@@ -160,7 +160,7 @@ pub fn import_stubs(g: &Guest) -> std::collections::HashMap<u32, (u32, u32)> {
 /// The kernel services the game side calls, for one thread: the audio worker runs all of it, so
 /// locks are no-ops, waits succeed at once, and handles are opaque numbers. What would change the
 /// sound (threads, files, XAudio, XMA, formatted strings) is not stubbed: it stops with its name.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Kernel {
     tls: Vec<u32>,
     next_handle: u32,
@@ -350,6 +350,13 @@ pub struct AttribHost {
     layout_nodes: std::collections::HashMap<(u32, u64), u32>,
 }
 
+type AttribCaches = (
+    std::collections::HashMap<u64, u32>,
+    std::collections::HashMap<(u64, u64), u32>,
+    std::collections::HashMap<u32, (u64, u64)>,
+    std::collections::HashMap<(u32, u64), u32>,
+);
+
 /// `sub_82B722C0(collection, field, *owner)`: the field's node in this collection or the nearest
 /// parent that has it (its `.vlt` entry; for an in-layout field a node with flag `0x10` and the
 /// layout offset), with the collection that owns it. The accessors built on it run as original code.
@@ -373,6 +380,14 @@ impl AttribHost {
             keys_of: Default::default(),
             layout_nodes: Default::default(),
         })
+    }
+
+    /// The lookup caches (not the vault), for a shadow comparison to put back.
+    fn save_caches(&self) -> AttribCaches {
+        (self.classes.clone(), self.collections.clone(), self.keys_of.clone(), self.layout_nodes.clone())
+    }
+    fn restore_caches(&mut self, saved: AttribCaches) {
+        (self.classes, self.collections, self.keys_of, self.layout_nodes) = saved;
     }
 
     /// See [`FIND_NODE`]: `(node, owner)`, or `(0, 0)`.
@@ -415,7 +430,7 @@ impl AttribHost {
         }
     }
 
-    fn class(&mut self, g: &mut Guest, heap: &mut dyn Heap, key: u64) -> Result<u32> {
+    pub(crate) fn class(&mut self, g: &mut Guest, heap: &mut dyn Heap, key: u64) -> Result<u32> {
         if !self.vault.classes.contains_key(&key) {
             return Ok(0);
         }
@@ -432,7 +447,7 @@ impl AttribHost {
         Ok(object)
     }
 
-    fn collection(&mut self, g: &mut Guest, heap: &mut dyn Heap, class: u64, key: u64) -> Result<u32> {
+    pub(crate) fn collection(&mut self, g: &mut Guest, heap: &mut dyn Heap, class: u64, key: u64) -> Result<u32> {
         let Some((layout, parent)) = self
             .vault
             .collections
@@ -467,7 +482,7 @@ impl AttribHost {
     /// marks in-layout (flags bit 1) is at `layout + offset`; any other is the collection's entry
     /// (inline in the `.vlt` entry, or in the `.bin`); an array (flags bit 0) is `{u16 capacity,
     /// count, stride, pad}` then elements aligned to `1 << alignment`.
-    fn attribute(&self, g: &Guest, object: u32, field: u64, index: u32) -> Result<u32> {
+    pub(crate) fn attribute(&self, g: &Guest, object: u32, field: u64, index: u32) -> Result<u32> {
         use crate::attrib::Data;
         let Some(&(class, mut key)) = self.keys_of.get(&object) else { return Ok(0) };
         let Some(spec) = self.vault.classes.get(&class).and_then(|c| c.fields.get(&field)) else {
@@ -582,9 +597,16 @@ pub struct GameState {
     pub traffic: u32,
     /// The DMO block [`publish_dmos`] writes the list into (0 before the first DMO).
     pub dmos: u32,
+    /// The image's import stubs, read on the first call: they never change while it runs.
+    imports: Option<std::collections::HashMap<u32, (u32, u32)>>,
+    /// The hook set for `world_only` (the key), made on the first call: the rest of what it
+    /// depends on (the ports, the environment switches) is fixed for the process. Rebuilding the
+    /// two on every call cost 0.8 ms of each 16.7 ms audio frame (11-06).
+    hooks: Option<(bool, crate::ppc::Hooks)>,
 }
 
-/// `sub_824F1FB0`: CSTATEMGR_Player's per-frame sync of its states with the frame's skaters.
+/// `sub_824F1FB0`: CSTATEMGR_Player's per-frame sync of its states with the frame's skaters. A
+/// world-only side skips it ahead of its port ([`GameState::world_only`]; `Host::hook`, `Game::call`).
 const PLAYER_SYNC: u32 = 0x824F_1FB0;
 
 /// The title's files, by the path it asks for (`data/audio/...`, either slash, any case): what
@@ -839,28 +861,142 @@ fn guest_string(g: &Guest, mut at: u32) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-struct Game<'a> {
-    heap: &'a mut dyn Heap,
+pub(crate) struct Game<'a> {
+    pub(crate) heap: &'a mut dyn Heap,
     /// The runtime's graph heap: objects the native mixer drives (graphs, modules, delay lines,
     /// scheduler nodes) are allocated there by the verified ports ([`crate::environment::HOOKS`]).
-    device: &'a mut dyn Heap,
-    kernel: &'a mut Kernel,
-    attrib: &'a mut AttribHost,
-    files: &'a mut Files,
+    pub(crate) device: &'a mut dyn Heap,
+    pub(crate) kernel: &'a mut Kernel,
+    pub(crate) attrib: &'a mut AttribHost,
+    pub(crate) files: &'a mut Files,
     imports: &'a std::collections::HashMap<u32, (u32, u32)>,
+    /// The ported hook set ([`GameState`]'s cache), for [`Game::call`]'s fallback interpreter.
+    hooks: &'a crate::ppc::Hooks,
     camera_stamp: u32,
     paused: bool,
     cutscene: bool,
     ambience_duck: f32,
+    world_only: bool,
+    /// The interpreter [`Game::call`] falls back on, built on first use.
+    nested: Option<Box<Interp>>,
+}
+
+impl Game<'_> {
+    /// A call a port makes by address (a virtual, a function pointer), registers in `cpu`: the
+    /// target's port when it has one, else the hosted service or original code in a nested
+    /// interpreter with the ports hooked.
+    /// shortcut: the interpreter fallback serves targets not yet ported; it goes with the interpreter.
+    pub(crate) fn call(&mut self, cpu: &mut Cpu, g: &mut Guest, target: u32) -> Result<()> {
+        #[cfg(any(test, feature = "interpreter"))]
+        PORT_CALLS.with(|c| *c.borrow_mut().entry(target).or_default() += 1);
+        if self.world_only && target == PLAYER_SYNC {
+            return Ok(());
+        }
+        if let Some(port) = crate::side::find(target) {
+            return (port.run)(cpu, g, self);
+        }
+        let mut interp = self.nested.take().unwrap_or_else(|| {
+            let mut interp = Box::new(Interp::new());
+            interp.hooks = self.hooks.clone();
+            interp
+        });
+        if !interp.hooks.contains(&target) {
+            crate::shadow::note_fallback(target);
+        }
+        interp.cpu = cpu.clone();
+        let result = interp.call(g, self, target, &[]);
+        *cpu = interp.cpu.clone();
+        self.nested = Some(interp);
+        result.map(|_| ())
+    }
+
+    /// A ported function ([`crate::side`]) in place of the original. Under `SKATE_AUDIO_SHADOW`
+    /// the original runs first in a nested interpreter from the same registers and guest, and the
+    /// two must leave the same bytes and return registers. A port reached inside another's
+    /// comparison just runs: the outer comparison already covers its writes.
+    fn native(&mut self, cpu: &mut Cpu, g: &mut Guest, port: &'static crate::side::Port) -> Result<()> {
+        if !crate::shadow::enabled() || g.journaling() {
+            return (port.run)(cpu, g, self);
+        }
+        let entry = cpu.clone();
+        let mut dead = vec![GAME_STACK..cpu.r[1] as u32];
+        // A reverb preset's apply (`sub_8248DB78`, the copy at 0x8248E088) fills each modulator
+        // record it touches from a stack block whose word at r1+0x64 it never writes, so the
+        // record's output slot (`+0x10` of the record at manager + 0x190 + 32k) gets whatever the
+        // stack held. `modulate` rewrites that slot every tick and reads nothing from it; the stale
+        // value is not part of what the original computes, so it is not compared.
+        let manager = g.u32(crate::device::BUS_MANAGER).unwrap_or(0);
+        if manager != 0 {
+            dead.extend((0..16u32).map(|k| {
+                let slot = manager.wrapping_add(0x1A0 + 32 * k);
+                slot..slot.wrapping_add(4)
+            }));
+        }
+        // A voice start (`sub_82975CC8`) builds its 0x24-byte queue record on the stack with only
+        // the flag byte at `+8` written, and `sub_82975668` copies it whole into the voice queue
+        // (`[0x83084348]`, 40 records from `+8`), which keeps them in the 60 after (`+0x5A8`). So
+        // bytes `+9..+0xC` of each carry whatever the stack held; every reader takes the flag with
+        // `lbz` (`sub_82975090`, `sub_829755B8`), so those three bytes are not compared either.
+        let voice_queue = g.u32(0x8308_4348).unwrap_or(0);
+        if voice_queue != 0 {
+            dead.extend((0..100u32).map(|k| {
+                let pad = voice_queue.wrapping_add(8 + 0x24 * k + 9);
+                pad..pad.wrapping_add(3)
+            }));
+        }
+        let saved = (
+            self.heap.save(),
+            self.device.save(),
+            self.kernel.clone(),
+            self.attrib.save_caches(),
+            (self.files.open.len(), self.files.loaded.len(), self.files.banks.len()),
+        );
+        let mut saved = Some(saved);
+        crate::shadow::compare(
+            g,
+            &mut (self, cpu),
+            port.at,
+            &dead,
+            |g, (host, cpu)| {
+                let mut interp = Interp::new();
+                // Everything beneath runs as original code too: the answer key for the whole subtree.
+                interp.hooks = hook_set(host.imports, host.world_only, false);
+                interp.cpu = (**cpu).clone();
+                interp.call(g, &mut **host, port.at, &[])?;
+                Ok(port.returns.of(&interp.cpu))
+            },
+            |g, (host, cpu)| {
+                **cpu = entry.clone();
+                if let Some((heap, device, kernel, caches, (open, loaded, banks))) = saved.take() {
+                    if let Some(heap) = heap {
+                        host.heap.restore(heap);
+                    }
+                    if let Some(device) = device {
+                        host.device.restore(device);
+                    }
+                    *host.kernel = kernel;
+                    host.attrib.restore_caches(caches);
+                    host.files.open.truncate(open);
+                    host.files.loaded.truncate(loaded);
+                    host.files.banks.truncate(banks);
+                }
+                (port.run)(cpu, g, host)?;
+                Ok(port.returns.of(cpu))
+            },
+        )
+        .map(|_| ())
+    }
 }
 
 impl Host for Game<'_> {
     fn hook(&mut self, cpu: &mut Cpu, g: &mut Guest, target: u32) -> Result<()> {
-        let r = |i: usize| cpu.r[i] as u32;
-        // Only hooked for a world-only game side.
-        if target == PLAYER_SYNC {
+        if self.world_only && target == PLAYER_SYNC {
             return Ok(());
         }
+        if let Some(port) = crate::side::find(target) {
+            return self.native(cpu, g, port);
+        }
+        let r = |i: usize| cpu.r[i] as u32;
         if let Some(&(library, ordinal)) = self.imports.get(&target) {
             return match self.kernel.call(g, self.heap, cpu, library, ordinal)? {
                 Some(r3) => {
@@ -1148,6 +1284,45 @@ pub fn run(
     run_with_floats(g, state, device, target, args, &[])
 }
 
+/// Every address the game side's interpreter hands to [`Game`]: the hosted services, the kernel
+/// imports and the ported functions ([`crate::side`]).
+fn hook_set(imports: &std::collections::HashMap<u32, (u32, u32)>, world_only: bool, ports: bool) -> crate::ppc::Hooks {
+    let mut hooks = crate::ppc::Hooks::default();
+    hooks.extend(HOOKS);
+    hooks.extend(DEVICE_HOOKS);
+    hooks.extend(REQUEST_HOOKS);
+    hooks.extend(MODE_HOOKS);
+    hooks.extend(PLAYER_HOOKS);
+    hooks.extend(ATTRIB_HOOKS);
+    hooks.insert(BUS_MANAGER_BOOT);
+    hooks.insert(HEAP_BY_NAME);
+    hooks.insert(SYSTEM_LISTENER_BOOT);
+    hooks.insert(ON_EXIT);
+    hooks.extend(crate::environment::HOOKS.iter().filter(|&&h| h != crate::device::CONFIGURE_NONE));
+    hooks.insert(LOAD_FILE);
+    hooks.insert(READ_FILE);
+    hooks.insert(INSTALL_BANK);
+    hooks.insert(CRT_CALLOC);
+    hooks.extend([AEMS_POST, AEMS_REDELIVER, AEMS_RELEASE]);
+    if std::env::var_os("SKATE_AUDIO_MIXMAP_INTERPRETED").is_none() || crate::ppc::native() {
+        hooks.insert(MIXMAP_TICK);
+    }
+    hooks.insert(READ_ARCHIVE_HEAD);
+    hooks.insert(OPEN_STREAM);
+    hooks.insert(QUEUE_READ);
+    hooks.insert(TAKE_READ);
+    hooks.insert(INSTALL_PROJECT);
+    hooks.extend(INERT_HOOKS.step_by(4));
+    hooks.extend(imports.keys());
+    if world_only {
+        hooks.insert(PLAYER_SYNC);
+    }
+    if ports {
+        hooks.extend(crate::side::PORTS.iter().map(|p| p.at).filter(|&at| crate::side::find(at).is_some()));
+    }
+    hooks
+}
+
 /// [`run`] with `floats` in f1...
 pub fn run_with_floats(
     g: &mut Guest,
@@ -1157,39 +1332,16 @@ pub fn run_with_floats(
     args: &[u64],
     floats: &[f64],
 ) -> (Result<u64>, CallTrace) {
-    let imports = import_stubs(g);
+    let mut lap = crate::stage_times::Lap::start();
+    let imports = state.imports.get_or_insert_with(|| import_stubs(g));
+    if state.hooks.as_ref().is_none_or(|(world_only, _)| *world_only != state.world_only) {
+        state.hooks = Some((state.world_only, hook_set(imports, state.world_only, true)));
+    }
+    let hooks = &state.hooks.as_ref().expect("made above").1;
     let mut interp = Interp::new();
-    interp.hooks.extend(HOOKS);
-    interp.hooks.extend(DEVICE_HOOKS);
-    interp.hooks.extend(REQUEST_HOOKS);
-    interp.hooks.extend(MODE_HOOKS);
-    interp.hooks.extend(PLAYER_HOOKS);
-    interp.hooks.extend(ATTRIB_HOOKS);
-    interp.hooks.insert(BUS_MANAGER_BOOT);
-    interp.hooks.insert(HEAP_BY_NAME);
-    interp.hooks.insert(SYSTEM_LISTENER_BOOT);
-    interp.hooks.insert(ON_EXIT);
-    interp.hooks.extend(crate::environment::HOOKS.iter().filter(|&&h| h != crate::device::CONFIGURE_NONE));
-    interp.hooks.insert(LOAD_FILE);
-    interp.hooks.insert(READ_FILE);
-    interp.hooks.insert(INSTALL_BANK);
-    interp.hooks.insert(CRT_CALLOC);
+    interp.hooks = hooks.clone();
     interp.cpu.r[13] = state.pcr as u64;
-    interp.hooks.extend([AEMS_POST, AEMS_REDELIVER, AEMS_RELEASE]);
-    if std::env::var_os("SKATE_AUDIO_MIXMAP_INTERPRETED").is_none() {
-        interp.hooks.insert(MIXMAP_TICK);
-    }
-    interp.hooks.insert(READ_ARCHIVE_HEAD);
-    interp.hooks.insert(OPEN_STREAM);
-    interp.hooks.insert(QUEUE_READ);
-    interp.hooks.insert(TAKE_READ);
-    interp.hooks.insert(INSTALL_PROJECT);
-    interp.hooks.extend(INERT_HOOKS.step_by(4));
-    interp.hooks.extend(imports.keys());
-    if state.world_only {
-        interp.hooks.insert(PLAYER_SYNC);
-    }
-    interp.trace = Some(CallTrace::default());
+    interp.trace = Some(CallTrace { count: crate::ppc::profiling(), ..CallTrace::default() });
     interp.cpu.r[1] = (GAME_STACK + GAME_STACK_BYTES - 0x100) as u64;
     for (i, &f) in floats.iter().enumerate() {
         interp.cpu.f[1 + i] = f;
@@ -1200,14 +1352,40 @@ pub fn run_with_floats(
         kernel: &mut state.kernel,
         attrib: &mut state.attrib,
         files: &mut state.files,
-        imports: &imports,
+        imports,
+        hooks,
         camera_stamp: state.camera_stamp,
         paused: state.paused,
         cutscene: state.cutscene,
         ambience_duck: state.ambience_duck,
+        world_only: state.world_only,
+        nested: None,
     };
+    #[cfg(any(test, feature = "interpreter"))]
+    PORT_CALLS.with(|c| c.borrow_mut().clear());
+    lap.mark(crate::stage_times::GAME_SETUP);
     let result = interp.call(g, &mut host, target, args);
-    (result, interp.trace.take().unwrap_or_default())
+    lap.mark(crate::stage_times::GAME_CALL);
+    let trace = interp.trace.take().unwrap_or_default();
+    #[cfg(any(test, feature = "interpreter"))]
+    let trace = {
+        let mut trace = trace;
+        PORT_CALLS.with(|c| {
+            for (at, n) in std::mem::take(&mut *c.borrow_mut()) {
+                *trace.calls.entry(at).or_default() += n;
+            }
+        });
+        trace
+    };
+    (result, trace)
+}
+
+#[cfg(any(test, feature = "interpreter"))]
+thread_local! {
+    /// The calls ports made through [`Game::call`] during the running [`run_with_floats`], merged into
+    /// its trace: a test that counts a frame's calls sees the native ones too, not only the interpreted.
+    static PORT_CALLS: std::cell::RefCell<std::collections::BTreeMap<u32, u64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// Map the game side's spans, install the allocator and the vault.
@@ -1232,7 +1410,7 @@ pub fn prepare(g: &mut Guest, vault: crate::attrib::Vault, files: Files) -> Resu
     let thread = heap.alloc(g, THREAD_BYTES, 16)?;
     g.fill(thread, 0, THREAD_BYTES)?;
     g.set_u32(pcr + 0x100, thread)?;
-    Ok(GameState { heap, kernel: Kernel::default(), attrib, files, pcr, camera_stamp: 0, world_only: false, paused: false, cutscene: false, ambience_duck: 1., traffic: 0, dmos: 0 })
+    Ok(GameState { heap, kernel: Kernel::default(), attrib, files, pcr, camera_stamp: 0, world_only: false, paused: false, cutscene: false, ambience_duck: 1., traffic: 0, dmos: 0, imports: None, hooks: None })
 }
 
 /// The CRT's `_cinit` (`sub_82EE7520`, from the entry point `0x82EDFBB8`) runs the C initializers
@@ -1241,6 +1419,15 @@ pub fn prepare(g: &mut Guest, vault: crate::attrib::Vault, files: Files) -> Resu
 /// hash tables, singletons). Each runs on its own; one that stops is recorded and skipped.
 const C_INITIALIZERS: std::ops::Range<u32> = 0x82FA_6F50..0x82FA_6F5C;
 const CXX_CONSTRUCTORS: std::ops::Range<u32> = 0x82FA_0010..0x82FA_6F4C;
+
+/// The start-up steps whose bytes the audio boot or play read (the provenance of every game-side
+/// audio test, 11-06): the CRT's `_mtinit` (the TLS slot, main-thread data and locks that rand and
+/// the locked CRT calls use), the DMO flags at 0x830B7AE8, the AttribSys core's word at 0x82FD89C8
+/// and the VMX constant tables at 0x830BDB90..0x830BDE10.
+const NEEDED_STATICS: [u32; 10] = [
+    0x82F5_7DE0, 0x82F7_20E8, 0x82F8_2D70, 0x82F8_33F0, 0x82F8_38B0, 0x82F8_38E8, 0x82F8_3920, 0x82F8_3958,
+    0x82F8_3990, 0x82F8_39C0,
+];
 
 /// What the entry point runs before `_cinit`, in order, with its argument: the CRT's thread,
 /// heap and I/O setup (without them `atexit` registrations in the constructors bug-check).
@@ -1260,20 +1447,27 @@ pub fn initialize_statics(
     device: &mut dyn Heap,
 ) -> Result<Vec<(u32, Error)>> {
     let mut stopped = Vec::new();
-    for (function, arg) in CRT_STARTUP {
+    g.trace_provenance();
+    // Without the interpreter only the start-up steps whose bytes the audio boot or play read run
+    // ([`NEEDED_STATICS`]): of the CRT start-up `_mtinit`; the rest leave nothing it uses.
+    let native = crate::ppc::native();
+    for (function, arg) in CRT_STARTUP.into_iter().filter(|(function, _)| !native || NEEDED_STATICS.contains(function)) {
+        g.phase(function, || format!("crt {function:08X}"));
         if let (Err(e), _) = run(g, state, device, function, &[arg]) {
             stopped.push((function, e));
         }
     }
     for slot in C_INITIALIZERS.step_by(4).chain(CXX_CONSTRUCTORS.step_by(4)) {
         let function = g.u32(slot)?;
-        if function == 0 || function == u32::MAX {
+        if function == 0 || function == u32::MAX || (native && !NEEDED_STATICS.contains(&function)) {
             continue;
         }
+        g.phase(function, || format!("init {function:08X} slot {slot:08X}"));
         if let (Err(e), _) = run(g, state, device, function, &[]) {
             stopped.push((function, e));
         }
     }
+    g.phase(1, || "native".into());
     Ok(stopped)
 }
 
@@ -1682,15 +1876,18 @@ fn splice_system(
 /// each step's trace.
 pub fn boot(g: &mut Guest, state: &mut GameState, device: &mut dyn Heap) -> (Result<u32>, Vec<CallTrace>) {
     let mut traces = Vec::new();
+    g.phase(1, || "native".into());
     if let Err(e) = root_outputs(g).and_then(|_| game_world(g, &mut state.heap)) {
         return (Err(e), traces);
     }
+    g.phase(ATTRIB_CORE_INIT, || "attrib core".into());
     let (core, trace) = attrib_core(g, state, device);
     traces.push(trace);
     if let Err(e) = core {
         return (Err(Error::new(e.address, format!("attrib core init: {}", e.message))), traces);
     }
     for (global, bytes, constructor, what) in SINGLETONS {
+        g.phase(constructor, || what.into());
         let built = (|| -> Result<()> {
             if g.u32(global)? != 0 {
                 return Ok(());
@@ -1714,11 +1911,13 @@ pub fn boot(g: &mut Guest, state: &mut GameState, device: &mut dyn Heap) -> (Res
     }
     // The audio framework's Splice (one-shot bank) system, `[bus root + 0x54]`, as `sub_826D4C30`
     // creates it: 0x1098 bytes, `sub_82974BD0` (constructor), then `sub_82974D28` (init).
+    g.phase(0x8297_4BD0, || "splice".into());
     let splice = match splice_system(g, state, device, &mut traces) {
         Ok(at) => at,
         Err(e) => return (Err(Error::new(e.address, format!("splice system: {}", e.message))), traces),
     };
     let _ = splice;
+    g.phase(AUDIO_BOOT, || "audio boot".into());
     let (booted, trace) = run(g, state, device, AUDIO_BOOT, &[]);
     traces.push(trace);
     if let Err(e) = booted {
@@ -1728,6 +1927,7 @@ pub fn boot(g: &mut Guest, state: &mut GameState, device: &mut dyn Heap) -> (Res
         Ok(root) => root,
         Err(e) => return (Err(e), traces),
     };
+    g.phase(ROOT_INIT, || "root init".into());
     let (init, trace) = run(g, state, device, ROOT_INIT, &[root as u64]);
     traces.push(trace);
     if let Err(e) = init {
@@ -1736,9 +1936,12 @@ pub fn boot(g: &mut Guest, state: &mut GameState, device: &mut dyn Heap) -> (Res
     // The level load: the resource manager (`*(0x830CFDCC)`, `sub_828DC0A8` per frame) drains
     // its queued loads (the components' banks, grain files, streams) before gameplay starts, as
     // the title's loading screen waits for them.
+    g.phase(RESOURCE_UPDATE, || "level load".into());
     if let Err(e) = drain_loads(g, state, device).and_then(|_| configure_buses(g, state, device)) {
         return (Err(Error::new(e.address, format!("level load: {}", e.message))), traces);
     }
+    g.phase(2, || "play".into());
+    g.write_provenance();
     (Ok(root), traces)
 }
 
@@ -1825,6 +2028,9 @@ pub fn frame(
         Err(e) => return (Err(e), CallTrace::default()),
     };
     state.camera_stamp = state.camera_stamp.wrapping_add(1);
+    if state.camera_stamp % 120 == 0 {
+        g.write_provenance();
+    }
     let result = run_with_floats(g, state, device, FRAME, &[root as u64, 0, 1], &[dt as f64]);
     if result.0.is_ok() {
         if let Err(e) = configure_buses(g, state, device) {
@@ -2084,6 +2290,84 @@ pub fn ambience_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Host::hook` and `Game::call` try a port before any hosted service, so a port at a
+    /// service's address silently replaces it: the release port at 0x828E2C78 kept every AEMS
+    /// release from the runtime (11-06: a dragged DMO's slide never stopped). The player sync's
+    /// world-only skip is the one service checked ahead of the ports (skate-data's title world
+    /// test holds it).
+    #[test]
+    fn no_port_hides_a_hosted_service() {
+        let services: std::collections::BTreeSet<u32> = [false, true]
+            .into_iter()
+            .flat_map(|world_only| hook_set(&Default::default(), world_only, false))
+            .filter(|&at| at != PLAYER_SYNC)
+            .collect();
+        let hidden: Vec<String> =
+            crate::side::PORTS.iter().map(|p| p.at).filter(|at| services.contains(at)).map(|at| format!("{at:08X}")).collect();
+        assert!(hidden.is_empty(), "ports in front of hosted services: {}", hidden.join(" "));
+    }
+
+    /// Every literal call target in the ported code is served natively: through `side::call` a
+    /// port, a hosted service or a kernel import; through `ecall` an environment hook or an engine
+    /// port. A target nothing serves stops the shipped game (it has no interpreter) when reached:
+    /// the final review's C1 (11-06) as a test. Line-based: a call split over lines, or made through a
+    /// wrapper (`locked_call`, `tail_if_flag`), is not seen; a kernel import stub counts as served
+    /// (its ordinal needs the image, and `Kernel::call` stops on one it lacks).
+    #[test]
+    fn every_literal_call_target_is_served_natively() {
+        let hex = |text: &str| u32::from_str_radix(&text.trim_start_matches("0x").replace('_', ""), 16).ok();
+        let served: std::collections::HashSet<u32> =
+            [false, true].into_iter().flat_map(|world_only| hook_set(&Default::default(), world_only, true)).collect();
+        let engine: std::collections::HashSet<u32> = crate::environment::engine_hooks().into_iter().collect();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<_> = std::fs::read_dir(src.join("side")).unwrap().map(|e| e.unwrap().path()).collect();
+        files.extend(std::fs::read_dir(src.join("environment")).unwrap().map(|e| e.unwrap().path()));
+        files.retain(|p| p.extension().is_some_and(|e| e == "rs"));
+        files.sort();
+        let mut missing = Vec::new();
+        for file in &files {
+            let text = std::fs::read_to_string(file).unwrap();
+            // `const NAME: u32 = 0x...;` in this file by line: a target named by a constant takes the
+            // nearest definition above it (function-local constants reuse names), else the first below.
+            let consts: Vec<(usize, &str, u32)> = text
+                .lines()
+                .enumerate()
+                .filter_map(|(n, line)| {
+                    let rest = line.trim_start();
+                    let rest = rest.strip_prefix("pub(crate) ").or(rest.strip_prefix("pub ")).unwrap_or(rest);
+                    let (name, value) = rest.strip_prefix("const ")?.split_once(": u32 = ")?;
+                    Some((n, name, hex(value.trim_end_matches(';').trim())?))
+                })
+                .collect();
+            let constant = |name: &str, at: usize| {
+                let above = consts.iter().filter(|c| c.1 == name && c.0 <= at).last();
+                above.or_else(|| consts.iter().find(|c| c.1 == name)).map(|c| c.2)
+            };
+            for (n, line) in text.lines().enumerate() {
+                let mut from = 0;
+                while let Some(i) = line[from..].find("call(") {
+                    let start = from + i;
+                    from = start + 5;
+                    let ecall = line[..start].ends_with('e');
+                    let word = if ecall { start - 1 } else { start };
+                    // `locked_call(`, `game.call(`, `interp.call(`: not a direct call.
+                    if line[..word].chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+                        continue;
+                    }
+                    let Some(arg) = line[from..].splitn(5, ',').nth(3).map(str::trim) else { continue };
+                    let Some(at) = (if arg.starts_with("0x") { hex(arg) } else { constant(arg, n) }) else {
+                        continue;
+                    };
+                    let ok = if ecall { engine.contains(&at) } else { served.contains(&at) || STUBS.contains(&at) && at % 16 == 4 };
+                    if !ok {
+                        missing.push(format!("{}:{} {at:08X}", file.file_name().unwrap().to_string_lossy(), n + 1));
+                    }
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{} literal call targets nothing serves natively:\n{}", missing.len(), missing.join("\n"));
+    }
 
     /// `sub_82528840` as SFXCTL_TrafficCarPhysics runs it on the map: root `+12`, end = the anchor `+4`.
     fn find(g: &Guest, map: u32, key: u32) -> Option<u32> {

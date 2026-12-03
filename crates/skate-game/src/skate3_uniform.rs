@@ -238,7 +238,7 @@ pub(crate) struct Uniform {
     votes: [u8; VOTE_SLOTS],
     vote_active: i64,
     pub voting_on: bool,
-    /// Bumped at every challenge_running: the relay's run number.
+    /// The relay's run number: set at each turn's countdown from its round and place (never lower than the last).
     pub run: u32,
     /// Online, the turn is another console's: challenge_running's own timers wait for its relayed end.
     pub remote: bool,
@@ -373,7 +373,9 @@ impl Uniform {
             return;
         }
         let score = self.mean(rt);
-        self.tally = Some(score);
+        // Review 11-24: kept to relay only on the turn's own console; another's (its turn's console left) stayed until
+        // this console's next turn and went out as that turn's mean, under its run number.
+        self.tally = (!self.remote).then_some(score);
         self.voted(rt, score);
     }
     /// The turn's console's relayed mean (`None`: that console left, this one's own); end_turn goes on if it waited.
@@ -586,6 +588,10 @@ impl Uniform {
         } else {
             let active = self.index as usize;
             self.active = Some(active);
+            // Not retail (audit 11-24): the relay's run number is the turn's place in the match (round, then place from
+            // RandomStartIndex), the same on a console that skipped a turn whose player it already knew gone and on one
+            // that began it; counted per run entered, a leave around a countdown split the consoles for good.
+            self.run = (self.current_round * n + (self.index - self.random_start).rem_euclid(n)) as u32;
             self.in_boundary = true;
             if self.teams_enabled {
                 let score = self.p(active)?.score;
@@ -937,7 +943,6 @@ impl Graph for Uniform {
                     return Ok(());
                 }
                 let active = self.active.ok_or(Abort)?;
-                self.run += 1;
                 self.awaiting_end = false;
                 rt.pin(active - 1, false);
                 self.main_timer = rt.add_timer(self.row.time_limit);
@@ -1074,7 +1079,9 @@ impl Graph for Uniform {
             }
             (EndTurn, Msg::Timer(id)) => {
                 if *id == self.main_timer {
-                    if self.enable_voting {
+                    // Not retail (audit 11-24): no vote opened (the turn's player left in its countdown): nothing to stop.
+                    // StopVoting here waited for a mean no console sends, or left a stale one to relay as the next turn's.
+                    if self.enable_voting && self.voting_on {
                         self.stop_voting(rt);
                     } else {
                         self.after_turn(rt);
@@ -1512,6 +1519,7 @@ fn step(world: &mut World, game: &mut UniformGame, data: &ModeData, label: &'sta
         m.score = play.g.players.get(play.me).map_or(0, |p| p.score);
         m.finished = play.rt.left;
         (m.pause_disabled, m.trick_display_hidden) = (play.rt.pause_disabled, play.rt.hud.trick_hidden);
+        m.minimap = play.rt.hud.minimap;
         // The round sync points: ours out, passed once every console has reached them.
         m.round = play.rt.syncs;
         play.rt.release(&m.rounds);
@@ -1538,7 +1546,7 @@ fn team_results(data: &ModeData, g: &Uniform, names: &[String], title: &str, onl
         status: skate3_modes::team_int(data, 0),
         members: (members(k + 1).into_iter())
             .map(|p| {
-                let name = format!("#{}", names.get(p).map_or("", String::as_str));
+                let name = crate::apt_text::literal(names.get(p).map_or("", String::as_str));
                 let pl = &g.players[p];
                 [skate3_modes::team_int(data, pl.rank), name, skate3_modes::team_int(data, pl.score), String::new()]
             })
@@ -1620,6 +1628,7 @@ impl Play {
         // Relays: another console's turn as it comes, and the votes (an early one waits for its run).
         if self.online {
             self.inbox.extend(received);
+            crate::match_core::bound(&mut self.inbox, "Spot Battle events");
             for (from, r) in std::mem::take(&mut self.inbox) {
                 if r.run > self.g.run || (r.run == self.g.run && self.rt.state == St::Countdown) {
                     self.inbox.push((from, r));
@@ -1655,7 +1664,8 @@ impl Play {
                     RelayEv::Begin => Msg::SequenceBegin(a),
                     RelayEv::Sequence(score) => Msg::Sequence { player: a, score, wiped: false },
                     RelayEv::Wipeout => Msg::Wipeout(a),
-                    RelayEv::Almost(t) => Msg::AlmostOver { player: a, time: t },
+                    // Audit 11-09: a fade's length (-1 blacked the watchers' screens out for the whole turn).
+                    RelayEv::Almost(t) => Msg::AlmostOver { player: a, time: t.clamp(0., 10.) },
                     RelayEv::Over(score) => {
                         self.g.hom_score = score;
                         Msg::WipeoutOver(a)
@@ -2219,6 +2229,171 @@ end
         let log = rt.log.as_ref().unwrap();
         assert!(log.iter().any(|l| l.contains("central ID_CHALLENGE_CENTRAL_MESSAGE_SPOTOWNED")), "{log:?}");
         assert!(log.iter().any(|l| l.ends_with("result 1 1 1500")));
+    }
+
+    /// Audit 11-24: in a 3-player Spot Battle the turn's player leaves in its countdown, before its vote ever opened.
+    /// end_turn does not wait for a mean no console will send (the stale VotingManager player 0 is this console, still
+    /// here), and no vote that never ran is counted or left to relay as the next turn's.
+    #[test]
+    fn a_turn_left_in_its_countdown_does_not_wait_for_a_vote() {
+        // first 2: player 2 is up first, then this console's player 0.
+        let mut g = Uniform::new(row(1, 2, 1, false, 20.), 0., 3, 0, 2);
+        let mut rt = Rt::new(St::Initial, 3, 0.);
+        rt.log = Some(Vec::new());
+        skate3_modes::start(&mut g, &mut rt);
+        until(&mut g, &mut rt, St::Countdown);
+        assert_eq!(g.actor(), Some(2));
+        assert!(g.enable_voting && !g.voting_on, "3 players vote; none open before the run");
+        // The glue: another console's turn.
+        g.remote = true;
+        rt.gone[2] = true;
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Left(2));
+        assert_eq!(rt.state, St::EndTurn);
+        until(&mut g, &mut rt, St::Countdown);
+        assert_eq!(g.actor(), Some(0), "the next turn, this console's");
+        assert!(!g.awaiting_vote && g.tally.is_none(), "no mean waited for, none to relay");
+        assert_eq!((g.choice(), g.highest_vote), (None, (-1., -1)), "no Players' Choice from a vote that never ran");
+    }
+
+    /// Two consoles' graphs of one 3-player Spot Battle (votes off: not what these look at); this console is player 0
+    /// and has the first turn (first 0), which it skates and ends with one sequence in the spot.
+    fn two_consoles_after_the_first_turn() -> [(Uniform, Rt<St>); 2] {
+        [(); 2].map(|_| {
+            let mut g = Uniform::new(row(1, 2, 1, false, 20.), 0., 3, 0, 0);
+            let mut rt = Rt::new(St::Initial, 3, 0.);
+            skate3_modes::start(&mut g, &mut rt);
+            g.enable_voting = false;
+            until(&mut g, &mut rt, St::ChallengeRunning);
+            assert_eq!(g.actor(), Some(0));
+            skate3_modes::dispatch(&mut g, &mut rt, Msg::Trigger { player: 0, volume: 0, inside: true });
+            skate3_modes::dispatch(&mut g, &mut rt, Msg::Sequence { player: 0, score: 700, wiped: false });
+            (g, rt)
+        })
+    }
+    /// Player 1 leaves; each console gets it where it stands; then on to player 2's run. Both consoles' run numbers.
+    fn run_after_the_leave(consoles: &mut [(Uniform, Rt<St>); 2]) -> [u32; 2] {
+        for (g, rt) in consoles.iter_mut() {
+            g.remote = g.actor() != Some(0);
+            rt.gone[1] = true;
+            skate3_modes::dispatch(g, rt, Msg::Left(1));
+            g.remote = true;
+            until(g, rt, St::ChallengeRunning);
+            assert_eq!(g.actor(), Some(2));
+        }
+        [consoles[0].0.run, consoles[1].0.run]
+    }
+
+    /// Audit 11-24: player 1 leaves as one console is still in its turn's countdown and the other already in its run;
+    /// both number the next run the same (the relays carry it: a console a run behind held every later relay for good).
+    #[test]
+    fn a_turn_left_across_its_countdown_keeps_one_run_number() {
+        let mut c = two_consoles_after_the_first_turn();
+        let [(ga, ra), (gb, rb)] = &mut c;
+        until(ga, ra, St::Countdown);
+        until(gb, rb, St::Countdown);
+        until(gb, rb, St::ChallengeRunning);
+        assert_eq!((ga.actor(), gb.actor()), (Some(1), Some(1)));
+        let [a, b] = run_after_the_leave(&mut c);
+        assert_eq!(a, b, "one in the countdown, one in the run");
+    }
+
+    /// The same leave a step earlier: one console still in the turn before (so it skips player 1's turn), the other in
+    /// player 1's countdown. Passes today; guards the run number against being counted where a turn is picked.
+    #[test]
+    fn a_turn_left_before_its_countdown_keeps_one_run_number() {
+        let mut c = two_consoles_after_the_first_turn();
+        let [(ga, ra), (gb, rb)] = &mut c;
+        until(ga, ra, St::EndTurn);
+        until(gb, rb, St::Countdown);
+        assert_eq!((ga.actor(), gb.actor()), (Some(0), Some(1)));
+        let [a, b] = run_after_the_leave(&mut c);
+        assert_eq!(a, b, "one in the turn before, one in the countdown");
+    }
+
+    /// Review 11-24: three consoles, votes on; player 2 leaves in its own run (the first), so consoles 0 and 1 take their
+    /// own mean for it. That mean is not kept to relay: the next turn is console 0's, and relayed in its countdown under
+    /// the new run number it was taken on console 1 as that turn's mean (1.0, not console 1's own vote 3), the real one
+    /// then as the next turn's. By hand (the connected others' votes, VotingManager): the leaver's turn 1.0 (0 and 1 at
+    /// the default 1), player 0's 3.0 (console 1 votes 3), player 1's 2.0 (console 0 votes 2), on both consoles; the
+    /// Players' Choice player 0.
+    #[test]
+    fn a_mean_taken_for_a_leaver_is_not_relayed_as_the_next_turns() {
+        let n = 3;
+        let r = row(1, 1, 1, false, 20.);
+        let bit = |level: u8| PAD_VOTES.iter().find(|v| v.1 == level).unwrap().0;
+        let mut plays: Vec<Play> = (0..n)
+            .map(|i| {
+                // first 2: player 2 is up first, then player 0, then player 1.
+                let mut g = Uniform::new(r.clone(), 0., n, i, 2);
+                let mut rt = Rt::new(St::Initial, n, 0.);
+                rt.online = true;
+                rt.log = Some(Vec::new());
+                skate3_modes::start(&mut g, &mut rt);
+                let names = (0..n).map(|p| format!("P{p}")).collect();
+                Play { id: "s".into(), row: r.clone(), g, rt, names, me: i, online: true, hud: HudDriver::default(), inbox: Vec::new(), placed: vec![0; n], intro: None, closed: false, sent_end: 0, vote: 1, label: "Spot Battle", markers: Vec::new(), ribbons: Vec::new() }
+            })
+            .collect();
+        // Each console's relays reach the others the next frame.
+        let mut wire: Vec<Vec<(usize, Relay)>> = vec![Vec::new(); n];
+        let mut left = false;
+        // Per console: (run, when it began here, what was done).
+        let mut runs: Vec<(u32, f64, u8)> = vec![(0, 0., 0); n];
+        for frame in 0..60 * 300 {
+            let t = frame as f64 / 60.;
+            let syncs: Vec<u32> = plays.iter().map(|p| p.rt.syncs).collect();
+            for i in 0..n {
+                if left && i == 2 {
+                    continue;
+                }
+                let play = &mut plays[i];
+                if left && !play.rt.gone[2] {
+                    play.rt.gone[2] = true;
+                    skate3_modes::dispatch(&mut play.g, &mut play.rt, Msg::Left(2));
+                }
+                let rounds: Vec<u32> = (0..n).map(|j| if play.rt.gone[j] { u32::MAX } else { syncs[j] }).collect();
+                play.rt.release(&rounds);
+                play.g.remote = play.g.actor().is_some_and(|a| a != i);
+                skate3_modes::advance(&mut play.g, &mut play.rt, t);
+                play.g.remote = play.g.actor().is_some_and(|a| a != i);
+                let running = play.rt.state == St::ChallengeRunning;
+                if running && runs[i].0 != play.g.run {
+                    runs[i] = (play.g.run, t, 0);
+                }
+                let since = t - runs[i].1;
+                let actor = play.g.actor();
+                let (mut seen, mut pressed) = (Vec::new(), 0);
+                if running && actor == Some(i) {
+                    if i == 2 && since >= 0.8 {
+                        left = true;
+                        continue;
+                    }
+                    if runs[i].2 == 0 && since >= 1. {
+                        (seen, runs[i].2) = (vec![Seen::Trigger(0, true)], 1);
+                    } else if runs[i].2 == 1 && since >= 1.5 {
+                        (seen, runs[i].2) = (vec![Seen::Sequence(500)], 2);
+                    }
+                } else if running && since >= 0.5 && (i, actor) == (1, Some(0)) {
+                    pressed = bit(3);
+                } else if running && since >= 0.5 && (i, actor) == (0, Some(1)) {
+                    pressed = bit(2);
+                }
+                let received = std::mem::take(&mut wire[i]);
+                let out = play.exchange(seen, pressed, received);
+                for to in (0..n).filter(|&to| to != i) {
+                    wire[to].extend(out.iter().map(|r| (i, r.clone())));
+                }
+            }
+            if plays[..2].iter().all(|p| p.rt.state == St::Complete) {
+                break;
+            }
+        }
+        for (i, p) in plays[..2].iter().enumerate() {
+            assert_eq!(p.rt.state, St::Complete, "console {i} finished");
+            let means: Vec<&str> =
+                p.rt.log.as_ref().unwrap().iter().filter_map(|l| l.split_once(" vote stop ").map(|(_, m)| m)).collect();
+            assert_eq!(means, ["2 1.000", "0 3.000", "1 2.000"], "console {i}: each turn's mean");
+            assert_eq!(p.g.choice(), Some(0), "console {i}: the Players' Choice");
+        }
     }
 
     /// A relayed i64::MAX twice in a cumulative turn saturates the turn's score (no overflow panic).

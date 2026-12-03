@@ -311,8 +311,8 @@ impl Domination {
     /// G3 (online audit 10-28): what vars.VisualIndicatorGroup shows of the spots, each indicator at its locator in its
     /// spot's look ("skate3:<type>:<style>", domination/indicators.json): neutral until owned, then RibbonIndicatorOwned
     /// in the owner's colour, its team's in a team match (OwnObject 531-548; the colour is the owner's own, it does not
-    /// go back). A look the row lacks, or an unplaced locator, draws nothing. ponytail: the map icons (474, 533) wait for
-    /// a Skate 3 minimap (G5); the row's own VisualIndicators (253-255) are not exported.
+    /// go back). A look the row lacks, or an unplaced locator, draws nothing. The map icons (474, 533) are [`Self::map_icons`]
+    /// (P16). ponytail: the row's own VisualIndicators (253-255) are not exported.
     pub fn markers(&self) -> Vec<(String, skate3_modes::Matrix)> {
         if !self.indicators_on {
             return Vec::new();
@@ -331,6 +331,25 @@ impl Domination {
             out.extend(objective.indicators.iter().flatten().map(|m| (look.clone(), *m)));
         }
         out
+    }
+
+    /// P16: Map.AddObjectiveVisualIndicatorToMap(group, spot, 0) per spot (474, with its indicators 461-464; removed 707),
+    /// at the spot's indicator 0 (none where no mission places it), recoloured to its owner (ChangeMapIconPlayerColour
+    /// 533: the owner's colour, 824FF8A8 by team in a team match; -1 white, 828).
+    pub fn map_icons(&self) -> Vec<(Vec3, [f32; 4])> {
+        if !self.indicators_on {
+            return Vec::new();
+        }
+        let colour = |owner: i64| match owner {
+            owner if owner <= 0 => crate::skate3_minimap::WHITE,
+            owner => crate::skate3_minimap::skater_colour(self.teams_on.then(|| self.team_of(owner).saturating_sub(1)), owner as usize - 1),
+        };
+        (self.spots.iter().zip(&self.row.objectives))
+            .filter_map(|(spot, objective)| {
+                let m = objective.indicators.first()?.as_ref()?;
+                Some((Vec3::new(m[3][0], m[3][1], m[3][2]), colour(spot.owner)))
+            })
+            .collect()
     }
 
     fn local(&self) -> i64 {
@@ -885,6 +904,7 @@ impl Play {
                 Relay::Obj { .. } => {}
             }
         }
+        crate::match_core::bound(&mut self.inbox, "Domination events");
         match self.rt.state {
             St::RunChallenge => {
                 for (from, r) in std::mem::take(&mut self.inbox) {
@@ -1110,6 +1130,16 @@ fn step(world: &mut World, game: &mut DominationGame, data: &ModeData) {
     // The spots' indicators (461-464 .. 693-697), recoloured as they change hands.
     let markers = if game.indicators { play.g.markers() } else { Vec::new() };
     crate::skate3_indicators::show(world, INDICATORS, markers);
+    // P16: the spots in the minimap's challenge group (AddObjectiveVisualIndicatorToMap's definition 6AE8EBAC95CC3108).
+    if let Some(mut mm) = world.get_resource_mut::<crate::skate3_minimap::MiniMap>() {
+        let icons: Vec<_> = play
+            .g
+            .map_icons()
+            .into_iter()
+            .filter_map(|(at, colour)| Some(crate::skate3_minimap::Icon { colour, ..mm.data.as_ref()?.icon(crate::skate3_minimap::OBJECTIVE_ICON, at)? }))
+            .collect();
+        mm.set(crate::skate3_minimap::Kind::Challenge, icons);
+    }
     {
         let mut m = world.resource_mut::<Match>();
         m.hold = play.rt.pinned.get(me).copied().unwrap_or(true) || play.rt.presenting_now();
@@ -1118,6 +1148,7 @@ fn step(world: &mut World, game: &mut DominationGame, data: &ModeData) {
         m.score = play.g.comps.get(me).map_or(0, |c| c.points);
         m.finished = play.rt.left;
         (m.pause_disabled, m.trick_display_hidden) = (play.rt.pause_disabled, play.rt.hud.trick_hidden);
+        m.minimap = play.rt.hud.minimap;
     }
     // Teams: the results rows are the two teams (0 / 1), this player's team the highlighted one.
     let teams = play.g.teams_on && play.rt.left;
@@ -1131,7 +1162,7 @@ fn step(world: &mut World, game: &mut DominationGame, data: &ModeData) {
     // The DPO's title is "#" .. the owner's name (777, 795).
     let mut hud = play.rt.hud.clone();
     if let Some(p) = hud.dpo.title.strip_prefix("#P").and_then(|n| n.parse::<usize>().ok()) {
-        hud.dpo.title = format!("#{}", play.names.get(p).cloned().unwrap_or_default());
+        hud.dpo.title = crate::apt_text::literal(play.names.get(p).map_or("", String::as_str));
     }
     // The results once the challenge is over: Rank, Skater, Score, Points (922-926) over item 1 = Points and item 2 =
     // Score (928); teams, the TeamChallengeResults table (889). ponytail: the front end's results order is not traced.
@@ -1163,7 +1194,7 @@ fn team_results(data: &ModeData, g: &Domination, names: &[String], title: &str, 
         status: skate3_modes::team_int(data, 0),
         members: (g.team_players[k].iter().enumerate())
             .map(|(i, s)| {
-                let name = format!("#{}", names.get(s.player - 1).map_or("", String::as_str));
+                let name = crate::apt_text::literal(names.get(s.player - 1).map_or("", String::as_str));
                 [skate3_modes::team_int(data, i as i64 + 1), name, skate3_modes::team_int(data, s.points), skate3_modes::team_int(data, s.score)]
             })
             .collect(),
@@ -1566,6 +1597,40 @@ end
         g.index = 0;
         skate3_modes::dispatch(&mut g, &mut rt, Msg::Objective { player: 0, score: 500 });
         assert_eq!(looks(&g)[0], (blue(), 1.), "team 2's colour");
+    }
+
+    /// P16 (domination.lua 474, 533, 707, 828): each spot's map icon at its indicator 0 (none where that one is unplaced),
+    /// white until owned, then its owner's slot colour (its team's in a team match); gone at cleanup.
+    #[test]
+    fn the_spots_map_icons_take_their_owners_colour() {
+        use crate::skate3_minimap::{WHITE, skater_colour};
+        let at = |x: f32| [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [x, 0., 0., 1.]];
+        let mut r = row(3, 60.);
+        r.objectives[0].indicators = vec![Some(at(1.)), None];
+        r.objectives[1].indicators = vec![None, Some(at(2.))];
+        r.objectives[2].indicators = vec![Some(at(3.))];
+        let icons = |g: &Domination| g.map_icons().into_iter().map(|(p, c)| (p.x, c)).collect::<Vec<_>>();
+        let mut g = Domination::new(r.clone(), 0., 2, 0);
+        let mut rt = Rt::new(St::Initial, 2, 0.);
+        assert!(g.map_icons().is_empty(), "nothing before setup");
+        skate3_modes::start(&mut g, &mut rt);
+        until(&mut g, &mut rt, St::RunChallenge);
+        assert_eq!(icons(&g), [(1., WHITE), (3., WHITE)], "spot 2's indicator 0 is unplaced: no icon");
+        g.index = 2;
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Objective { player: 1, score: 500 });
+        assert_eq!(icons(&g), [(1., WHITE), (3., skater_colour(None, 1))], "player 2's slot colour");
+        let t = rt.now + 70.;
+        skate3_modes::advance(&mut g, &mut rt, t);
+        until(&mut g, &mut rt, St::Complete);
+        assert!(g.map_icons().is_empty(), "removed at cleanup");
+        let mut g = Domination::new(r, 0., 2, 0);
+        g.teams_in = vec![2, 1];
+        let mut rt = Rt::new(St::Initial, 2, 0.);
+        skate3_modes::start(&mut g, &mut rt);
+        until(&mut g, &mut rt, St::RunChallenge);
+        g.index = 0;
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Objective { player: 0, score: 500 });
+        assert_eq!(icons(&g)[0], (1., skater_colour(Some(1), 0)), "player 1 on team 2: team 2's colour");
     }
 
     /// A peer's relayed i64::MAX on two spots: the owner's Score saturates, no overflow panic.

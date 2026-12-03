@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import numpy as np
 
-from .dynamic_props import locators, transform_mesh, template_meshes, save_catalog, load_catalog, template_collision, template_grabs, write_package
+from .dynamic_props import locators, transform_mesh, template_meshes, save_catalog, load_catalog, template_collision, template_grabs, template_rows, write_package
 
 
 def resource(kind, payload):
@@ -106,12 +106,21 @@ class DynamicPropsTests(unittest.TestCase):
                         (0xEB0001, bytes(16)), (0xEB001B, bytes(16)), (0xEB000A, bytes(12)))
         self.assertEqual(template_grabs(raw), {'00016EBB03E38707'})
 
+    def test_a_template_names_its_characteristics_row_at_120(self):
+        # Skate 3 University cPres_Global: each EB000D row holds `default` at +112 and its own row at +120
+        # (uni_basketballstantion, whose Mass 175 the AI avoider weighs).
+        table = bytearray(instance_table(('2C701707000600DB', 1, 2), ('2C701707000600D1', 3, 4)))
+        table[32+120:32+128] = bytes.fromhex('0123456789ABCDEF')
+        table[192+120:192+128] = bytes.fromhex('FEDCBA9876543210')
+        self.assertEqual(template_rows(resources((0xEB000D, bytes(table)))),
+                         {'2C701707000600DB': '0123456789ABCDEF', '2C701707000600D1': 'FEDCBA9876543210'})
+
     def test_package_report_carries_each_instance_annotation(self):
         with TemporaryDirectory() as work:
             work = Path(work)
             np.savez(work/'model.npz', vertices_0=np.zeros((3, 3)), faces_0=np.array([[0, 1, 2]]))
             template = dict(matrix=np.eye(4), model_matrix=np.eye(4), npz=work/'model.npz', asset_id='model',
-                            meshes=[dict(index=0, retail_texture_ids={})])
+                            meshes=[dict(index=0, retail_texture_ids={})], characteristics='0123456789ABCDEF')
             moved = np.eye(4); moved[3, :3] = (1, 2, 3)
             item = dict(instance_id='00000000000000AA', template_id='T', matrix=moved.tolist(), name='WedgeRamp')
             with patch('tools.asset_pipeline.dynamic_props.write', lambda manifest, out, *a, **k: out.write_bytes(b'x')):
@@ -122,6 +131,7 @@ class DynamicPropsTests(unittest.TestCase):
         self.assertEqual(placed, (1, 0))
         self.assertEqual(report['instances'][0]['origin'], [1, 2, 3])
         self.assertEqual(report['instances'][0]['name'], 'WedgeRamp')
+        self.assertEqual(report['instances'][0]['characteristics'], '0123456789ABCDEF')
 
     def test_template_collision_rejects_an_unknown_volume(self):
         raw = resources((0xEB000D, instance_row('00016EBB03E38707', 1)), (0xEB000A, struct.pack('>3I', 0, 0xFFFFFFFF, 2)),

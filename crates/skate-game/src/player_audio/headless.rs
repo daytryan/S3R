@@ -2088,3 +2088,232 @@ fn headless_the_wheel_spin_holds_through_the_air() {
         assert!(middle > skate3.1 - 6.0 && late > skate3.2 - 6.0, "{name}: the spin drops away: {middle:.1}/{late:.1} vs {:.1}/{:.1}", skate3.1, skate3.2);
     }
 }
+
+/// One point per distinct painter value of each audio layer of `district`, then every zone's centre.
+fn tour_points(district: &skate_data::audio::world::District) -> Vec<[f32; 3]> {
+    fn leaves(tile: &skate_data::audio::world::Tile, node: usize, centre: [f32; 2], half: [f32; 2], out: &mut dyn FnMut([f32; 2], u64)) {
+        let Some(&[c0, c1, c2, c3, value]) = tile.nodes.get(node) else { return };
+        if c0 == 0xFFFF {
+            if let Some(&key) = tile.palette.get(usize::from(value)) {
+                out(centre, key);
+            }
+            return;
+        }
+        let half = [half[0] / 2.0, half[1] / 2.0];
+        for (child, (sx, sz)) in [c0, c1, c2, c3].into_iter().zip([(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)]) {
+            leaves(tile, usize::from(child), [centre[0] + sx * half[0], centre[1] + sz * half[1]], half, out);
+        }
+    }
+    let mut points = Vec::new();
+    for layer in ["audio_ambience", "audio_emitters", "audio_reverb"] {
+        let mut seen = std::collections::HashSet::new();
+        for tile in district.layer(layer) {
+            leaves(tile, 0, tile.centre, tile.half, &mut |at, key| {
+                if seen.insert(key) {
+                    points.push([at[0], 0.0, at[1]]);
+                }
+            });
+        }
+    }
+    points.extend(district.all_zones().map(|zone| zone.position));
+    points
+}
+
+/// The player at `at` doing the tour's `kind`th move, `k` frames in: rolling, a revert, a powerslide,
+/// a hop and its landing, a grind (its family and surface cycling), a bail, walking, standing still.
+fn tour_move(tick: u64, kind: usize, k: u32, at: [f32; 3]) -> PlayerAudioObservation {
+    let mut o = match kind % 8 {
+        3 if k < 8 => airborne(tick, 4.0, k as f32 / 60.0, 0.6),
+        7 => rolling(tick, 0.0),
+        _ => rolling(tick, 4.0),
+    };
+    match kind % 8 {
+        1 => {
+            o.state = 102;
+            o.retail.state = 102;
+        }
+        2 => o.powersliding = true,
+        3 if k == 8 => {
+            o.landed = true;
+            o.landing_impact_speed = 3.0;
+            o.landing_clean = true;
+        }
+        4 => {
+            let (family, surface) = ((kind / 8 % 8) as u32, (kind / 8 % 24) as u32);
+            (o.grinding, o.grind_family, o.grind_audio_surface) = (true, family, surface);
+            (o.retail.grinding, o.retail.grind_family, o.retail.grind_audio_surface) = (true, family, surface);
+            o.retail.state_category = 400;
+            if k == 0 {
+                (o.grind_impact_speed, o.retail.grind_impact_speed) = (2.0, 2.0);
+            }
+        }
+        5 => o.wiping_out = true,
+        6 => {
+            (o.state, o.retail.state, o.retail.state_category) = (503, 503, 500);
+            (o.retail.wheel_count, o.retail.wheel_contacts, o.contact_count) = (0, [false; 4], 0);
+            (o.footstep_strength, o.feet_supported) = (0.5, [true; 2]);
+        }
+        _ => {}
+    }
+    o.retail.position = at;
+    o.retail.camera = Some(([at[0] + 1.0, at[1], at[2]], [at[0] - 3.0, at[1] + 1.5, at[2]]));
+    o
+}
+
+/// "Port what play reaches" (11-06): the game side as the worker runs it, through every installed map
+/// in turn and then across the three games and back. At every painter value and zone of a map's
+/// district (`SKATE_TOUR_POINTS` caps them, default 150) the player cycles its moves, and every tenth
+/// point adds the menus' sounds and audio states, the pause, a cutscene, traffic, a held then loose
+/// DMO, a local rider, an online player or spectating. An interpreter build logs each unported
+/// function it reaches (`SKATE_AUDIO_FALLBACK_TRACE`); natively (`SKATE_AUDIO_NATIVE`) no frame and
+/// no block may fail. `SKATE_TOUR_VTABLES=<file of hex addresses>` then counts those vtables among
+/// the guest heaps' words: the classes still alive.
+///
+///     cargo test -p skate-game --bin skate3rust --no-default-features -- --ignored headless_tour --nocapture
+#[test]
+#[ignore = "needs the owner's assets; run explicitly"]
+fn headless_tour_fails_no_frame() {
+    use skate_audio_core::authored::{AuthoredRuntime, PCM_FRAMES_PER_BLOCK};
+    use skate_audio_core::game::{DmoEntry, TrafficCar};
+    use skate_data::audio::{title, world::WorldAudio};
+    let assets = std::env::var_os("SKATE_ASSETS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| DEFAULT_ASSETS.into());
+    let guest = skate_data::audio::catalog::load_guest_image(&assets.join("private/stock/audio-runtime-image"))
+        .expect("audio runtime image");
+    let mut runtime = AuthoredRuntime::new(guest, Vec::new(), Vec::new()).expect("runtime");
+    let mut side = super::game_side::GameSide::build(&mut runtime, &assets).expect("boot the game side");
+    let skate3 = WorldAudio::load(&assets).expect("the world audio");
+    let old = |dir: &str| {
+        WorldAudio::parse(&std::fs::read_to_string(assets.join(dir).join("world-audio.json")).expect("old world audio"))
+            .expect("old world audio")
+    };
+    let (skate1, skate2) = (old(title::SKATE1_BEDS), old(title::SKATE2_BEDS));
+    let cap = std::env::var("SKATE_TOUR_POINTS").ok().and_then(|v| v.parse().ok()).unwrap_or(150usize);
+    let mut maps: Vec<String> = std::fs::read_dir(assets.join("../maps"))
+        .expect("the maps folder")
+        .filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".skate").map(str::to_owned))
+        .collect();
+    maps.sort();
+    maps.extend(["University", title::SKATE2_MAP, title::SKATE1_MAP, "University"].map(String::from));
+    let fe: Vec<u64> = [
+        "blue_box_nav", "cellphone_activate", "cellphone_place_marker", "challenge_count_3", "core_a_button",
+        "core_b_button", "core_menu", "core_nav_down", "core_nav_left", "core_nav_right", "core_nav_up", "core_popup",
+        "core_y_button", "crossbar_down", "crossbar_right", "crossbar_up", "editor_select", "manual_bad", "manual_good",
+        "next_song", "pause_menu", "restart_song", "skate3_title", "skate3_tutorial", "skate3_welcome", "spot_found",
+    ]
+    .iter()
+    .map(|key| skate_data::attrib_hash::hash(key))
+    .collect();
+    let blocks_per_frame = 48_000.0 / f64::from(PCM_FRAMES_PER_BLOCK) / 60.0;
+    let (mut tick, mut owed, mut frames) = (0u64, 0.0f64, 0u64);
+    let mut failures: Vec<String> = Vec::new();
+    let mut last = None;
+    for (m, map) in maps.iter().enumerate() {
+        super::game_side::announce_map(map);
+        let district = match map.as_str() {
+            title::SKATE1_MAP => skate1.district(map),
+            title::SKATE2_MAP => skate2.district(map),
+            _ => skate3.district(map),
+        };
+        let mut points = district.map(tour_points).unwrap_or_default();
+        points.truncate(cap);
+        if points.is_empty() {
+            points.push([0.0; 3]);
+        }
+        let m32 = m as u32;
+        eprintln!("TOUR map={map} points={}", points.len());
+        for (i, &at) in points.iter().enumerate() {
+            for k in 0..12u32 {
+                let mut o = tour_move(tick, i + m, k, at);
+                o.map = map.clone();
+                o.skate2 = map == title::SKATE2_MAP || map.starts_with("Skate_2_");
+                o.district = (map == title::SKATE2_MAP).then(|| "ID_DISTRICT_SOHO".to_owned());
+                let mut cutscene = false;
+                side.fe_state = None;
+                match i % 10 {
+                    0 => {
+                        if k == 0 {
+                            o.frontend_sounds = fe.clone();
+                        }
+                        side.fe_state = [Some(0), Some(10), Some(4), Some(7)][k as usize % 4];
+                    }
+                    1 => o.retail.paused = true,
+                    2 => (o.retail.paused, cutscene) = (true, true),
+                    3 => {
+                        let car = |handle: u32, status: u32, x: f32, speed: f32| TrafficCar {
+                            handle,
+                            accel: 0.5,
+                            speed,
+                            distance: x.abs(),
+                            flags: status << 28,
+                            key: 0xECC2_CA55_D565_B5E3,
+                            forward: [0.0, 0.0, 1.0],
+                            position: [at[0] + x, at[1], at[2] + 5.0],
+                        };
+                        o.traffic = Some(vec![car(1 + 2 * m32, 0, 2.0, 8.0), car(2 + 2 * m32, 6, -3.0, 0.0)]);
+                    }
+                    4 | 5 => {
+                        o.dmos = vec![DmoEntry {
+                            id: 1 + m32,
+                            velocity: [2.0, 0.0, 0.0],
+                            held: i % 10 == 4,
+                            row: 0x733F_4D47_5186_E147, // wedgeramp_large
+                            contact: k < 6,
+                            upright: true,
+                            position: [at[0] + 2.0, at[1] + 0.5, at[2]],
+                            ..Default::default()
+                        }]
+                    }
+                    6 => {
+                        let mut rider = rolling(tick, 3.0).retail;
+                        rider.position = [at[0] + 4.0, at[1], at[2] + 2.0];
+                        o.riders = vec![("tour_rider".to_owned(), rider)];
+                    }
+                    7 => o.remote_records = last.iter().map(|r| (1u8, Box::new(*r))).collect(),
+                    8 => o.watched = last.map(Box::new),
+                    _ => {}
+                }
+                if let Err(error) = side.frame(&mut runtime, &o, cutscene) {
+                    failures.push(format!("{map} point {i} frame {k}: {error}"));
+                }
+                last = Some(side.local_record());
+                tick += 1;
+                frames += 1;
+                owed += blocks_per_frame;
+                while owed >= 1.0 {
+                    owed -= 1.0;
+                    if let Err(error) = runtime.pump_once() {
+                        failures.push(format!("{map} point {i} frame {k} block: {error}"));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("SKATE_TOUR_VTABLES") {
+        let wanted: std::collections::HashSet<u32> = std::fs::read_to_string(path)
+            .expect("the vtable list")
+            .split_whitespace()
+            .filter_map(|word| u32::from_str_radix(word.trim_start_matches("0x"), 16).ok())
+            .collect();
+        let mut live = std::collections::BTreeMap::<u32, u32>::new();
+        let g = runtime.guest();
+        for heap in [0x6B00_0000u32, skate_audio_core::game::GAME_HEAP] {
+            for at in (heap..heap + skate_audio_core::game::GAME_HEAP_BYTES).step_by(4) {
+                match g.u32(at) {
+                    Ok(word) if wanted.contains(&word) => *live.entry(word).or_default() += 1,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        for (vtable, count) in live {
+            eprintln!("TOUR live vtable {vtable:08X} x{count}");
+        }
+    }
+    eprintln!("TOUR {} maps, {frames} frames, {} failures", maps.len(), failures.len());
+    for failure in failures.iter().take(40) {
+        eprintln!("TOUR failure {failure}");
+    }
+    assert!(failures.is_empty(), "{} frames or blocks failed (first: {})", failures.len(), failures[0]);
+}

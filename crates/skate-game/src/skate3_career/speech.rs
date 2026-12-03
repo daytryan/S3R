@@ -1,12 +1,16 @@
 //! In-challenge speech (spec 15.3, stage1_traces 1): which voice file retail plays for a presentation's
 //! `Speech` / `SpeechNoWait` (character, line id). The id tables are the exe constants in `speech_tables.json`; the
-//! files are the export's `speech/` folder and its `speech.json` (Task 7). Nothing here plays audio. Not tested in play.
+//! files are the export's `speech/` folder and its `speech.json` (Task 7). [`Voice`] plays them for the lessons and
+//! Follow the Leader. Not tested in play.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use bevy::prelude::*;
 use serde::Deserialize;
+
+use crate::skate_audio::StreamPcm;
 
 /// eSk8Characters values the play function 0x824a4ee8 tests.
 pub const REDA: u32 = 0x1E;
@@ -22,6 +26,8 @@ const SCRIPTED: u32 = 5000;
 const QUIT: (u32, u32) = (SKATE_COACH, 5706);
 /// Cameraman event 702 retry, which sets its second condition to 4 (0x824accb0).
 const RETRY_EVENT: u32 = 0x8003;
+/// Cameraman event 705 win (0x824acca8).
+const WIN_EVENT: u32 = 0x8007;
 
 /// The exe's tables: the 104 names sorted by hash (0x8257b43c..), main cast 0x8224f1b8, cameraman 0x8224f400.
 struct Tables {
@@ -129,6 +135,27 @@ impl Line {
 struct Event {
     conditions: Vec<u32>,
     entries: Vec<(Vec<u32>, Line)>,
+    tuning: Tuning,
+}
+
+/// An event's aud_speecheventtuning (tSpeechTuning; tools/skate3_career.py speech_tuning): the gaps 0x824a8c78 holds a
+/// bank line to and the chance 0x824a75f0 plays it on. An event no record names plays under `default`: no gap, always.
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct Tuning {
+    /// +0x08: seconds since the speaker's last line of the bank, when above 0.
+    speaker_gap: f64,
+    /// +0x18 / +0x34 (the coach) / +0x38 (Reda): seconds since the speaker's last line of this event (0x824ac7a8).
+    repeat: f64,
+    repeat_coach: f64,
+    repeat_reda: f64,
+    /// +0x14: percent; plays when (rand() % 1000) x 0.1 is below it, or always from 99.9.
+    chance: f64,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self { speaker_gap: 0., repeat: 0., repeat_coach: 0., repeat_reda: 0., chance: 100. }
+    }
 }
 
 /// INFERRED (stage1_traces 1.5: the matcher 0x824f2df0 was not traced): an entry plays when each nonzero mask
@@ -164,6 +191,9 @@ struct Index {
     /// Each event's condition kinds, in its entries' mask order; absent, the masks are kinds 1, 2, ...
     #[serde(default)]
     conditions: HashMap<String, HashMap<u32, Vec<u32>>>,
+    /// Each bank event's tuning (User preview 11-08 P1); absent, every event plays under `default`.
+    #[serde(default)]
+    tuning: HashMap<String, HashMap<u32, Tuning>>,
 }
 
 #[derive(Deserialize)]
@@ -181,6 +211,11 @@ pub struct Speech {
     cameraman: HashMap<u32, Event>,
     playing: Option<(u32, u32)>,
     rng: Box<dyn FnMut(usize) -> usize + Send + Sync>,
+    /// When a bank line last played (0x824a90b8): by (cameraman bank, speaker, event), and by (cameraman bank, speaker).
+    said: HashMap<(bool, u32, u32), f64>,
+    spoke: HashMap<(bool, u32), f64>,
+    /// The game clock (seconds) a request is asked at; [`Voice::say`] sets it.
+    pub now: f64,
 }
 
 impl Speech {
@@ -191,7 +226,7 @@ impl Speech {
     ///
     /// The index does not parse, or a scripted key is not `<character>_<id>`.
     pub fn new(index: &str, dir: &Path, rng: impl FnMut(usize) -> usize + Send + Sync + 'static) -> Result<Self, serde_json::Error> {
-        let Index { scripted, mut banks, mut conditions } = serde_json::from_str(index)?;
+        let Index { scripted, mut banks, mut conditions, mut tuning } = serde_json::from_str(index)?;
         let mut lines = HashMap::new();
         for (key, files) in scripted {
             // atoi of both halves, as 0x824a5c58-0x824a5c70 reads the `.snr` names.
@@ -203,18 +238,20 @@ impl Speech {
         }
         let mut bank = |name: &str| -> HashMap<u32, Event> {
             let kinds = conditions.remove(name).unwrap_or_default();
+            let tunings = tuning.remove(name).unwrap_or_default();
             let events = banks.remove(name).unwrap_or_default();
             events
                 .into_iter()
                 .map(|(event, entries)| {
                     let conditions = kinds.get(&event).cloned().unwrap_or_default();
                     let entries = entries.into_iter().map(|e| (e.masks, Line::new(e.files))).collect();
-                    (event, Event { conditions, entries })
+                    let tuning = tunings.get(&event).copied().unwrap_or_default();
+                    (event, Event { conditions, entries, tuning })
                 })
                 .collect()
         };
         let (maincast, cameraman) = (bank("maincast"), bank("cameraman"));
-        Ok(Self { dir: dir.to_owned(), scripted: lines, maincast, cameraman, playing: None, rng: Box::new(rng) })
+        Ok(Self { dir: dir.to_owned(), scripted: lines, maincast, cameraman, playing: None, rng: Box::new(rng), said: HashMap::new(), spoke: HashMap::new(), now: 0.0 })
     }
 
     /// The file to play for `character`'s line `id` (the override already applied, as [`speaker`] does) under a row
@@ -225,8 +262,16 @@ impl Speech {
     /// state on the scripted path only). Not retail (user 10-20): retail's "starting" state, in which a request fails,
     /// is the frame the stream opens; here a line plays the frame it is asked for, so 5706 always stops the current
     /// line.
+    #[cfg(test)]
     #[must_use]
     pub fn request(&mut self, character: u32, id: u32, host: u32) -> Option<PathBuf> {
+        self.request_arg(character, id, host, None)
+    }
+
+    /// [`Speech::request`] for a ChallengeSpeech call with its third argument (`arg`, 0x82843748: the request's last word,
+    /// -1 when the Lua gives none); None is a presentation's request, as before.
+    #[must_use]
+    pub fn request_arg(&mut self, character: u32, id: u32, host: u32, arg: Option<i32>) -> Option<PathBuf> {
         if id >= SCRIPTED {
             if self.playing.is_some() && (character, id) != QUIT {
                 return None;
@@ -258,11 +303,38 @@ impl Speech {
         if character == CAMERA_MAN && event == RETRY_EVENT {
             query[1] = 4;
         }
-        let Event { conditions, entries } = events.get_mut(&event)?;
+        // 0x8007 (705 win) takes the call's argument as its second condition (0x824acca8); -1 sets every bit.
+        if let (CAMERA_MAN, WIN_EVENT, Some(arg)) = (character, event, arg) {
+            query[1] = arg as u32;
+        }
+        let Event { conditions, entries, tuning } = events.get_mut(&event)?;
+        // User preview 11-08 P1: the gate 0x824a8c78 and the chance 0x824a75f0, the main cast's at 0x824ac830-0x824ac850
+        // (the repeat by speaker, 0x824ac7a8-0x824ac7d4), the cameraman's at 0x824ad054 (Reda's repeat when its speaker
+        // mask is 2, the `_30_` files, 0x824acfe0-0x824acff8; INFERRED: +0xC there is that mask).
+        let bank = character == CAMERA_MAN;
+        let repeat = match (bank, character) {
+            (true, _) if query[0] == 2 => tuning.repeat_reda,
+            (true, _) => tuning.repeat,
+            (false, SKATE_COACH) => tuning.repeat_coach,
+            (false, REDA) => tuning.repeat_reda,
+            (false, _) => tuning.repeat,
+        };
+        let since = |at: Option<&f64>| at.map_or(f64::INFINITY, |at| self.now - at);
+        if since(self.said.get(&(bank, character, event))) < repeat
+            || (tuning.speaker_gap > 0. && since(self.spoke.get(&(bank, character))) < tuning.speaker_gap)
+        {
+            return None;
+        }
+        if tuning.chance < 99.9 && (self.rng)(1000) as f64 * 0.1 >= tuning.chance {
+            return None;
+        }
         // INFERRED (the entries' weights 0x39 / 0x2D are not applied; the first match plays).
         let (_, line) = entries.iter_mut().find(|(masks, _)| matches(masks, conditions, query))?;
         // INFERRED (which take of a `.dat` plays was not traced; the scripted deck stands in).
-        line.play(&self.dir, &mut self.rng)
+        let path = line.play(&self.dir, &mut self.rng)?;
+        self.said.insert((bank, character, event), self.now);
+        self.spoke.insert((bank, character), self.now);
+        Some(path)
     }
 
     /// `character`'s line `id` ended (its speech-done message): a scripted line no longer blocks others. A stopped
@@ -271,6 +343,150 @@ impl Speech {
         if self.playing == Some((character, id)) {
             self.playing = None;
         }
+    }
+}
+
+/// A row's speakers (rows/<row>.json `speech`, Task 6): HostCharacter and AudioCharacterOverride, [`NONE`] when unset.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+pub struct Speakers {
+    #[serde(rename = "HostCharacter")]
+    host: Option<u32>,
+    #[serde(rename = "AudioCharacterOverride")]
+    over: Option<u32>,
+}
+
+impl Speakers {
+    #[must_use]
+    pub fn host(self) -> u32 {
+        self.host.unwrap_or(NONE)
+    }
+    #[must_use]
+    pub fn over(self) -> u32 {
+        self.over.unwrap_or(NONE)
+    }
+}
+
+/// The lines [`Voice::asked`] keeps.
+const ASKED: usize = 16;
+
+/// The career's in-challenge voice (spec 15.3): the lessons' and Follow the Leader's lines through [`Speech`] over the
+/// export's `speech/`, each file played once on the Dialog volume. INFERRED (stage1_traces 1.1, spec 18 item 15): a
+/// line's speech-done (what a waiting `Speech` ends on, 0x8257c588) comes when its file ends; a request that plays
+/// nothing posts none, so a `Speech` waiting on it ends on its 10 s timer.
+#[derive(Resource, Default)]
+pub struct Voice {
+    speech: Option<Speech>,
+    /// speech.json was read (or could not be).
+    read: bool,
+    /// The lines playing: (character, id), their player, and when their file ends (seconds).
+    playing: Vec<((u32, u32), Entity, f64)>,
+    /// The last lines asked, oldest first (the log).
+    pub asked: Vec<(u32, u32)>,
+}
+
+impl Voice {
+    /// Plays `line` (character, id) of a row hosted by `host`, asked at `now` (seconds), from the export at `root`;
+    /// whether a file plays. Take [`Voice::ended`] first each frame, so a line that has ended no longer holds the
+    /// scripted path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn say(
+        &mut self,
+        root: &Path,
+        line: (u32, u32),
+        host: u32,
+        now: f64,
+        commands: &mut Commands,
+        pcm: &mut Assets<StreamPcm>,
+        settings: PlaybackSettings,
+    ) -> bool {
+        self.say_arg(root, line, host, None, now, commands, pcm, settings)
+    }
+
+    /// [`Voice::say`] for a ChallengeSpeech call with its third argument ([`Speech::request_arg`]; SI5, the film and
+    /// photo rows).
+    #[allow(clippy::too_many_arguments)]
+    pub fn say_arg(
+        &mut self,
+        root: &Path,
+        line: (u32, u32),
+        host: u32,
+        arg: Option<i32>,
+        now: f64,
+        commands: &mut Commands,
+        pcm: &mut Assets<StreamPcm>,
+        settings: PlaybackSettings,
+    ) -> bool {
+        self.asked.push(line);
+        if self.asked.len() > ASKED {
+            self.asked.remove(0);
+        }
+        if !std::mem::replace(&mut self.read, true) {
+            let dir = root.join("speech");
+            let speech = std::fs::read_to_string(dir.join("speech.json"))
+                .map_err(|e| e.to_string())
+                .and_then(|index| Speech::new(&index, &dir, xorshift()).map_err(|e| e.to_string()));
+            match speech {
+                Ok(s) => self.speech = Some(s),
+                Err(e) => warn!("Skate 3 career: no in-challenge speech ({}: {e})", dir.display()),
+            }
+        }
+        let (character, id) = line;
+        let Some(path) = self.speech.as_mut().and_then(|s| {
+            s.now = now;
+            s.request_arg(character, id, host, arg)
+        }) else {
+            return false;
+        };
+        // A scripted line here is the coach's 5706 replacing the one playing (0x824a5224-0x824a5284; request drops any
+        // other). INFERRED: the line it stops posts no speech-done.
+        if id >= SCRIPTED {
+            self.playing.retain(|&((_, playing), player, _)| {
+                if playing >= SCRIPTED {
+                    commands.entity(player).try_despawn();
+                }
+                playing < SCRIPTED
+            });
+        }
+        match crate::challenge::movie::read_wav(&path) {
+            Ok(wav) => {
+                let ends = now + wav.duration().as_secs_f64();
+                self.playing.push((line, commands.spawn((AudioPlayer(pcm.add(wav)), settings)).id(), ends));
+                true
+            }
+            Err(e) => {
+                warn!("Skate 3 career: speech {}: {e}", path.display());
+                // Nothing plays: the scripted path is free again.
+                if let Some(s) = self.speech.as_mut() {
+                    s.finished(character, id);
+                }
+                false
+            }
+        }
+    }
+
+    /// The lines whose file ended by `now`, in the order asked: each one's speech-done (character, id).
+    pub fn ended(&mut self, now: f64) -> Vec<(u32, u32)> {
+        let (done, playing): (Vec<_>, Vec<_>) = std::mem::take(&mut self.playing).into_iter().partition(|p| p.2 <= now);
+        self.playing = playing;
+        done.into_iter()
+            .map(|(line, _, _)| {
+                if let Some(s) = self.speech.as_mut() {
+                    s.finished(line.0, line.1);
+                }
+                line
+            })
+            .collect()
+    }
+}
+
+/// retail's `rand() % n` (0x82a8af10) for the decks: a xorshift seeded from the clock.
+pub(crate) fn xorshift() -> impl FnMut(usize) -> usize + Send + Sync + 'static {
+    let mut s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() | 1);
+    move |n| {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        s as usize % n.max(1)
     }
 }
 
@@ -315,6 +531,79 @@ mod tests {
 
     fn name(path: Option<PathBuf>) -> Option<String> {
         path.map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+    }
+
+    /// A 16-bit mono WAV of `frames` frames at 1000 Hz.
+    fn wav(path: &Path, frames: u32) {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&[1, 0, 1, 0]);
+        b.extend_from_slice(&1000u32.to_le_bytes());
+        b.extend_from_slice(&2000u32.to_le_bytes());
+        b.extend_from_slice(&[2, 0, 16, 0]);
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(frames * 2).to_le_bytes());
+        b.extend(std::iter::repeat_n(0u8, frames as usize * 2));
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// SI5: a ChallengeSpeech call's third argument is the cameraman's 705 (win) second condition (0x824acca8): the Lua's
+    /// 1 (Killed It, objectives_shared 646) picks win_sc1, its 2 (Owned, 476) win_sc2; none (-1, every bit) the first
+    /// entry; a presentation's request keeps the condition it had. INFERRED: arg 1 / 2 select mask 1 / 2
+    /// (stage1_traces open question 5).
+    #[test]
+    fn the_cameraman_win_line_takes_the_calls_argument() {
+        const WIN: &str = r#"{"scripted": {}, "banks": {"cameraman": {"32775": [
+            {"masks": [1, 1], "files": ["705_40_win_sc1_0.wav"]},
+            {"masks": [6, 1], "files": ["705_40_win_sc2_0.wav"]}
+        ]}}, "conditions": {"cameraman": {"32775": [2, 1]}}}"#;
+        let mut s = Speech::new(WIN, Path::new("speech"), seeded(7)).unwrap();
+        let mut at = |arg| name(s.request_arg(CAMERA_MAN, 705, NONE, arg));
+        assert_eq!(at(Some(1)).as_deref(), Some("705_40_win_sc1_0.wav"));
+        assert_eq!(at(Some(2)).as_deref(), Some("705_40_win_sc2_0.wav"));
+        assert_eq!(at(Some(-1)).as_deref(), Some("705_40_win_sc1_0.wav"));
+        assert_eq!(at(None).as_deref(), Some("705_40_win_sc1_0.wav"), "a presentation's request as before");
+    }
+
+    /// Review 11-07 C3 / spec 15.3 (the B2 ruling moved in-challenge speech here): the career's voice plays a line's
+    /// file on the Dialog volume and reports its speech-done when the file ends; a scripted line asked while one plays
+    /// is dropped, except the coach's 5706, which takes over; a line with no file (62_5033) plays nothing.
+    #[test]
+    fn the_voice_plays_a_line_until_its_end() {
+        use bevy::ecs::world::CommandQueue;
+        use bevy::prelude::*;
+        let root = std::env::temp_dir().join(format!("s3career-voice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("speech")).unwrap();
+        let index = r#"{"scripted": {"31_5050": ["5050_1.wav"], "31_5051": ["5051_1.wav"], "31_5706": ["5706_1.wav"], "62_5033": []}, "banks": {}}"#;
+        std::fs::write(root.join("speech/speech.json"), index).unwrap();
+        for (file, frames) in [("5050_1.wav", 100), ("5051_1.wav", 100), ("5706_1.wav", 300)] {
+            wav(&root.join("speech").join(file), frames);
+        }
+        let mut world = World::new();
+        let (mut voice, mut pcm) = (Voice::default(), Assets::<crate::skate_audio::StreamPcm>::default());
+        let mut say = |voice: &mut Voice, world: &mut World, line, now| {
+            let mut queue = CommandQueue::default();
+            let played = voice.say(&root, line, SKATE_COACH, now, &mut Commands::new(&mut queue, world), &mut pcm, PlaybackSettings::DESPAWN);
+            queue.apply(world);
+            played
+        };
+        assert!(say(&mut voice, &mut world, (31, 5050), 0.0), "31_5050 plays");
+        let players = |world: &mut World| world.query::<&AudioPlayer<crate::skate_audio::StreamPcm>>().iter(world).count();
+        assert_eq!(players(&mut world), 1);
+        assert!(!say(&mut voice, &mut world, (31, 5051), 0.05), "a scripted line while one plays is dropped");
+        assert!(voice.ended(0.05).is_empty());
+        assert_eq!(voice.ended(0.11), [(31, 5050)], "its speech-done when the file ends (0.1 s)");
+        assert!(say(&mut voice, &mut world, (31, 5051), 0.2));
+        let before = players(&mut world);
+        assert!(say(&mut voice, &mut world, (31, 5706), 0.25), "the quit line takes over");
+        assert_eq!(players(&mut world), before, "the line it stopped is gone");
+        assert!(!say(&mut voice, &mut world, (62, 5033), 0.3), "a line with no file plays nothing");
+        assert_eq!(voice.asked.last(), Some(&(62, 5033)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -386,6 +675,46 @@ mod tests {
         }
     }
 
+    /// User preview 11-08 P1: a bank line waits out its aud_speecheventtuning gaps (0x824a8c78): `repeat` (Reda's +0x38)
+    /// since the character's last line of the event, `speaker_gap` (when above 0) since their last line of the bank, then
+    /// plays on `chance` (0x824a75f0); an event no record names always plays. Times stamp when a line plays (0x824a90b8).
+    #[test]
+    fn a_bank_line_waits_out_its_tuning() {
+        let index = r#"{"scripted": {}, "banks": {"maincast": {
+            "7": [{"masks": [0, 8], "files": ["308_30_a.wav"]}], "8": [{"masks": [0, 8], "files": ["309_30_a.wav"]}],
+            "9": [{"masks": [0, 8], "files": ["310_30_a.wav"]}], "195": [{"masks": [0, 8], "files": ["1010_30_a.wav"]}]}},
+            "tuning": {"maincast": {
+            "7": {"speaker_gap": 0, "repeat": 2, "repeat_coach": 3, "repeat_reda": 13, "chance": 100},
+            "8": {"speaker_gap": 4, "repeat": 0, "repeat_coach": 0, "repeat_reda": 0, "chance": 100},
+            "9": {"speaker_gap": 0, "repeat": 0, "repeat_coach": 0, "repeat_reda": 0, "chance": 0}}}}"#;
+        let mut s = Speech::new(index, Path::new("speech"), seeded(5)).unwrap();
+        let at = |s: &mut Speech, now, id| {
+            s.now = now;
+            name(s.request(REDA, id, NONE))
+        };
+        assert_eq!(at(&mut s, 0.0, 308).as_deref(), Some("308_30_a.wav"));
+        assert_eq!(at(&mut s, 1.0, 309), None, "309's speaker gap: Reda spoke 1 s ago");
+        assert_eq!(at(&mut s, 4.5, 309).as_deref(), Some("309_30_a.wav"));
+        assert_eq!(at(&mut s, 5.0, 308), None, "308 repeats after Reda's 13 s, not the default 2 s");
+        assert_eq!(at(&mut s, 13.5, 308).as_deref(), Some("308_30_a.wav"), "308 has no speaker gap");
+        assert!((0..20).all(|i| at(&mut s, 100.0 + f64::from(i), 310).is_none()), "chance 0 never plays");
+        assert!((0..3).all(|i| at(&mut s, 200.0 + f64::from(i) * 0.01, 1010).is_some()), "no tuning: no gate");
+        // The cameraman's 709 (event 32783): Reda's repeat under a Reda host (speaker mask 2), else the default.
+        let index = r#"{"scripted": {}, "banks": {"cameraman": {"32783": [
+            {"masks": [1], "files": ["709_40_oob_0.wav"]}, {"masks": [2], "files": ["709_30_oob_0.wav"]}]}},
+            "tuning": {"cameraman": {"32783": {"speaker_gap": 0, "repeat": 20, "repeat_coach": 0, "repeat_reda": 5, "chance": 100}}}}"#;
+        let mut s = Speech::new(index, Path::new("speech"), seeded(5)).unwrap();
+        let mut cam = |now, host| {
+            s.now = now;
+            name(s.request(CAMERA_MAN, 709, host))
+        };
+        assert_eq!(cam(0., REDA).as_deref(), Some("709_30_oob_0.wav"));
+        assert_eq!(cam(4., REDA), None);
+        assert_eq!(cam(6., REDA).as_deref(), Some("709_30_oob_0.wav"), "Reda's 5 s");
+        assert_eq!(cam(30., CAMERA_MAN).as_deref(), Some("709_40_oob_0.wav"));
+        assert_eq!(cam(45., CAMERA_MAN), None, "the default 20 s");
+    }
+
     #[test]
     #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
     fn the_university_table_resolves_row_by_row() {
@@ -429,12 +758,14 @@ mod tests {
             (UNKNOWN, 1307, CAMERA_MAN, None),
         ];
         for &(character, id, host, expect) in rows {
+            s.now += 1000.;
             let Some((prefix, takes)) = expect else {
                 assert_eq!(s.request(character, id, host), None, "{character}:{id}");
                 continue;
             };
             let mut seen = BTreeSet::new();
             for _ in 0..takes * 2 {
+                s.now += 1000.;
                 let file = name(s.request(character, id, host)).unwrap_or_else(|| panic!("{character}:{id} plays"));
                 assert!(file.starts_with(prefix), "{character}:{id} played {file}");
                 seen.insert(file);

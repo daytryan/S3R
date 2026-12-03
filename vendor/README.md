@@ -368,6 +368,28 @@ Two more ways the 10-26 report's start-up switch to Fullscreen could end the gam
 Which of these (or the exclusive-mode loss above) the 10-26 crash was is still unconfirmed. `wait_through_timeouts`
 is checked by a scratch harness that compiles it alone; the other two arms need a driver that times out.
 
+## Mesh shaders offered only with task shaders (AMD start-up crash, 12-02)
+
+`wgpu-hal/src/vulkan/adapter.rs` `to_wgpu`, lines marked `ENGINE PATCH (S3R 12-02)`. Upstream offers
+`EXPERIMENTAL_MESH_SHADER` whenever the driver lists `VK_EXT_mesh_shader`, and opening the device then turns
+`meshShader` and `taskShader` on together. Bevy asks for every offered feature, so a driver with `meshShader` but no
+`taskShader` (AMD Radeon 680M, driver 23.20.48.11) failed `vkCreateDevice` with `VK_ERROR_FEATURE_NOT_PRESENT` and the
+game ended at start ("Requested feature is not available on this device"). The feature is now offered only when the
+driver has both; the game uses neither. Checked by starting the release exe on that chip (`WGPU_ADAPTER_NAME=radeon`).
+
+## Cached textures kept while the world camera is off (FPS collapse on 4 GB cards, 12-02)
+
+`bevy_render/src/texture/texture_cache.rs`, `KEEP_UNUSED` and its line in `update`, marked `ENGINE PATCH (S3R 12-02)`.
+Upstream drops a cached texture 3 frames after its last use. The game turns its world camera off under a paused Start
+menu and on loading screens (`camera.rs` `Hold`), so the camera's targets (HDR colour, 4x MSAA colour and depth: about
+240 MB at 1440p) were dropped and made again on every resume. On an RTX 2050 (4 GB) on New San Vanelona the game is
+over its Windows memory budget, so the new targets landed in shared memory: 30 fps for seconds after each resume in a
+scripted run, 14-18 fps for good in the user's sessions, and about 130 MB more memory after three pauses. The game sets
+`KEEP_UNUSED` while a `GameplayCamera` is inactive (`camera.rs` `keep_world_targets`). Only textures cached at the moment
+it is set are kept: ones made later (a window dragged through many sizes on the title screen) age as usual, and all
+age again as soon as the camera draws, so targets of an old window size still go. Checked with `.superpowers/v13-release-1202/Measure-GpuMemory.ps1`
+and `pause-resume.script` (three scripted pauses, frame times from `SKATE_PERF_CENSUS`).
+
 ## The chosen output device (voice chat, user 10-26)
 
 `bevy_audio` is vendored from crates.io 0.18.1 with its original licenses. Settings > Audio's Output Device names the
@@ -379,3 +401,32 @@ before. The setting therefore applies on the next start, as its help line says.
 
 Everything else, `Cargo.toml` included, is the crates.io source. The test is
 `audio_output::output_device_tests` (`cargo test --release -p bevy_audio --lib`); opening a real device has no test.
+
+## UI blended in gamma space (APT-GAMMA, 11-09)
+
+The console draws its UI onto the gamma-encoded frame buffer, so the original menus and HUDs blend in gamma space;
+Bevy blends a non-HDR view in linear light (its main texture is sRGB). `bevy_ui_render` is vendored from crates.io
+0.18.1 (original licenses included; copied unchanged first, the patch on top), and the three crates carry the opt-in,
+marked `Skate 3 patch (vendor/README.md, APT-GAMMA)`; a camera without the component renders as before:
+
+- `bevy_render/src/view/mod.rs`: `GammaBlend` (extracted with the camera). `Main`: a non-HDR main texture is
+  `Rgba8Unorm` itself, so every pass blends there (the game's APT canvases; their targets are `Rgba8Unorm`, so the
+  upscale is a plain copy). `Ui`: the main texture stays `Rgba8UnormSrgb` for the camera's other passes and the upscale.
+  Every non-HDR sRGB main texture lists its `Rgba8Unorm` view (cameras sharing a target share the texture), and the
+  main texture cache keys on the format too.
+- `bevy_ui_render`: a `GammaBlend::Ui` camera's UI view carries `UiGamma` (`src/gamma.rs`). Its five pipelines (nodes,
+  texture slices, box shadows, gradients, `UiMaterial`s) target `Rgba8Unorm` and get the `UI_GAMMA` shader def; the
+  four built-in shaders then write sRGB-encoded colour (`ui.wgsl`, `ui_texture_slice.wgsl`, `box_shadow.wgsl`,
+  `gradient.wgsl`), and a `UiMaterial` shader is told the same. `src/render_pass.rs` draws the pass through the main
+  texture's `Rgba8Unorm` view, with Bevy's own load and store. An opaque sRGB image (the 3D frame, a video) decodes and
+  re-encodes to the same bytes.
+- `bevy_sprite_render/src/mesh2d/mesh.rs`: a `Material2d` mesh on a `GammaBlend::Main` view gets the key bit `GAMMA`:
+  its pipeline targets the non-sRGB format and gets the `GAMMA_BLEND` shader def, and `color_material.wgsl` then takes
+  each factor (colour, vertex colour, texture) as stored, its linear value sRGB-encoded, and multiplies them there (the
+  Skate 2 phone on the Skate 2 HUD's left canvas, the session marker's panels on their own canvas). The game's APT
+  material samples non-sRGB textures and writes them as they are.
+
+The game puts `GammaBlend::Ui` on its presentation camera and `GammaBlend::Main` on the APT canvas cameras and the
+session marker's canvas camera. The tests are `apt_gamma_tests` in `skate-game` and
+`session_marker::hud::tests::the_marker_layer_blends_in_gamma` (headless GPU readbacks: dialog 33's title bar against
+the gamma raster, the frame and a canvas texture byte-identical, the marker layer's half-transparent quad).

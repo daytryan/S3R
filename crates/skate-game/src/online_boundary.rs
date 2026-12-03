@@ -129,6 +129,14 @@ impl Countdown {
     }
 }
 
+/// The countdown stops without its own end (travelling, a match's own area, nothing to check, the area dropped);
+/// `held`: OnlineRoster::central_held, which holds its warning up.
+fn stop(countdown: &mut Countdown, held: &mut bool) {
+    *countdown = Countdown::default();
+    // Audit 11-24 (L-3): its warning goes with it, or it stayed up for the rest of the session.
+    *held = false;
+}
+
 /// The polygon's edges and each one's X/Z distance from `p` (0x823f5f68's segment test).
 fn edges(polygon: &[[f32; 2]], p: Vec2) -> impl Iterator<Item = (Vec2, Vec2, f32)> + '_ {
     (0..polygon.len()).map(move |i| {
@@ -252,11 +260,12 @@ pub(crate) fn update(
     }
     let Some(area) = session.area.as_mut() else { return };
     if travelling {
-        area.countdown = Countdown::default();
+        stop(&mut area.countdown, &mut roster.central_held);
         return;
     }
     let dt = time.delta_secs();
     if !area.keep(in_lobby, map.generation) {
+        stop(&mut area.countdown, &mut roster.central_held);
         session.area = None;
         return;
     }
@@ -297,13 +306,13 @@ pub(crate) fn update(
     // A match's mode keeps its own area (its ChallengeBoundary / out-of-area rules); the lobby's countdown would double
     // its warning and send-back.
     if matched.is_some_and(|m| m.mode.is_some() && m.phase != crate::match_core::Phase::Idle) {
-        area.countdown = Countdown::default();
+        stop(&mut area.countdown, &mut roster.central_held);
         return;
     }
     // Without a start an expiry has nowhere to put the skater.
     let respawns = area.spawn.start.is_some();
     let Some(polygon) = area.spawn.boundary.as_deref().filter(|p| in_lobby && respawns && p.len() >= 3) else {
-        area.countdown = Countdown::default();
+        stop(&mut area.countdown, &mut roster.central_held);
         return;
     };
     if area.grace > 0. {
@@ -371,6 +380,19 @@ mod tests {
         assert_eq!(c.step(false, 2.9, 3.), None);
         assert_eq!(c.step(false, 0.2, 3.), Some(Event::Expire));
         assert_eq!(c.step(false, 0.1, 3.), Some(Event::Warn), "still out after the respawn: a new countdown");
+    }
+
+    /// Audit 11-24 (L-3): the Skate 3 boundary warning is held up while its countdown runs; a countdown stopped without
+    /// its own end (travelling, a match taking over the area, nothing to check) takes the warning down with it, or it
+    /// stayed on screen for the rest of the session.
+    #[test]
+    fn a_stopped_countdown_takes_its_warning_down() {
+        let mut c = Countdown::default();
+        assert_eq!(c.step(false, 0.1, 5.), Some(Event::Warn));
+        let mut held = true; // update's Warn on a Skate 3 map
+        stop(&mut c, &mut held);
+        assert_eq!((c.amount(5.), held), (0., false));
+        assert_eq!(c.step(false, 0.1, 5.), Some(Event::Warn), "a new exit warns afresh");
     }
 
     #[test]

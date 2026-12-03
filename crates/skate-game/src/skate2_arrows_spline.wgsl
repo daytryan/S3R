@@ -13,7 +13,9 @@
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let t = textureSample(diffuse, diffuse_sampler, in.uv);
     let depth = -(view.view_from_world * vec4<f32>(in.world_position.xyz, 1.0)).z;
-    let fade = min(saturate((depth - clip.x) / clip.y), 1.0 - saturate((depth - clip.z) / clip.w));
+    // A zero far length (the follow line's profile) is retail's saturate((z - g6) / 0): the strip cut at g6.
+    let far = select(1.0 - saturate((depth - clip.z) / clip.w), step(depth, clip.z), clip.w <= 0.0);
+    let fade = min(saturate((depth - clip.x) / clip.y), far);
     if intensity.z > 0.5 {
         // Additive: alpha 0 under Bevy's premultiplied blend adds the colour.
         return vec4<f32>(t.rgb * intensity.x * fade / max(t.a, 1e-4), 0.0);

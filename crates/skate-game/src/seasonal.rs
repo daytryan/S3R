@@ -94,7 +94,7 @@ pub(crate) fn active(
     retail: Option<&crate::retail_render::RetailScene>,
     customiser: Option<&crate::customiser::Customiser>,
 ) -> Option<Season> {
-    let shown = university(map) && retail.is_some_and(|r| r.0) && !customiser.is_some_and(|c| c.open);
+    let shown = university(map) && retail.is_some_and(|r| r.0) && !customiser.is_some_and(|c| c.in_room());
     menu?.season().filter(|_| shown)
 }
 

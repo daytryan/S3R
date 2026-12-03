@@ -201,14 +201,10 @@ fn count(rows: &[Entry]) -> usize {
     rows.iter().filter(|e| e.challenge.is_some() || e.location.is_some()).count()
 }
 
-/// Skate 1 rows in places the Skate 1 map (the PS3 map mod: the city alone) doesn't have, the X Games venue and Plan B:
-/// their starts are over nothing (user 10-30: spawned in the middle of nowhere and fell). Mini Mega's ramp isn't in the
-/// map either: no ground under its spawns (user 10-31: hidden until it is).
-const MISSING_AREAS: [&str; 10] = [
-    "freeskate_financial_xgames", "spotbattle_financial_xgames", "ol_besttrick_financial_xgames", "jam_financial_xgames",
-    "jam_finanical_xgames_test", "skate_financial_xgames", "freeskate_planb", "jam_oldtown_planb", "ol_he_a4_besttrick03",
-    "ol_spotbattle_urbanres_minimega",
-];
+/// Skate 1 rows in places the Skate 1 map doesn't have: Mini Mega's ramp, no ground under its spawns (user 10-31: hidden
+/// until it is). The PS3 mod's city also lacked the X Games venue and Plan B (user 10-30: spawned in the middle of
+/// nowhere and fell); the disc's map has both (11-04), so their rows are back.
+const MISSING_AREAS: [&str; 1] = ["ol_spotbattle_urbanres_minimega"];
 
 /// Skate 2 had no 1-Up (user 11-01): the Skate 2 tab's 1-Up folder (these ten rows) is left out, so neither the map nor
 /// Party Play offers one. skate2_contests keeps the mode's rules.
@@ -489,9 +485,9 @@ mod tests {
         assert_eq!(x(map.session_spawn(None, None, &[])), None);
     }
 
-    /// User 10-30: online at Skate 1's X Games you spawned over nothing and fell: the Skate 1 map has no X Games venue
-    /// or Plan B, so their rows are left out (and an emptied folder with them); the city's stay. User 10-31: Mini Mega
-    /// too (its ramp isn't in the map: no ground under its spawns), in Party Play as online.
+    /// User 10-31: Mini Mega's ramp isn't in the Skate 1 map (no ground under its spawns), so its row is left out, in
+    /// Party Play as online. The X Games venue and Plan B the PS3 mod's city lacked (user 10-30) are in the disc's map
+    /// (11-04): their rows stay.
     #[test]
     fn rows_in_areas_the_skate1_map_lacks_are_left_out() {
         let row = |id: &str, location: bool| {
@@ -513,12 +509,17 @@ mod tests {
         );
         let map = OnlineMap::from_json(&json, &["Skate_1_San_Vanelona".into()]).unwrap();
         let names: Vec<&str> = map.tabs[0].rows.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["freeskate_sanvanelona_zen_plaza", "ID_MAP_FILTER_CHALLENGETYPES_SPOTBATTLE"]);
-        let spots: Vec<&str> = map.tabs[0].rows[1].rows.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["freeskate_financial_xgames", "freeskate_planb", "freeskate_sanvanelona_zen_plaza", "Jam", "ID_MAP_FILTER_CHALLENGETYPES_SPOTBATTLE"]
+        );
+        let jams: Vec<&str> = map.tabs[0].rows[3].rows.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(jams, ["jam_financial_xgames", "jam_oldtown_planb"], "the X Games and Plan B are in the disc's map");
+        let spots: Vec<&str> = map.tabs[0].rows[4].rows.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(spots, ["ol_spotbattle_oldtown_warehouststeps"], "Mini Mega left out");
-        // Party Play's places come from these tabs: none of the left-out rows reach it.
+        // Party Play's places come from these tabs: the left-out row doesn't reach it.
         let listed: Vec<String> = crate::party_play::places(&map).into_iter().flatten().map(|p| p.challenge.id).collect();
-        assert_eq!(listed, ["ol_spotbattle_oldtown_warehouststeps"], "Party Play lists none of them");
+        assert!(!listed.iter().any(|id| id == "ol_spotbattle_urbanres_minimega"), "Party Play lists no Mini Mega: {listed:?}");
     }
 
     /// User 10-29: an added Teleport Spot named like a retail location sent everyone to the retail one, and stacked

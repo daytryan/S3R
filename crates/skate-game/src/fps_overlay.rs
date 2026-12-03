@@ -21,7 +21,7 @@ impl Plugin for FpsOverlayPlugin {
     }
 }
 
-fn spawn(mut commands: Commands) {
+pub(crate) fn spawn(mut commands: Commands) {
     // Use the existing gameplay camera; no independent overlay render loop.
     commands
         .spawn((

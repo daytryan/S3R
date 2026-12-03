@@ -15,7 +15,7 @@
 //! | the module `vtable+4` entries it calls | [`configure`] |
 //! | `sub_82B31370`, `Send`'s | [`send_configure`] |
 //! | `sub_82B23798`, `GainFader`'s | [`fader_configure`] |
-//! | `sub_82B328E8`, `SndPlayer1`'s, ids 0 and 5 only | [`sndplayer_configure`] |
+//! | `sub_82B328E8`, `SndPlayer1`'s | [`sndplayer_configure`] |
 //!
 //! **The voice graph it builds** (the `msgs1` trace's 119-build shape):
 //! `SndPlayer1 → Rechannel → Resample → HighPassIir2 → LowPassIir2 → [Send] → Gain → [Send] →
@@ -127,6 +127,8 @@ pub const COMMAND_SEND_BUS: u32 = 0x82B3_1680; // voices::repoint_link, verified
 pub const COMMAND_SEND_NAME: u32 = 0x82B3_1720;
 pub const COMMAND_SEND_2: u32 = 0x82B3_15E0;
 pub const COMMAND_PLAY: u32 = 0x82B3_2DC8; // gate 1
+/// `SndPlayer1` configure id 4's command: seek to `{f64 at, f32}`.
+pub const COMMAND_SEEK: u32 = 0x82B3_3238;
 pub const COMMAND_FADER: u32 = 0x82B2_3828;
 
 /// Module `vtable+4` entries.
@@ -653,28 +655,13 @@ pub fn fader_configure(g: &mut Guest, module: u32, block: u32) -> Result<()> {
 /// `[module+440]` (wrapping above [`PLAY_LIMIT`] to 1) and the count at `[module+444]`, and
 /// enqueues a [`COMMAND_PLAY`] record of the parameter 5 block — three 8-byte slots, the words at
 /// `+36`, `+44` and `+52`, the name string at `[block+28]` from `+56`, and `+60` rounded to a byte —
-/// then writes the counter back into the block at `+64`. Ids 1 to 4 are not ported.
+/// then writes the counter back into the block at `+64`. Ids 1 to 4 are
+/// [`crate::side::sndplayer_message`]'s; any other id does nothing.
 pub fn sndplayer_configure(g: &mut Guest, module: u32, id: u32, block: u32) -> Result<()> {
     match id {
-        0 => return Ok(()),
         5 => {}
-        // Ids 1 (stop: a `sub_82B33210` command) to 4 (status reads into the block): the original.
-        #[cfg(target_arch = "x86_64")]
-        _ => {
-            crate::environment::interpret_entry(
-                g,
-                CONFIGURE_SNDPLAYER,
-                &[module as u64, id as u64, block as u64],
-            )?;
-            return Ok(());
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        _ => {
-            return Err(Error::new(
-                CONFIGURE_SNDPLAYER,
-                "SndPlayer1 configure: only ids 0 and 5 are ported",
-            ));
-        }
+        1..=4 => return crate::side::sndplayer_message(g, module, id, block),
+        _ => return Ok(()),
     }
     let system = g.u32(module.wrapping_add(8))?;
     let counter = g.u32(module.wrapping_add(440))?;
@@ -1552,8 +1539,78 @@ mod tests {
             (g.u32(BLOCK + 64).unwrap(), g.f32(BLOCK + 68).unwrap()),
             (TAG_SINGLE, 1.0)
         );
-        assert!(sndplayer_configure(&mut g, MODULE, 2, BLOCK).is_err());
         sndplayer_configure(&mut g, MODULE, 0, BLOCK).unwrap();
+    }
+
+    #[test]
+    fn a_stop_and_a_seek_enqueue_their_commands() {
+        let mut g = guest();
+        sndplayer_configure(&mut g, MODULE, 1, BLOCK).unwrap();
+        assert_eq!(
+            [g.u32(RING).unwrap(), g.u32(RING + 4).unwrap(), g.u32(SYS + 204).unwrap()],
+            [crate::play::COMMAND_STOP, MODULE, 8]
+        );
+        g.set_u64(BLOCK, 2.5f64.to_bits()).unwrap();
+        g.set_u32(BLOCK + 12, 0.75f32.to_bits()).unwrap();
+        sndplayer_configure(&mut g, MODULE, 4, BLOCK).unwrap();
+        assert_eq!(
+            [g.u32(RING + 8).unwrap(), g.u32(RING + 12).unwrap(), g.u32(SYS + 204).unwrap()],
+            [COMMAND_SEEK, MODULE, 8 + 24]
+        );
+        assert_eq!((g.u64(RING + 16).unwrap(), g.f32(RING + 24).unwrap()), (2.5f64.to_bits(), 0.75));
+        sndplayer_configure(&mut g, MODULE, 6, BLOCK).unwrap();
+        assert_eq!(g.u32(SYS + 204).unwrap(), 32, "ids past 5 do nothing");
+    }
+
+    #[test]
+    fn a_position_test_answers_one_before_the_play_position() {
+        let mut g = guest();
+        g.set_u32(MODULE + 0x34, 10.0f32.to_bits()).unwrap();
+        g.set_u32(BLOCK + 4, 4.0f32.to_bits()).unwrap();
+        sndplayer_configure(&mut g, MODULE, 2, BLOCK).unwrap();
+        assert_eq!((g.u32(BLOCK + 8).unwrap(), g.f32(BLOCK + 12).unwrap()), (TAG_SINGLE, 1.0));
+        // At the position: whether the start double (+0x40) is still 0.0.
+        g.set_u32(BLOCK + 4, 10.0f32.to_bits()).unwrap();
+        sndplayer_configure(&mut g, MODULE, 2, BLOCK).unwrap();
+        assert_eq!(g.f32(BLOCK + 12).unwrap(), 1.0);
+        g.set_u64(MODULE + 0x40, 1.5f64.to_bits()).unwrap();
+        sndplayer_configure(&mut g, MODULE, 2, BLOCK).unwrap();
+        assert_eq!(g.f32(BLOCK + 12).unwrap(), 0.0);
+        // Past it: 0.0 at or below +0x1C4 (15) or above +0x1C0 (20); between, the start double decides.
+        g.set_u64(MODULE + 0x40, 0).unwrap();
+        g.set_u32(MODULE + 0x1C0, 20.0f32.to_bits()).unwrap();
+        g.set_u32(MODULE + 0x1C4, 15.0f32.to_bits()).unwrap();
+        g.set_u32(BLOCK + 4, 12.0f32.to_bits()).unwrap();
+        sndplayer_configure(&mut g, MODULE, 2, BLOCK).unwrap();
+        assert_eq!(g.f32(BLOCK + 12).unwrap(), 0.0);
+        g.set_u32(BLOCK + 4, 17.0f32.to_bits()).unwrap();
+        sndplayer_configure(&mut g, MODULE, 2, BLOCK).unwrap();
+        assert_eq!(g.f32(BLOCK + 12).unwrap(), 1.0);
+    }
+
+    #[test]
+    fn a_voice_state_query_reads_the_voice_at_the_position() {
+        let mut g = guest();
+        let (entries, voices) = (MEM + 0xD00, MEM + 0xE00);
+        g.set_u8(MODULE + 0x1D6, 1).unwrap();
+        g.set_u16(MODULE + 0x1D0, (entries - MODULE) as u16).unwrap();
+        g.set_u32(MODULE + 0x60, voices).unwrap();
+        g.set_u32(entries + 0xC, 2.0f32.to_bits()).unwrap();
+        g.set_u8(entries + 0x2E, 1).unwrap();
+        g.set_u32(BLOCK + 4, 2.0f32.to_bits()).unwrap();
+        // A stopped voice (state 0).
+        sndplayer_configure(&mut g, MODULE, 3, BLOCK).unwrap();
+        assert_eq!([g.u32(BLOCK + 8).unwrap(), g.u32(BLOCK + 16).unwrap()], [TAG_SINGLE, TAG_SINGLE]);
+        assert_eq!((g.f32(BLOCK + 12).unwrap(), g.f32(BLOCK + 20).unwrap()), (0.0, 1.0));
+        // A playing voice without a stream: its start as a float, and done.
+        g.set_u8(voices + 0x49, 1).unwrap();
+        g.set_u32(voices + 0x18, (-3i32) as u32).unwrap();
+        sndplayer_configure(&mut g, MODULE, 3, BLOCK).unwrap();
+        assert_eq!((g.f32(BLOCK + 12).unwrap(), g.f32(BLOCK + 20).unwrap()), (-3.0, 1.0));
+        // Nothing at the asked position: the defaults.
+        g.set_u32(BLOCK + 4, 3.0f32.to_bits()).unwrap();
+        sndplayer_configure(&mut g, MODULE, 3, BLOCK).unwrap();
+        assert_eq!((g.f32(BLOCK + 12).unwrap(), g.f32(BLOCK + 20).unwrap()), (0.0, 0.0));
     }
 
     #[test]

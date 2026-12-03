@@ -59,7 +59,7 @@ const HEAP_BYTES: u32 = 0x0400_0000;
 const GAME_SIDE_VOICES: usize = 64;
 
 /// Host allocator with reusable guest allocations, owned by the audio thread.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ArenaHeap {
     next: u32,
     end: u32,
@@ -102,6 +102,14 @@ impl ArenaHeap {
 }
 
 impl Heap for ArenaHeap {
+    fn save(&self) -> Option<Box<dyn std::any::Any>> {
+        Some(Box::new(self.clone()))
+    }
+    fn restore(&mut self, saved: Box<dyn std::any::Any>) {
+        if let Ok(saved) = saved.downcast::<Self>() {
+            *self = *saved;
+        }
+    }
     fn alloc(&mut self, g: &mut Guest, bytes: u32, align: u32) -> Result<u32> {
         let align = align.max(16);
         let bytes = (bytes.max(16) + 15) & !15;
@@ -220,7 +228,12 @@ struct InspectKernels<'a> {
 }
 impl graph::GraphHost for InspectKernels<'_> {
     fn prepare(&mut self, g: &mut Guest, f: u32, o: u32, p: u32, flag: u32, n: u64) -> Result<u64> {
-        graph::GraphHost::prepare(&mut self.inner, g, f, o, p, flag, n)
+        let timer = crate::stage_times::on().then(std::time::Instant::now);
+        let result = graph::GraphHost::prepare(&mut self.inner, g, f, o, p, flag, n);
+        if let Some(t) = timer {
+            crate::stage_times::kernel(f, t.elapsed().as_nanos() as u64);
+        }
+        result
     }
     fn process(&mut self, g: &mut Guest, f: u32, o: u32, p: u32, flag: u32) -> Result<u64> {
         // `SKATE_AUDIO_HUNT`: the first few kernels whose output leaves [-16, 16], with the
@@ -244,7 +257,11 @@ impl graph::GraphHost for InspectKernels<'_> {
         } else {
             String::new()
         };
+        let timer = crate::stage_times::on().then(std::time::Instant::now);
         let result = graph::GraphHost::process(&mut self.inner, g, f, o, p, flag)?;
+        if let Some(t) = timer {
+            crate::stage_times::kernel(f, t.elapsed().as_nanos() as u64);
+        }
         if hunt {
             let d = g.u32(p + 28)?;
             let data = g.u32(d + 4)?;
@@ -961,6 +978,13 @@ impl AuthoredRuntime {
         Ok(())
     }
 
+    /// Call the booted game side's function at `target` with `args` in r3.. (a port runs beside its
+    /// original under `SKATE_AUDIO_SHADOW`): for tests that drive handlers no frame reaches.
+    pub fn game_call(&mut self, target: u32, args: &[u64]) -> Result<u64> {
+        let state = self.game.as_mut().ok_or_else(|| Error::new(0, "game side not booted"))?;
+        crate::game::run(&mut self.guest, state, &mut self.owner.device.heap, target, args).0
+    }
+
     /// Every file the game side has loaded, with where it went.
     pub fn game_files(&self) -> Vec<(String, u32)> {
         self.game.as_ref().map_or_else(Vec::new, |s| s.files.loaded.clone())
@@ -1550,6 +1574,11 @@ impl stream::StreamFill for AuthoredDevice {
 
 impl worker::WorkerHost for Owner {
     fn render(&mut self, g: &mut Guest, _worker: u32) -> Result<bool> {
+        use crate::stage_times as st;
+        if self.stats.blocks == 0 {
+            st::reset();
+        }
+        let mut lap = st::Lap::start();
         let mut tick_heap = TickHeap { patch: &mut self.patch_heap, device_frees: Vec::new() };
         interp::tick_with(
             g,
@@ -1562,6 +1591,7 @@ impl worker::WorkerHost for Owner {
         for at in tick_heap.device_frees {
             self.device.heap.free(g, at)?;
         }
+        lap.mark(st::PATCH);
         // Grain-player hook: retail phase 1 ticks scheduler bucket 0 (the grain plug-ins) before
         // the command drain (`grain::host::tick_bucket_zero`).
         crate::grain::host::tick_bucket_zero(
@@ -1570,16 +1600,20 @@ impl worker::WorkerHost for Owner {
             &mut self.device.grains,
             STACK,
         )?;
+        lap.mark(st::GRAINS);
         let mut heap = std::mem::take(&mut self.device.heap);
         let drained = commands::drain(g, &mut heap, &mut self.device, SYSTEM, STACK);
         self.device.heap = heap;
         self.stats.commands += u64::from(drained?.records);
+        lap.mark(st::COMMANDS);
         // Retail phase 5 (scheduler bucket 1): the environment network's ReverbModel1 tasks.
         let delta = g.f32(SYSTEM + scheduler::SYSTEM_SCHEDULER + 64)?;
         crate::environment::tick_reverbs(g, &mut self.device.heap, &mut mathlib::Image, MANAGER, delta)?;
+        lap.mark(st::REVERBS);
         for stream in self.device.players.keys().copied().collect::<Vec<_>>() {
             self.device.source_pump(g, stream)?;
         }
+        lap.mark(st::SOURCES);
         g.set_u64(
             PARAMS,
             (self.stats.blocks as f64 * 256.0 / 48000.0).to_bits(),
@@ -1616,6 +1650,7 @@ impl worker::WorkerHost for Owner {
                 );
             }
         }
+        lap.mark(st::PARAMS);
         graph::run_pass(
             g,
             &mut InspectKernels {
@@ -1642,17 +1677,24 @@ impl worker::WorkerHost for Owner {
                 .collect();
             eprintln!("pass nodes master={:08X} [{}]", g.u32(ROOT + 0x10)?, orders.join(" "));
         }
+        lap.mark(st::GRAPH);
         g.set_u32(OUTPUT_HOLDER + 28, g.u32(PASS + 28)?)?;
         output::output_pass(g, WORKER, STACK)?;
+        lap.mark(st::OUTPUT);
         self.stats.blocks += 1;
         self.stats.voices_opened = self.device.opened;
         self.stats.live_voices = self.device.live.len();
+        if st::on() && self.stats.blocks % 1500 == 0 {
+            eprintln!("STAGES after {} blocks: {}", self.stats.blocks, st::report(self.stats.blocks));
+            eprintln!("KERNELS after {} blocks: {}", self.stats.blocks, st::kernel_report(self.stats.blocks, 14));
+        }
         Ok(true)
     }
     fn queued_buffers(&mut self, _g: &mut Guest, _worker: u32) -> Result<u32> {
         Ok(0)
     }
     fn submit(&mut self, g: &mut Guest, worker: u32, descriptor: u32) -> Result<()> {
+        let mut lap = crate::stage_times::Lap::start();
         let index = (descriptor - worker - worker::DESCRIPTORS) / worker::DESCRIPTOR_BYTES;
         let pcm = g.u32(worker + worker::PCM_BASE)? + index * worker::BUFFER_BYTES;
         for sample in 0..worker::BUFFER_BYTES / 4 {
@@ -1667,7 +1709,9 @@ impl worker::WorkerHost for Owner {
             self.recent_peak = self.recent_peak.max(value.abs());
             self.submitted.push(value);
         }
-        g.set_u32(worker + (index + worker::SLOT_BASE) * 4, 0)
+        let done = g.set_u32(worker + (index + worker::SLOT_BASE) * 4, 0);
+        lap.mark(crate::stage_times::SUBMIT);
+        done
     }
 }
 

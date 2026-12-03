@@ -259,9 +259,14 @@ class RX2File(object):
                 )
                 return None
             width, height, fmt, dxt5_variant = genrx2
+            offset = (0, 0)
+        else:
+            # Fetch word 0 bit 31 = tiled, word 5 bit 11 = packed mips.
+            packed = hdr[28] & 0x80 and hdr_off + 52 <= len(data) and data[hdr_off + 50] & 0x08
+            offset = _packed_base_offset(width, height) if packed else (0, 0)
         raw = data[base:base + size]
         try:
-            rgba = _decode_texture_data(raw, width, height, fmt, dxt5_variant)
+            rgba = _decode_base(raw, width, height, fmt, dxt5_variant, offset)
         except Exception as exc:
             self.warnings.append("texture entry %d: decode failed: %s" % (entry.index, exc))
             return None
@@ -280,7 +285,7 @@ class RX2File(object):
             stride = (cols * rows * pitch + 4095) & ~4095
             if len(raw) < stride * 6:
                 raise RX2ParseError('Truncated cube base faces')
-            rgba = b''.join(_decode_texture_data(raw[face*stride:(face+1)*stride], width, height, fmt, dxt5_variant) for face in range(6))
+            rgba = b''.join(_decode_base(raw[face*stride:(face+1)*stride], width, height, fmt, dxt5_variant, offset) for face in range(6))
             height *= 6
         result = Texture(entry.index, width, height, fmt, rgba, base, size)
         result.cube_faces = 6 if cube else 1
@@ -951,6 +956,26 @@ def encode_rx2_texture(template, width, height, rgba, min_mip=128):
     f2_pos = rx2.file_table_offset + (entry.index - 1) * 24 + 8
     out[f2_pos:f2_pos + 4] = struct.pack(">I", len(chain))
     return bytes(out)
+
+
+def _packed_base_offset(width, height):
+    """(x, y) texels of a packed-mips texture's base level inside its 32x32 tile. Xenos packs every level whose short
+    side is 16 texels or less into one tile; the base sits 16 across when square or taller, 16 down when wider."""
+    log_w, log_h = (width - 1).bit_length(), (height - 1).bit_length()
+    if min(log_w, log_h) > 4:
+        return 0, 0
+    return (0, 16) if log_w > log_h else (16, 0)
+
+
+def _decode_base(raw, width, height, fmt, dxt5_variant, offset):
+    """_decode_texture_data for a base level at a texel offset inside its tiled surface: decode the surface out to
+    the level's far edge, then crop."""
+    x0, y0 = offset
+    if not x0 and not y0:
+        return _decode_texture_data(raw, width, height, fmt, dxt5_variant)
+    full = _decode_texture_data(raw, x0 + width, y0 + height, fmt, dxt5_variant)
+    row = (x0 + width) * 4
+    return b''.join(full[(y0 + y) * row + x0 * 4:(y0 + y) * row + (x0 + width) * 4] for y in range(height))
 
 
 def _decode_texture_data(raw, width, height, fmt, dxt5_variant):

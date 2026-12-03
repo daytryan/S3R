@@ -429,7 +429,7 @@ pub enum HostState {
     Failed(String),
 }
 
-const LOADING: &str = "Loading Skate 2 physics...";
+pub(crate) const LOADING: &str = "Loading Skate 2 physics...";
 const RELOADING: &str = "Skate 2 physics hit a problem and is reloading...";
 
 /// Starts a sim on the Skate 2 data with a `Boot`.
@@ -450,6 +450,9 @@ pub struct Skate2Physics {
     /// The last frame applied while driving: where a restart holds the skater and places it back, and where Skate 3
     /// takes it over if the retries stop.
     pub last_good: Option<Box<Frame>>,
+    /// The last landing while driving, `(tick, fall)` (protocol 6 `Tricks::landed_fall`), for the Skate 2 HUD's jolt,
+    /// whose render frames do not see every tick's frame.
+    pub last_landing: Option<(u32, f32)>,
     /// A restart after driving is under way or done: the switch places the skater back at `last_good` before it
     /// calls `drive` (Task 19).
     pub replace_due: bool,
@@ -484,6 +487,7 @@ impl Skate2Physics {
             force_skate3: false,
             free_play: false,
             last_good: None,
+            last_landing: None,
             replace_due: false,
             last_failure: None,
             hand_back_due: false,
@@ -607,6 +611,7 @@ impl Skate2Physics {
             self.state = HostState::Driving(link);
         }
         self.replace_due = false;
+        self.last_landing = None;
         self.driving_since = Some((self.clock)());
         info!("SKATE2 PHYSICS driving");
         true
@@ -630,6 +635,9 @@ impl Skate2Physics {
             Ok(frame) => {
                 let frame = Box::new(frame);
                 if driving {
+                    if let Some(fall) = frame.tricks.landed_fall {
+                        self.last_landing = Some((frame.tick, fall));
+                    }
                     self.last_good = Some(frame.clone());
                 }
                 Some(frame)
@@ -853,6 +861,24 @@ mod tests {
         assert!(physics.drives_local(), "Skate 3 physics must not drive while Skate 2 reloads");
         assert!(physics.replace_due, "the skater is placed back once the new sim is ready");
         assert_eq!(physics.last_good.as_ref().map(|f| f.tick), Some(7), "the last good frame is kept");
+    }
+
+    /// Fix 11-05: the last landing stays until the next one, for the Skate 2 HUD's jolt, whose render frames can miss
+    /// the tick that landed.
+    #[test]
+    fn the_last_landing_is_kept_for_the_hud() {
+        let (mut physics, ends, _clock) = driving();
+        assert_eq!(physics.last_landing, None);
+        let landed = |tick, landed_fall| {
+            let tricks = skate2_physics_protocol::Tricks { landed_fall, ..Default::default() };
+            HostMessage::Frame(Box::new(Frame { tick, tricks, ..Frame::default() }))
+        };
+        say(&ends, 0, landed(8, Some(0.9)));
+        assert!(physics.tick(Pad::default()).is_some());
+        assert_eq!(physics.last_landing, Some((8, 0.9)));
+        say(&ends, 0, landed(9, None));
+        assert!(physics.tick(Pad::default()).is_some());
+        assert_eq!(physics.last_landing, Some((8, 0.9)), "kept until the next landing");
     }
 
     #[test]

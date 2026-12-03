@@ -129,7 +129,7 @@ impl Preset {
         }
     }
 }
-#[derive(serde::Deserialize, Clone, Copy, Default)]
+#[derive(serde::Deserialize, Clone, Copy, Default, PartialEq)]
 struct Bloom {
     threshold: f32,
     scale: f32,
@@ -165,9 +165,12 @@ pub(super) struct Data {
 impl Data {
     fn zone(&self, at: Vec3) -> usize {
         let Some((g, cells)) = &self.grid else { return 0 };
-        let x = ((at.x - g.x0) / g.cell).floor().clamp(0., (g.width - 1) as f32) as usize;
-        let z = ((at.z - g.z0) / g.cell).floor().clamp(0., (g.height - 1) as f32) as usize;
-        (cells[z * g.width + x] as usize).min(self.zones.len() - 1)
+        let (x, z) = (((at.x - g.x0) / g.cell).floor(), ((at.z - g.z0) / g.cell).floor());
+        // Outside every painted tile Skate 2 finds no region: zone 0, the collection defaults.
+        if !(0. ..g.width as f32).contains(&x) || !(0. ..g.height as f32).contains(&z) {
+            return 0;
+        }
+        (cells[z as usize * g.width + x as usize] as usize).min(self.zones.len() - 1)
     }
 }
 
@@ -189,8 +192,11 @@ pub(super) struct Grading {
     /// [`ScreenFade`], copied each frame.
     fade: f32,
     /// Skate 2's blenders restart from the value on screen (set-target 0x8268ec70): the fog/sky preset and the
-    /// bloom when the zone last changed, and the seconds since.
+    /// bloom when each last changed, and the seconds since.
     since: f32,
+    bloom_since: f32,
+    /// A zone has been picked since the map loaded (Skate 2 starts settled on the first one).
+    picked: bool,
     preset_from: Option<Preset>,
     bloom_from: Option<Bloom>,
     /// Skate 1's VisualDirector intensity t and the camera position its speed is measured from.
@@ -216,12 +222,20 @@ pub(crate) struct ShotPost {
     pub bloom: Vec2,
     /// SUN_DIRECTION, in the sky data's own axes (retail_character.rs), 0 without.
     pub sun: Vec3,
+    /// Skate 2's NIS grade (challenge/cutscene.rs Camera::grade): near and far [brightness, contrast, midpoint, saturate,
+    /// colour rgb], nisFarStart, nisFarEnd; None without one.
+    pub grade: Option<[f32; 16]>,
     /// A scene's camera drives the view (Skate 3 maps take retail's scene lens then, [`skate3_lens`]).
     pub scene: bool,
+    /// Skate 1's lens h/v ratios: FISHEYE_HORIZONTAL / VERTICAL under the shot's FISHEYE_OVERRIDE (0x824B6398), 1
+    /// without.
+    pub adjust: Vec2,
+    /// P13b: the photo view drives the view: a Skate 3 map draws `grade` ([`skate3_photo`]).
+    pub photo: bool,
 }
 impl Default for ShotPost {
     fn default() -> Self {
-        Self { lens: 1., exposure: 0., bloom: Vec2::ZERO, sun: Vec3::ZERO, scene: false }
+        Self { lens: 1., exposure: 0., bloom: Vec2::ZERO, sun: Vec3::ZERO, grade: None, scene: false, adjust: Vec2::ONE, photo: false }
     }
 }
 /// Skate 2's screen fade (globals+0x7bd8/+0x7bf8), 0..1: BloomToWhiteTransitionEffect (0x82666840) ramps it
@@ -251,7 +265,7 @@ impl Grading {
         let to = zone(self.to);
         let skate2 = data.lens.is_some();
         let (from, t, s) = match skate2 {
-            true => (self.bloom_from.unwrap_or(to), (self.since / 0.25).min(1.), (self.since / 2.).min(1.)),
+            true => (self.bloom_from.unwrap_or(to), (self.bloom_since / 0.25).min(1.), (self.bloom_since / 2.).min(1.)),
             false => (zone(self.from), self.blend, self.blend),
         };
         let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
@@ -263,6 +277,36 @@ impl Grading {
             level1: mix(from.level1, to.level1, s),
             saturation: mix(from.saturation, to.saturation, s),
         }
+    }
+    /// The camera is in `zone`: each channel whose value changes fades from the value on screen into it.
+    /// ponytail: a change mid-fade restarts the cube from the incoming zone; the games' blend state has a single
+    /// from/to pair too. Skate 2 starts settled on the zone the map loads in (its blenders' constructor 0x826a5d08 sets t = 1).
+    fn enter(&mut self, data: &Data, zone: usize) {
+        let settled = data.lens.is_some() && !self.picked;
+        self.picked = true;
+        if zone == self.to {
+            return;
+        }
+        if settled {
+            (self.from, self.blend, self.since, self.bloom_since) = (zone, 1., f32::INFINITY, f32::INFINITY);
+        } else {
+            let at = |z: usize| data.zones[z.min(data.zones.len() - 1)];
+            if at(zone).0 != at(self.to).0 || data.lens.is_none() {
+                (self.from, self.blend) = (self.to, 0.);
+            }
+            if at(zone).1 != at(self.to).1 {
+                (self.bloom_from, self.bloom_since) = (Some(self.bloom(data)), 0.);
+            }
+            if data.presets.get(zone) != data.presets.get(self.to) {
+                (self.preset_from, self.since) = (self.preset(data), 0.);
+            }
+        }
+        self.to = zone;
+    }
+    fn tick(&mut self, dt: f32) {
+        self.blend = (self.blend + dt / BLEND_SECONDS).min(1.);
+        self.since += dt;
+        self.bloom_since += dt;
     }
 }
 
@@ -409,24 +453,15 @@ fn follow(
     grading.fade = fade.0;
     exposure.hold = post.exposure;
     let Some(data) = grading.data.clone() else { return };
+    if data.film.is_some() {
+        exposure.hold = skate1_hold(&post);
+    }
     if let Some(camera) = cameras.iter().next() {
         let zone = data.zone(camera.translation());
-        if zone != grading.to {
-            // ponytail: a change mid-fade restarts the cube from the incoming zone; the games' blend state
-            // has a single from/to pair too. Skate 2's fog, sky and bloom restart from the value on screen,
-            // and start settled on the zone the map loads in (its blenders' constructor 0x826a5d08 sets t = 1).
-            let settled = data.lens.is_some() && grading.since == 0.;
-            grading.preset_from = grading.preset(&data);
-            grading.bloom_from = Some(grading.bloom(&data));
-            grading.from = if settled { zone } else { grading.to };
-            grading.to = zone;
-            grading.blend = if settled { 1. } else { 0. };
-            grading.since = if settled { f32::INFINITY } else { 0. };
-        }
+        grading.enter(&data, zone);
         district.set_if_neq(District(data.districts.get(zone).cloned().flatten()));
     }
-    grading.blend = (grading.blend + time.delta_secs() / BLEND_SECONDS).min(1.);
-    grading.since += time.delta_secs();
+    grading.tick(time.delta_secs());
     if let Some((s1, ..)) = data.film.as_ref() {
         // Skate 1's VisualDirector (0x826f7618, ramp settled at 1, its second input's curve at 0): t = g16(speed),
         // eased by the smoothing weight each 1/60 s; the map starts settled. ponytail: the speed is a velocity's
@@ -560,6 +595,24 @@ fn skate1_pack([offset, contrast, pivot, s, intensity, r, g, b, modulate, bright
     let lum = Vec3::new(0.3, 0.6, 0.1);
     let row = |axis: Vec3| ((axis * (1. - s) + lum * s) * contrast).extend(offset + pivot * (1. - contrast));
     [row(Vec3::X), row(Vec3::Y), row(Vec3::Z), Vec4::new(r, g, b, intensity), Vec4::new(modulate, bright, 0., 0.)]
+}
+
+/// One side of Skate 2's NIS grade as FxMatrix rows (composite 0x205320 has only g_FxMatrix{R,G,B}_{A,B} and
+/// g_NISLerp: ApplyFX_NEW folds every channel into the 3x4 matrices). INFERRED packing, after Skate 1's 0x8273fc10:
+/// contrast about the midpoint over ((1 + saturate) I - saturate lum), plus brightness, each row times its colour.
+fn nis_rows([brightness, contrast, midpoint, saturate, r, g, b]: [f32; 7]) -> [Vec4; 3] {
+    let lum = Vec3::new(0.3, 0.6, 0.1);
+    let row = |axis: Vec3, colour: f32| ((axis * (1. + saturate) - lum * saturate) * contrast * colour).extend((brightness + midpoint * (1. - contrast)) * colour);
+    [row(Vec3::X, r), row(Vec3::Y, g), row(Vec3::Z, b)]
+}
+
+/// Skate 2's NIS grade into the Skate 1 grade slots its maps leave free: far set [7..10), near [12..15), and [17] =
+/// (nisFarStart, nisFarEnd, on).
+fn nis_params(g: &[f32; 16], params: &mut [Vec4; PARAMS]) {
+    let side = |o: usize| nis_rows(std::array::from_fn(|i| g[o + i]));
+    params[7..10].copy_from_slice(&side(7));
+    params[12..15].copy_from_slice(&side(0));
+    params[17] = Vec4::new(g[14], g[15], 1., 0.);
 }
 
 /// Skate 1 at intensity t, as its exe packs it each frame (0x82744be8): bloom threshold and multiply [2], final pass
@@ -826,6 +879,25 @@ fn skate3_bloom(shot: Vec2, fade: f32) -> (Vec4, Vec4) {
     (Vec4::new(t, 1. / d, gain, gain), Vec4::new(1., (-t).max(0.), gain, 0.))
 }
 
+/// Skate 1's final pass while a scene's camera drives the view (the +0x2f30 branch, 0x82740d54): the scene settings'
+/// lens (0x826efd78: h/v ratios 1, warps .3, warp multiplier .225, vignette multiplier .26; upscalers and powers as
+/// the map's row), as the shot's FISHEYE_OVERRIDE rewrites it (0x824B6398: ratios = HORIZONTAL / VERTICAL, warp
+/// multiplier = MULTIPLIER, warps and vignette x MULTIPLIER / .225 = post.lens), so the warp goes with lens^2.
+fn skate1_scene_lens(post: &ShotPost, params: &mut [Vec4; PARAMS]) {
+    if post.scene {
+        let warp = 0.3 * 0.225 * post.lens * post.lens;
+        (params[4].x, params[4].y) = (2. * post.adjust.x, 2. * post.adjust.y);
+        (params[5].z, params[5].w, params[18].z) = (warp, warp, 0.26 * post.lens);
+    }
+}
+
+/// The exposure Skate 1's map holds (0 = its meter runs): in a scene the tone pass takes the scene settings' exposure
+/// (0x8273F080: TONEMAP_VALUE under the shot's override, 0x824b4c48, else 1.0), in Skate 1 units (1 = the engine's
+/// 2.5); the meter carries on from it after.
+fn skate1_hold(post: &ShotPost) -> f32 {
+    if post.scene { 2.5 * if post.exposure > 0. { post.exposure } else { 1. } } else { post.exposure }
+}
+
 /// Skate 3's scene lens ([1]: lookup offset unused, lens flag, centre scale, r^4 scale): entering a ViewScene
 /// (0x82836AB8, its +0xA5 set by both scene classes) raises the render-settings override (world+0x7E00), so the postfx
 /// flags (0x827F4D28) carry 0x20 and 0x827F2828 keeps the postfx row 316A03931530B5E6's f_Fisheye_Warp (0.72, 0.9)
@@ -835,6 +907,20 @@ fn skate3_bloom(shot: Vec2, fade: f32) -> (Vec4, Vec4) {
 /// argument is the flag, isn't traced for intros.
 fn skate3_lens(post: &ShotPost) -> Vec4 {
     if post.scene { Vec4::new(0., 0.25, 0.9, 0.72 * post.lens) } else { Vec4::ZERO }
+}
+
+/// P13b: the photo view's grade on a map without Skate 1/2 grading, true when drawn: the old games' final pass with the NIS
+/// grade alone ([17].z 2: no zone cube, retail_tone.wgsl), the photo controller's saturation, brightness and contrast in it
+/// (challenge/cutscene.rs PhotoView), and the scene's lens. shortcut: retail draws its NIS grade in every Skate 3 scene (render
+/// state 0x83087C00..) but only the photo view draws it here, so the career's other scenes look as they did; widen it when
+/// those scenes' looks are checked against retail.
+fn skate3_photo(post: &ShotPost, params: &mut [Vec4; PARAMS]) -> bool {
+    let Some(g) = post.grade.filter(|_| post.photo) else { return false };
+    (params[0].x, params[3].x) = (1., 1.);
+    nis_params(&g, params);
+    params[17].z = 2.;
+    params[1] = skate3_lens(post);
+    true
 }
 
 /// Whether Skate 3's shot bloom runs: on a map without Skate 1/2 grading, while a shot overrides the bloom or a
@@ -944,16 +1030,23 @@ fn upload(grading: Res<Grading>, gpu: Res<Gpu>, device: Res<RenderDevice>, queue
         params[3] = Vec4::new(bloom.saturation, film.is_some() as u32 as f32, 0., 0.);
         if let Some((s1, ..)) = film {
             skate1_params(s1, grading.film_t, &mut params);
+            skate1_scene_lens(&grading.post, &mut params);
             if let (Some(deck), Some(_)) = (grading.deck, s1.deck_ao) {
                 params[24..28].copy_from_slice(&deck.to_cols_array_2d().map(Vec4::from));
                 params[33].w = 1.;
             }
             params[35..47].copy_from_slice(&grading.skater);
         }
+        if let (Some(g), true, None) = (grading.post.grade, data.lens.is_some(), film) {
+            nis_params(&g, &mut params);
+        }
         let bits = crate::graphics_menu::EFFECT_BITS.load(std::sync::atomic::Ordering::Relaxed);
         let (bloom, blur) = passes(data.bloom, bits);
         frame = (from.0, to.0, bloom, blur, film.is_some(), grading.cut);
         gate_effects(&mut params, bits);
+    } else if skate3_photo(&grading.post, &mut params) {
+        gate_effects(&mut params, crate::graphics_menu::EFFECT_BITS.load(std::sync::atomic::Ordering::Relaxed));
+        frame = (0, 0, false, false, false, true);
     } else if skate3_bloom_on(false, grading.post.bloom, grading.fade) {
         // The old games' final pass adds it (scene x 1.41 + bloom before the cube, postfx_fast_uber); no cube or lens.
         (params[2], params[47]) = skate3_bloom(grading.post.bloom, grading.fade);
@@ -1276,6 +1369,37 @@ mod tests {
         assert_eq!(gated[1].y, 0., "Lens & Vignette off takes it away");
     }
 
+    /// 1.2: a Skate 1 scene draws through the scene settings' lens (0x826efd78, read by 0x82740d54), which the shot's
+    /// FISHEYE_OVERRIDE rescales (0x824B6398: lens = MULTIPLIER / .225, adjust = HORIZONTAL, VERTICAL); outside
+    /// scenes the map's own lens stays.
+    #[test]
+    fn skate1_scenes_take_the_shots_fisheye() {
+        let mut params = [Vec4::ZERO; PARAMS];
+        params[4] = Vec4::new(2., 2., 1.5, 2.);
+        params[5] = Vec4::new(0.45, 0.45, 0.0678, 0.0678);
+        params[18].z = 0.261;
+        let gameplay = params;
+        skate1_scene_lens(&ShotPost::default(), &mut params);
+        assert_eq!(params, gameplay, "outside scenes");
+        skate1_scene_lens(&ShotPost { scene: true, ..default() }, &mut params);
+        assert_eq!((params[4], params[5].z, params[5].w, params[18].z), (gameplay[4], 0.3 * 0.225, 0.3 * 0.225, 0.26));
+        let mult = 0.345;
+        skate1_scene_lens(&ShotPost { scene: true, lens: mult / 0.225, adjust: Vec2::new(0.894, 0.929), ..default() }, &mut params);
+        assert!((params[5].z - 0.3 * mult * mult / 0.225).abs() < 1e-6, "warp: {}", params[5].z);
+        assert!((params[18].z - 0.26 * mult / 0.225).abs() < 1e-6, "vignette: {}", params[18].z);
+        assert_eq!((params[4].x, params[4].y), (2. * 0.894, 2. * 0.929), "the h/v ratios");
+        assert_eq!((params[4].z, params[4].w, params[5].x, params[5].y), (1.5, 2., 0.45, 0.45), "powers and upscalers");
+    }
+
+    /// 1.2: in a scene Skate 1's tone pass takes the scene settings' exposure (0x8273F080: TONEMAP_VALUE under the
+    /// shot's override, 0x824b4c48, else 1.0) in Skate 1 units (the engine's 2.5); outside scenes the meter runs.
+    #[test]
+    fn skate1_scenes_hold_the_exposure() {
+        assert_eq!(skate1_hold(&ShotPost::default()), 0., "gameplay: the meter");
+        assert_eq!(skate1_hold(&ShotPost { scene: true, ..default() }), 2.5);
+        assert_eq!(skate1_hold(&ShotPost { scene: true, exposure: 2., ..default() }), 5.);
+    }
+
     #[test]
     fn a_shot_bloom_at_or_below_zero_is_the_flash_not_no_override() {
         let zone = Vec4::new(0.4, 1. / 0.6, 0.5, 0.25);
@@ -1346,8 +1470,47 @@ mod tests {
         assert_eq!(data.zone(Vec3::new(-9., 0., 101.)), 0);
         assert_eq!(data.zone(Vec3::new(7., 50., 101.)), 2);
         assert_eq!(data.zone(Vec3::new(-2., 0., 109.)), 1);
-        assert_eq!(data.zone(Vec3::new(1000., 0., 1000.)), 0);
+        assert_eq!(data.zone(Vec3::new(1000., 0., 1000.)), 0, "outside the grid: zone 0 (Skate 2's all-default zone)");
         assert_eq!(data.zone(Vec3::new(-1000., 0., -1000.)), 0);
+        let edge = Data { grid: Some((Grid { x0: -10., z0: 100., cell: 8., width: 3, height: 2 }, vec![1, 1, 2, 2, 2, 2])), ..data };
+        assert_eq!(edge.zone(Vec3::new(14.5, 0., 108.)), 0, "just past the last column is outside, not clamped");
+        assert_eq!(edge.zone(Vec3::new(13.9, 0., 115.9)), 2);
+        assert_eq!(edge.zone(Vec3::new(-10.1, 0., 101.)), 0);
+    }
+
+    /// Skate 2 looks each channel up in its own painted layer: entering a zone restarts only the channels it changes.
+    #[test]
+    fn skate2_zone_change_restarts_only_the_changed_channels() {
+        let bloom = |v: f32| Bloom { threshold: v, scale: 1. / (1. - v), level0: v, level1: v, saturation: v };
+        let preset = |v: f32| Preset { exposure: Vec4::splat(v + 1.), fog_ramp: Vec4::splat(v), fog_colour: Vec4::splat(v), sky: Vec2::splat(v) };
+        let data = Data {
+            cubes: vec![],
+            lookup: Vec2::ONE,
+            bloom: true,
+            // A, then B (A's cube and preset, new bloom), then C (new cube and preset, B's bloom).
+            zones: vec![(0, bloom(0.)), (0, bloom(0.5)), (1, bloom(0.5))],
+            presets: vec![Some(preset(0.)), Some(preset(0.)), Some(preset(1.))],
+            districts: vec![],
+            grid: None,
+            lens: Some((Vec2::ZERO, vec![])),
+            film: None,
+            fixed_exposure: None,
+        };
+        let mut g = Grading { blend: 1., ..default() };
+        g.enter(&data, 0);
+        g.tick(10.);
+        g.enter(&data, 1);
+        assert_eq!((g.from, g.blend), (0, 1.), "same cube: no cube fade");
+        assert_eq!(g.bloom_since, 0., "new bloom: its blenders restart");
+        assert!(g.since > 5., "same fog/sky: no preset fade");
+        g.tick(0.125);
+        assert_eq!(g.bloom(&data).threshold, 0.25);
+        g.enter(&data, 2);
+        assert_eq!((g.from, g.to, g.blend), (1, 2, 0.), "new cube: fades from the one on screen");
+        assert_eq!((g.since, g.bloom_since), (0., 0.125), "new preset restarts; the bloom keeps fading");
+        assert_eq!(g.preset(&data).unwrap().fog_ramp.x, 0.);
+        g.tick(2.5);
+        assert_eq!(g.preset(&data).unwrap().fog_ramp.x, 0.5);
     }
 
     #[test]
@@ -1366,7 +1529,7 @@ mod tests {
             film: None,
             fixed_exposure: None,
         };
-        let at = |since: f32| Grading { to: 1, since, preset_from: Some(preset(0.)), bloom_from: Some(bloom(0.)), ..default() };
+        let at = |since: f32| Grading { to: 1, since, bloom_since: since, preset_from: Some(preset(0.)), bloom_from: Some(bloom(0.)), ..default() };
         let (p, b) = (at(2.5).preset(&data).unwrap(), at(1.).bloom(&data));
         assert_eq!((p.exposure.x, p.fog_ramp.x, p.sky.x), (1., 0.5, 0.5));
         assert_eq!((b.threshold, b.scale, b.level0, b.level1, b.saturation), (0.5, 2., 0.25, 0.25, 0.25));
@@ -1401,6 +1564,41 @@ mod tests {
         // 0x823a0df8: flat before the first and after the last point, linear between; a zero-width step jumps.
         let c = [0., 0.5, 0.5, 1., 1., 2., 4., 8.];
         assert_eq!([-1., 0.25, 0.5, 0.75, 2.].map(|t| skate1_curve(&c, t)), [1., 1.5, 4., 6., 8.]);
+    }
+
+    /// Skate 2's NIS grade: neutral is the identity; saturate -1 (Own the Spot intros) is grey; contrast turns about
+    /// the midpoint; the colour scales its channel.
+    #[test]
+    fn nis_grade_rows_fold_the_channels_into_the_fx_matrix() {
+        let apply = |rows: [Vec4; 3], c: Vec3| Vec3::new(rows[0].truncate().dot(c) + rows[0].w, rows[1].truncate().dot(c) + rows[1].w, rows[2].truncate().dot(c) + rows[2].w);
+        let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 1e-6;
+        let c = Vec3::new(0.8, 0.4, 0.2);
+        assert!(near(apply(nis_rows([0., 1., 0.5, 0., 1., 1., 1.]), c), c), "neutral");
+        assert!(near(apply(nis_rows([0., 1., 0.5, -1., 1., 1., 1.]), c), Vec3::splat(0.24 + 0.24 + 0.02)), "grey");
+        assert!(near(apply(nis_rows([0., 0.6, 0.315, 0., 1., 1., 1.]), Vec3::splat(0.315)), Vec3::splat(0.315)), "the midpoint stays");
+        assert!(near(apply(nis_rows([0.1, 1., 0.5, 0., 0.5, 1., 1.]), c), Vec3::new(0.45, 0.5, 0.3)));
+        let mut p = [Vec4::ZERO; PARAMS];
+        let mut g = [0.; 16];
+        g[..7].copy_from_slice(&[0., 1., 0.5, 0., 1., 1., 1.]);
+        g[7..14].copy_from_slice(&[0., 1., 0.5, -1., 1., 1., 1.]);
+        (g[14], g[15]) = (150., 40.);
+        nis_params(&g, &mut p);
+        assert_eq!((p[7], p[12], p[17]), (Vec4::new(0.3, 0.6, 0.1, 0.), Vec4::new(1., 0., 0., 0.), Vec4::new(150., 40., 1., 0.)));
+    }
+
+    /// P13b: on a Skate 3 map the photo view's grade draws through the old games' final pass with the NIS grade alone ([17].z
+    /// 2: no cube, retail_tone.wgsl) and the scene's lens; a scene's grade without the photo view draws nothing, as before.
+    #[test]
+    fn the_photo_views_grade_draws_on_a_skate3_map() {
+        let g = [0.1, 1.25, 0.5, 0.5, 1., 1., 1., 0.1, 1.25, 0.5, 0.5, 1., 1., 1., 150., 40.];
+        let mut params = [Vec4::ZERO; PARAMS];
+        assert!(!skate3_photo(&ShotPost { grade: Some(g), scene: true, ..default() }, &mut params), "a scene's grade alone");
+        assert!(skate3_photo(&ShotPost { grade: Some(g), scene: true, photo: true, ..default() }, &mut params));
+        let mut nis = [Vec4::ZERO; PARAMS];
+        nis_params(&g, &mut nis);
+        assert_eq!((params[0].x, params[3].x, params[17]), (1., 1., Vec4::new(150., 40., 2., 0.)));
+        assert_eq!((&params[7..10], &params[12..15]), (&nis[7..10], &nis[12..15]));
+        assert_eq!(params[1], skate3_lens(&ShotPost { scene: true, ..default() }));
     }
 
     #[test]

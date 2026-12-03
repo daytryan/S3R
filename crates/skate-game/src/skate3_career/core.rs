@@ -143,31 +143,53 @@ pub struct Core {
     pending: Option<String>,
     /// P+0x3c: an auto sign-up was just issued.
     signup_fresh: bool,
+    /// 18.10: the stategraphs a result fired, waiting for the row's EndTeleport to be made.
+    after_move: Vec<super::rules::Fired>,
+    /// Spec 6.2: the pending auto sign-up whose move to the row's start was made (its poster comes next).
+    moved_for: Option<String>,
+}
+
+/// An auto sign-up's move (0x82D55BF0, spec 6.2): to the row's MapStartLocation, else its Location, in its World;
+/// none for the exempt types or a row the export lacks.
+fn signup_move(d: &CareerData, row: &str) -> Option<Step> {
+    let r = d.row(row).filter(|r| !super::signup::exempt_from_teleport(r.kind))?;
+    let location = r.map_start.iter().chain(std::iter::once(&r.location)).find(|l| d.locators.contains_key(*l))?.clone();
+    Some(Step::Teleport { location, world: r.world.clone() })
 }
 
 impl Core {
     /// A challenge ended (career_flow Q2 steps 2-6): a lost or abandoned one only finishes the sequence (step 4);
     /// Owned or Killed pays, records, keeps the row's World and Location as the career's place (step 5) and queues
-    /// the stategraphs of the actions it fired.
-    pub fn finished(&mut self, row: &str, outcome: Outcome, state: &mut CareerState) {
+    /// the stategraphs of the actions it fired. Gives the rewards it paid, for the unlock store (glue::record).
+    pub fn finished(&mut self, row: &str, outcome: Outcome, state: &mut CareerState) -> Vec<String> {
         if outcome == Outcome::Abandoned {
             self.post_finished = true;
-            return;
+            return Vec::new();
         }
         let d = state.data.clone();
         let (paid, fired) = state.rules.record(&d, row, outcome);
-        for f in fired {
-            state.runner.queue(f);
+        // 18.10 (review 11-07): the row's EndTeleport goes after the end dialog's Continue, before its graphs run.
+        match d.row(row).and_then(|r| r.end_teleport.clone().zip(r.end_world.clone())) {
+            Some((location, world)) => {
+                self.immediate.push_back(Step::Teleport { location, world });
+                self.after_move.extend(fired);
+            }
+            None => {
+                for f in fired {
+                    state.runner.queue(f);
+                }
+            }
         }
         self.summary.cash += paid.cash;
         self.summary.boards += paid.boards;
         self.summary.kill_boards += paid.kill_boards;
-        self.summary.items.extend(paid.rewards);
+        self.summary.items.extend(paid.rewards.iter().cloned());
         if let Some(r) = d.row(row).filter(|r| !r.location.is_empty()) {
             let map = d.worlds.get(&r.world).cloned().flatten().unwrap_or_default();
             state.place = Some(Place { world: Some(r.world.clone()), map, location: Some(r.location.clone()) });
         }
         self.pending_result = true;
+        paid.rewards
     }
 
     /// What the career script returned: rewards to the summary or the chain, presentation groups and teleports to
@@ -225,12 +247,27 @@ impl Core {
         Some(step)
     }
 
+    /// I6 (review 11-07): off a career world only the career's own moves go (the opening's or an upgrade's first world
+    /// load, a teleport it asked for): the next step when it is a teleport; none while a step is open or a load is under
+    /// way. Nothing else of the career runs there (spec 6.0).
+    pub fn next_move(&mut self, transition_pending: bool) -> Option<Step> {
+        if self.open.is_some() || transition_pending || !matches!(self.immediate.front(), Some(Step::Teleport { .. })) {
+            return None;
+        }
+        let step = self.immediate.pop_front()?;
+        self.show(step, false)
+    }
+
     /// The next step, or `None` while one is open or the sequence waits.
     pub fn next(&mut self, ready: &Ready, state: &mut CareerState) -> Option<Step> {
         if self.open.is_some() || ready.screen_open {
             return None;
         }
-        // The running graph waits on its own group; a teleport it asked for goes at once.
+        // The running graph waits on its own group; a teleport it asked for goes at once, once no other teleport or load
+        // is pending (N6, review 11-08: player_input takes one teleport request at a time and refuses a second).
+        if matches!(self.immediate.front(), Some(Step::Teleport { .. })) && ready.transition_pending {
+            return None;
+        }
         if let Some(step) = self.immediate.pop_front() {
             let immediate = matches!(step, Step::Present { .. });
             return self.show(step, immediate);
@@ -244,6 +281,11 @@ impl Core {
             if state.chain.teammates > 0 {
                 let pages = std::mem::take(&mut state.chain.teammates);
                 return self.show(Step::Teammates(pages), false);
+            }
+            // Its end autosaves, so it waits for the graphs and a transition as step 7a does (review 11-08: a mode edge
+            // re-roots the graphs mid-chain).
+            if ready.challenge_running || ready.transition_pending || state.runner.busy() {
+                return None;
             }
             self.chain_active = false;
             self.post_finished = true;
@@ -296,23 +338,36 @@ impl Core {
                 return self.show(Step::Autosave, false);
             }
         }
-        // Step 13: only then the pending auto sign-up's poster.
+        // Step 13: only then the pending auto sign-up: the move to the row's start unless its type is exempt
+        // (0x82D55BF0; spec 6.2, review 11-07), then its poster.
         if self.idle()
             && let Some(row) = self.pending.clone()
         {
+            if self.moved_for.as_deref() != Some(row.as_str()) {
+                self.moved_for = Some(row.clone());
+                if let Some(step) = signup_move(&state.data, &row) {
+                    return self.show(step, false);
+                }
+            }
             return self.show(Step::Poster(row), false);
         }
         None
     }
 
-    /// The glue closed `step`. A running graph's own group sends `presentationeventgroupfinished` to it.
+    /// The glue closed `step`. A running graph's own group sends `presentationeventgroupfinished` to it; an EndTeleport
+    /// starts the graphs that waited on it.
     pub fn done(&mut self, step: &Step, state: &mut CareerState) -> Vec<Effect> {
         let Some((open, immediate)) = self.open.take() else { return Vec::new() };
         debug_assert_eq!(&open, step, "the glue closed a step it was not shown");
         match step {
             Step::OnlinePopup => self.popup_open = false,
             // Accepted or declined, state 1 clears the pending auto sign-up (career_flow Q6).
-            Step::Poster(_) => self.pending = None,
+            Step::Poster(_) => (self.pending, self.moved_for) = (None, None),
+            Step::Teleport { .. } => {
+                for f in std::mem::take(&mut self.after_move) {
+                    state.runner.queue(f);
+                }
+            }
             // Screen 111 read them while it was up (GetMilestoneUnlockInfo 0x825B2F60).
             Step::Milestones(_) => state.chain.items.clear(),
             Step::Present { .. } if immediate => return self.reply("presentationeventgroupfinished", state),
@@ -330,6 +385,7 @@ impl Core {
     /// A mode change drops a pending auto sign-up (mode exit 0x82D527F0).
     pub fn drop_pending(&mut self) {
         self.pending = None;
+        self.moved_for = None;
         self.signup_fresh = false;
     }
 
@@ -349,6 +405,28 @@ impl Core {
             && !self.chain_active
             && self.open.is_none()
             && self.immediate.is_empty()
+    }
+
+    /// N5 (review 11-08): the post-challenge sequence still has its autosave to come (career_flow Q2 steps 7-10: a
+    /// result's rewards, the reward chain, the deferred groups), which saves what is held by then.
+    #[must_use]
+    pub fn autosave_due(&self) -> bool {
+        self.pending_result || self.chain_active || self.deferred_playing || !self.deferred.is_empty()
+    }
+
+    /// The presentation lock's span on the progression side (the whole-HUD mask's bit 0x40, LockForPresentation 0x827CFBA8):
+    /// a result's rewards are pending or the reward chain is up. The chain's end (0x827CD298 -> 0x827CFC58) and 0x827CF570
+    /// (827CF7F4, once the rewards are done and the front end is idle) release it, before the deferred groups and popup 306.
+    #[must_use]
+    pub fn presenting(&self) -> bool {
+        self.pending_result || self.chain_active
+    }
+
+    /// I11 (review 11-08): a result's fired stategraphs wait for its EndTeleport (`after_move`), outside the runner: a
+    /// save now would keep the actions fired with no graph started.
+    #[must_use]
+    pub fn holds_graphs(&self) -> bool {
+        !self.after_move.is_empty()
     }
 }
 
@@ -467,6 +545,17 @@ mod tests {
         assert_eq!(state.rules.level("paid_row"), Level::Owned);
     }
 
+    /// The presentation lock (bit 0x40) spans a result's rewards and the reward chain (109 / 111 / 112), a Skate 101 or popup
+    /// the result raised waiting inside it; released before the deferred groups and popup 306 (0x827CF570, 827CF7F4).
+    #[test]
+    fn the_presentation_spans_a_results_rewards_and_the_reward_chain() {
+        assert!(!Core::default().presenting());
+        assert!(Core { pending_result: true, ..Core::default() }.presenting(), "the result's rewards (a Skate 101 waits here)");
+        assert!(Core { chain_active: true, ..Core::default() }.presenting(), "the reward chain 109 / 111 / 112");
+        let after = Core { deferred_playing: true, post_finished: true, popup_open: true, ..Core::default() };
+        assert!(!after.presenting(), "the deferred groups and popup 306 come after the release");
+    }
+
     /// Screen 111 reads results+0x8 (GetMilestoneUnlockInfo 0x825B2F60) while it is up: the milestone unlocks stay
     /// until its page closes.
     #[test]
@@ -557,6 +646,47 @@ mod tests {
         assert_eq!(core.next(&Ready::default(), &mut state), None);
     }
 
+    /// 18.10 (review 11-07): a row's EndTeleport (film_univ_05_end_locator_01) goes after the end dialog's Continue and
+    /// before the stategraphs its result fired start.
+    #[test]
+    fn a_finished_row_moves_to_its_end_locator_before_its_graph_runs() {
+        let mut d = CareerData::default();
+        let end = Some("film_univ_05_end_locator_01".to_owned());
+        d.rows.insert("film_univ_05".into(), Row { world: "dist_university".into(), end_teleport: end, end_world: Some("dist_university".into()), ..Row::default() });
+        d.actions.push(Action { name: "film_univ_05_complete".into(), key: 0, auto: true, conditions: vec![(2, "film_univ_05".into(), 0)], stategraph: "g".into() });
+        let mut s = CareerState::new(Arc::new(d));
+        s.rules.actions_active.push("film_univ_05_complete".into());
+        let mut core = Core::default();
+        core.finished("film_univ_05", Outcome::Owned, &mut s);
+        assert!(!s.runner.busy(), "the graph waits for the move");
+        let step = core.next(&Ready::default(), &mut s).expect("the end teleport");
+        assert_eq!(step, Step::Teleport { location: "film_univ_05_end_locator_01".into(), world: "dist_university".into() });
+        core.done(&step, &mut s);
+        assert!(s.runner.busy(), "then its graph");
+    }
+
+    /// Spec 6.2 (review 11-07): an auto sign-up first moves the player to the row's MapStartLocation (else Location),
+    /// then shows its poster; an exempt type (Own The Lot, 0x82D55BF0) goes straight to the poster.
+    #[test]
+    fn an_auto_sign_up_moves_to_the_row_then_shows_its_poster() {
+        let mut d = CareerData::default();
+        d.rows.insert("ftl_univ_03".into(), Row { kind: 23, world: "dist_university".into(), location: "ftl_loc".into(), ..Row::default() });
+        d.rows.insert("otl_univ_03".into(), Row { kind: 0x34, world: "dist_university".into(), location: "otl_loc".into(), ..Row::default() });
+        for l in ["ftl_loc", "otl_loc"] {
+            d.locators.insert(l.into(), crate::skate3_career::data::Locator { map: String::new(), matrix: [[0.; 4]; 4], slots: Vec::new() });
+        }
+        let mut s = CareerState::new(Arc::new(d));
+        let mut core = Core::default();
+        core.set_auto_signup("ftl_univ_03");
+        let step = core.next(&Ready::default(), &mut s).expect("the move");
+        assert_eq!(step, Step::Teleport { location: "ftl_loc".into(), world: "dist_university".into() });
+        core.done(&step, &mut s);
+        assert_eq!(core.next(&Ready::default(), &mut s), Some(Step::Poster("ftl_univ_03".into())), "then the poster");
+        core.done(&Step::Poster("ftl_univ_03".into()), &mut s);
+        core.set_auto_signup("otl_univ_03");
+        assert_eq!(core.next(&Ready::default(), &mut s), Some(Step::Poster("otl_univ_03".into())), "Own The Lot: no move");
+    }
+
     #[test]
     fn a_new_career_signup_autosaves_on_the_next_idle_frame() {
         let d = data();
@@ -568,5 +698,35 @@ mod tests {
         assert!(!state.new_career, "career+0x68 clears before the poster");
         core.done(&Step::Autosave, &mut state);
         assert_eq!(core.next(&Ready::default(), &mut state), Some(Step::Poster("paid_row".into())));
+    }
+
+    /// N6 (review 11-08): one teleport request at a time (player_input refuses a second while one is pending): a teleport
+    /// step waits while a teleport or a world load is pending, the running graph's own too (step 7a's transition gate).
+    #[test]
+    fn a_teleport_waits_for_a_pending_one() {
+        let d = data();
+        let mut state = career(&d);
+        let mut core = Core::default();
+        core.effects(vec![Effect::Teleport { location: "a_locator".into(), world: "dist_university".into() }], &mut state);
+        let pending = Ready { transition_pending: true, ..Ready::default() };
+        assert_eq!(core.next(&pending, &mut state), None, "the pending one lands first");
+        assert_eq!(core.next(&Ready::default(), &mut state), Some(Step::Teleport { location: "a_locator".into(), world: "dist_university".into() }));
+    }
+
+    /// Review 11-08 (declined to judge): the reward chain's end autosaves, so it waits for the progression graphs and a
+    /// transition as step 7a does (a mode edge re-roots the graphs mid-chain): the save never keeps a graph half-run.
+    #[test]
+    fn the_reward_chains_autosave_waits_for_the_graphs() {
+        let d = data();
+        let mut state = career(&d);
+        let mut core = Core { chain_active: true, ..Core::default() };
+        state.runner.queue(crate::skate3_career::rules::Fired { action: "free_row_complete".into(), stategraph: "free_graph".into() });
+        assert_eq!(core.next(&Ready::default(), &mut state), None, "the graph runs first");
+        assert!(core.chain_active, "the chain is still up");
+        for _ in 0..10 {
+            core.pump(&mut state);
+        }
+        assert!(!state.runner.busy());
+        assert_eq!(core.next(&Ready::default(), &mut state), Some(Step::Autosave));
     }
 }

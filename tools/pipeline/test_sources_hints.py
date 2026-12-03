@@ -59,7 +59,7 @@ class Hints(unittest.TestCase):
         with mock.patch.object(sources.os, 'stat', cloud):
             found = self.scan(lambda t: (t/'Skate 2.iso').write_bytes(b'x'))
         self.assertIn('online-only (OneDrive or Dropbox)', found['s2-disc']['detail'])
-        self.assertIn('online-only', found['mod-newsanvan']['detail'])
+        self.assertIn('online-only', found['s2-dlc-maloof']['detail'])  # a missing package, not only a disc
 
 
 if __name__ == '__main__':

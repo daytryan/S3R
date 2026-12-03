@@ -74,21 +74,24 @@ impl Indicators {
         let mut out = Vec::new();
         for objective in &self.shown {
             for item in self.items.get(objective).into_iter().flatten() {
-                let shown = match item.kind {
-                    0 => item.locator.as_ref().and_then(|l| locators.get(l)).map(|l| Shown::Locator {
-                        shape: &item.shape,
-                        style: &item.style,
-                        at: Transform::from_matrix(Mat4::from_cols_array_2d(&l.matrix)),
-                    }),
-                    1 if item.spline.len() > 1 => {
-                        Some(Shown::Ribbon { points: &item.spline, closed: item.flags.iter().any(|f| f & CLOSED != 0) })
-                    }
-                    _ => None,
-                };
-                out.extend(shown.map(|s| (objective.as_str(), s)));
+                out.extend(shown(item, locators).map(|s| (objective.as_str(), s)));
             }
         }
         out
+    }
+}
+
+/// How one item draws: kind 0 at its locator, kind 1 along its spline (two points at least), kind >= 2 nothing; an item
+/// whose locator the data lacks draws nothing, as in the race.
+pub(crate) fn shown<'a>(item: &'a Indicator, locators: &BTreeMap<String, Locator>) -> Option<Shown<'a>> {
+    match item.kind {
+        0 => item.locator.as_ref().and_then(|l| locators.get(l)).map(|l| Shown::Locator {
+            shape: &item.shape,
+            style: &item.style,
+            at: Transform::from_matrix(Mat4::from_cols_array_2d(&l.matrix)),
+        }),
+        1 if item.spline.len() > 1 => Some(Shown::Ribbon { points: &item.spline, closed: item.flags.iter().any(|f| f & CLOSED != 0) }),
+        _ => None,
     }
 }
 
@@ -189,9 +192,9 @@ mod tests {
             })
             .collect();
         assert_eq!(closed, [false, true]);
-        let open = tube(&SQUARE, false);
+        let open = tube(&SQUARE, false, crate::skate2_arrows::Profile::DEFAULT.half);
         assert_eq!((open.count_vertices(), open.indices().map_or(0, Indices::len)), (3 * 8, 3 * 18));
-        let shut = tube(&SQUARE, true);
+        let shut = tube(&SQUARE, true, crate::skate2_arrows::Profile::DEFAULT.half);
         assert_eq!((shut.count_vertices(), shut.indices().map_or(0, Indices::len)), (3 * 10, 3 * 24));
         let p = positions(&shut);
         assert_eq!((p[8], p[9]), (p[0], p[1]), "the loop meets itself");
@@ -224,7 +227,13 @@ mod tests {
         use crate::skate2_arrows::{Arrows, Ribbon};
         let mut world = World::new();
         world.init_resource::<Arrows>();
-        let ribbon = Ribbon { glow: "o.png".into(), darken: "b.png".into(), points: vec![[0., 0., 0.], [1., 0., 0.], [1., 0., 1.]], closed: true };
+        let ribbon = Ribbon {
+            glow: "o.png".into(),
+            darken: "b.png".into(),
+            points: vec![[0., 0., 0.], [1., 0., 0.], [1., 0., 1.]],
+            closed: true,
+            profile: crate::skate2_arrows::Profile::DEFAULT,
+        };
         show_all(&mut world, "sb.json", Vec::new(), vec![ribbon.clone()]);
         let arrows = world.resource::<Arrows>();
         assert_eq!((arrows.ribbons.as_slice(), arrows.more.iter().any(|m| m == "sb.json")), (&[ribbon][..], true));
@@ -283,7 +292,7 @@ mod tests {
         assert_eq!(ribbons.len(), 23);
         assert_eq!(ribbons.iter().filter(|r| r.1).count(), 1, "gate_end_vi_01 closes");
         for (points, closed) in ribbons {
-            assert!(tube(points, closed).indices().is_some_and(|i| i.len() >= 6), "{} points", points.len());
+            assert!(tube(points, closed, crate::skate2_arrows::Profile::DEFAULT.half).indices().is_some_and(|i| i.len() >= 6), "{} points", points.len());
         }
         // tut_sksc_01_0's six left_chevrons at tut_sksc_01_vi_01 .. _06.
         assert_eq!(shown.iter().filter(|(_, s)| matches!(s, Shown::Locator { shape: "left_chevron", .. })).count(), 6);

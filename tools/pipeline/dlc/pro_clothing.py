@@ -451,10 +451,22 @@ for item in items:
 print('catalogued', len(added), 'pro items')
 
 # ---- convert ---------------------------------------------------------------------------------
-# Accessory items keep their authored skin weights (the fit below skips them): reconvert any an earlier run fitted.
+def skin_fit(path):
+    """The GLB's extras.skin_fit (read as fit_clothing.fitted_already reads it), None when unfitted."""
+    with open(path, 'rb') as glb:
+        length = struct.unpack('<12xI', glb.read(16))[0]
+        return json.loads(glb.read(4 + length)[4:]).get('extras', {}).get('skin_fit')
+
+
+# Accessory items keep their authored skin weights (the fit below skips them), and a model an earlier run fitted from
+# other PRO_FIT corrections is fitted again (11-03: Danny Way's Undershirt lost the round-2 weights that hung its sleeves
+# on the hips): reconvert both.
+with np.load(PRO_FIT) as data:
+    pro_meta = {mid: json.loads(str(data[f'{mid}/meta'])) for mid in fit_clothing.models(data)}
 for item in added:
     glb = directory/'library'/f"{item['id']}_v4.glb"
-    if item['slot'] == 'Accessory' and glb.exists() and fit_clothing.fitted_already(glb):
+    fit = skin_fit(glb) if glb.exists() else None
+    if fit is not None and (item['slot'] == 'Accessory' or pro_meta.get(item['id'], fit) != fit):
         glb.unlink()
 library = customisation_library.prepare(dict(assets=str(assets), game_root=str(game), directory=str(directory),
                                              library_index='library-base.json'))

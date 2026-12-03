@@ -3,7 +3,7 @@
 //! (skate2_rider.rs) is the template; research.md 3.2-3.9 hold Skate 1's rules and deltas. skate1_challenge.rs calls
 //! the [`Skate1Ai`] natives by Lua AI id.
 use crate::{
-    physics::{SkaterRuntime, riders::Riders},
+    physics::{SkaterRuntime, riders::{AiGame, Riders}},
     skate1_cast::{FOLDER, M4},
     skate2_rider::{
         AIR_UP, Body, Path, Player, Sample, Step, advance, band, category, is_nollie, lerp3, link, nearest, next_start, place,
@@ -492,14 +492,14 @@ impl Driver1 {
             let a = signed_angle(body.facing, want, AIR_UP);
             let x = a.abs() - 2. * DEG;
             if x > 0. {
-                turn(&mut out, (if a > 0. { -1. } else { 1. }) * (x / (8. * DEG)).min(1.));
+                turn(&mut out, (if a > 0. { -1. } else { 1. }) * (x / (8. * DEG)).min(1.), false);
             }
             self.signals(&mut out, path, e, false, ahead);
             return out;
         }
         // Ground turn (0x82231498).
         let m = (e.abs() / TURN_FULL).min(1.);
-        turn(&mut out, if e > 0. { -m } else { m });
+        turn(&mut out, if e > 0. { -m } else { m }, false);
         // Locomotion.
         let mut vref = Vec3::from_array(lerp3(&path.step, s30)).length() * 60.;
         let p30 = point(path, s30);
@@ -869,7 +869,7 @@ pub(crate) fn drive(
             if std::mem::replace(&mut a.spawned, true) {
                 riders.teleport(&a.key, at);
             } else {
-                riders.spawn(&a.key, at);
+                riders.spawn(&a.key, at, AiGame::Skate1);
             }
         }
         let Some(rider) = riders.get_mut(&a.key).filter(|r| !r.failed()) else { continue };
@@ -1055,6 +1055,7 @@ mod tests {
             h44: 0,
             branches: Vec::new(),
             tricks: Vec::new(),
+            packed: Vec::new(),
         }
     }
     fn paths(list: Vec<Path>) -> Paths {
@@ -1064,11 +1065,30 @@ mod tests {
     /// A trick start on node `node` of path `i`.
     fn put(p: &mut Paths, i: usize, node: usize, trick: i32, kind: i32, yaw: i32) {
         p.paths[i].state[node] = 1;
-        p.paths[i].tricks.push(TrickNode { node, trick });
+        p.paths[i].tricks.push(TrickNode { node, trick, launch: false, pos: [0.; 3], vel: [0.; 3], aux: [0.; 3] });
         p.ext[i].push(Ext { node, trick, kind, yaw });
     }
     fn body(position: Vec3, forward: Vec3, velocity: Vec3) -> Body {
-        Body { position, velocity, forward, facing: forward, up: Vec3::Y, airborne: false, wiping_out: false, trick: None }
+        Body {
+            position,
+            velocity,
+            forward,
+            facing: forward,
+            up: Vec3::Y,
+            airborne: false,
+            wiping_out: false,
+            off_board: false,
+            trick: None,
+            teleport: false,
+            landing: false,
+            bailing: false,
+            reset_in: None,
+            aloft: false,
+            foot_landed: false,
+            skitching: false,
+            hippyjump: false,
+            deck: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [position.x, position.y, position.z, 1.]],
+        }
     }
 
     /// research 3.9 "Start pick": paths starting within 4 m, scored rnd (0..399) + tenths of a degree to node 1, lowest
@@ -1152,7 +1172,7 @@ mod tests {
         (p.state[7], p.state[5]) = (0, 2);
         assert!(!reroll_due(&p, 1, 92), "its end 40 ticks on");
         p.state[5] = 1;
-        p.tricks.push(TrickNode { node: 5, trick: 93 });
+        p.tricks.push(TrickNode { node: 5, trick: 93, launch: false, pos: [0.; 3], vel: [0.; 3], aux: [0.; 3] });
         assert!(reroll_due(&p, 1, 92), "heelflip2 links to heelflip");
         p.state[5] = 0;
         assert!(!reroll_due(&p, 1, 92), "nothing ahead: kept");
@@ -1399,7 +1419,7 @@ mod tests {
         let mut physics = GamePhysics::load_with_map(&root, Some(&map)).unwrap();
         let player = SkaterRuntime::load(&root, &graphs, &physics, "normal").unwrap();
         let mut riders = Riders::default();
-        riders.spawn("Paul_rodriguez#s1ai1", place(&p.paths[0], 0));
+        riders.spawn("Paul_rodriguez#s1ai1", place(&p.paths[0], 0), AiGame::Skate1);
         let (mut d, mut rng, mut furthest) = (Driver1::new(0, Setup::default(), false), Rng::default(), (0, 0));
         for i in 0..40 * 60 {
             advance_all(&mut riders, &mut physics, &player, &graphs, &root, None);
@@ -1442,7 +1462,7 @@ mod tests {
                 Setup::default()
             };
             let key = format!("IP_shingo#s1ai{}", i + 1);
-            riders.spawn(&key, place(&p.paths[i], 0));
+            riders.spawn(&key, place(&p.paths[i], 0), AiGame::Skate1);
             let (mut d, mut rng, mut events) = (Driver1::new(i, setup, false), Rng::default(), Vec::new());
             let mut reached = None;
             for t in 0..15 * 60 {
@@ -1499,7 +1519,7 @@ mod tests {
         let i = p.paths.iter().position(|x| x.name == "he_u2_followleader01_A_6").unwrap();
         let start = Vec3::from_array(p.paths[i].pos[0]);
         let mut riders = Riders::default();
-        riders.spawn("IP_shingo#s1ai1", place(&p.paths[i], 0));
+        riders.spawn("IP_shingo#s1ai1", place(&p.paths[i], 0), AiGame::Skate1);
         let (mut d, mut rng, mut far, mut off) = (Driver1::new(i, Setup::default(), true), Rng::default(), 0f32, 0f32);
         for t in 0..60 * 60 {
             advance_all(&mut riders, &mut physics, &player, &graphs, &root, None);

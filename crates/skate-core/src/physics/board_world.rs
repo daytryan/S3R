@@ -370,6 +370,19 @@ impl BoardWorld {
         retention: ContactRetentionSettings,
         culled: impl Fn(&BoardWorldVolume, u32) -> bool,
     ) -> &[BoardCollision] {
+        self.query_primitives_kept(volumes, query, retention, culled, |_, _, _| true)
+    }
+
+    /// [`Self::query_primitives_culled`], also dropping each contact `keep(volume, triangle, contact)` refuses before
+    /// it reaches the retention buffer. Not native: for callers that must see which triangle made a contact.
+    pub fn query_primitives_kept(
+        &mut self,
+        volumes: &[BoardWorldVolume],
+        query: WorldContactSettings,
+        retention: ContactRetentionSettings,
+        culled: impl Fn(&BoardWorldVolume, u32) -> bool,
+        keep: impl Fn(&BoardWorldVolume, &WorldTriangle, &RetailContactInput) -> bool,
+    ) -> &[BoardCollision] {
         self.contacts.clear();
         self.buffer.count = 0;
         self.buffer.flushed = 0;
@@ -430,6 +443,9 @@ impl BoardWorld {
                         dynamic_friction: material.dynamic_friction,
                         tag: entry.tag,
                     };
+                    if !keep(volume, entry, &contact) {
+                        continue;
+                    }
                     let Some(slot) = self.buffer.allocate(&mut publish) else {
                         self.buffer.flush(&mut publish);
                         return &self.contacts;

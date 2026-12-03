@@ -170,7 +170,7 @@ fn trace(
 // perf 10-18: the Room query is kept between frames, not built every frame (the same entities).
 // SKATE_CAS_QUERY=0: built every frame, as before.
 fn spawn(world: &mut World, rooms: &mut QueryState<Entity, With<Room>>) {
-    let open = world.resource::<Customiser>().open;
+    let open = world.resource::<Customiser>().in_room();
     let online = world.get_resource::<crate::multiplayer::Multiplayer>().is_some_and(|n| n.active());
     let wanted = open || online;
     // Not while a map loads: the loader has the cores.
@@ -351,7 +351,8 @@ pub(crate) fn skate2_shot(node: Node, frame: Frame) -> (&'static str, &'static s
         Node::Hair | Node::FacialHair => ("hat", "slappys"),
         // The idle the gesture rows return to (CAS_GestureStand_Cycle).
         Node::Style => ("standing", "idle"),
-        Node::Tattoo(_) | Node::TattooKind(..) | Node::TattooGrid(..) | Node::TattooAdjust(_) => STANDING,
+        // Custom Models (user 11-04) too: LT / RT turn the model, as Edit Skater turns the skater.
+        Node::Tattoo(_) | Node::TattooKind(..) | Node::TattooGrid(..) | Node::TattooAdjust(_) | Node::Models | Node::Model(_) => STANDING,
         _ => {
             let camera = match frame {
                 Frame::Body => "slappys",
@@ -460,7 +461,7 @@ fn stage(
         (With<MapEntity>, With<Mesh3d>, Without<Room>, Without<MeshMaterial3d<RetailSkyMaterial>>),
     >,
 ) {
-    let show = customiser.open && !room.is_empty();
+    let show = customiser.in_room() && !room.is_empty();
     if show {
         // The camera's root, not PlayerRoot: Rotate Skater turns only the skater.
         if let Some((_, current)) = history.pair() {
@@ -641,5 +642,15 @@ mod tests {
             assert!(cas.cameras.contains_key(camera) && cas.bodies.contains_key(body), "{node:?} {frame:?}: {camera} {body}");
         }
         assert!(cas.cameras.contains_key("slappys") && cas.bodies.contains_key("slappys"), "the default shot");
+    }
+}
+
+#[cfg(test)]
+mod models_room_tests {
+    use super::*;
+    #[test]
+    fn models_pages_use_the_standing_room_shot() {
+        assert_eq!(skate2_shot(Node::Models, Frame::Body), STANDING, "only standing turns");
+        assert_eq!(skate2_shot(Node::Model(0), Frame::Body), STANDING);
     }
 }

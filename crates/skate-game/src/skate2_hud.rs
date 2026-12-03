@@ -17,6 +17,107 @@ use bevy::{prelude::*, window::PrimaryWindow};
 use std::path::{Path, PathBuf};
 
 const LAYER: usize = 35;
+/// The 3D HUD layers' canvases (retail screen table 0x82d6df58): g3dHUD (layer 5: trickdisplay2, and the marker's
+/// hudphonelist, drawn on it by session_marker) and g3dHUDRight (layer 6: hudminimap); hudcentral stays flat on LAYER.
+pub(crate) const LAYER_3D_LEFT: usize = 55;
+const LAYER_3D_RIGHT: usize = 56;
+/// The 3D HUD's tilt and distance (s2.bin constant pool 0x8225da70, loaded once at 0x8234cd50).
+const TILT: f32 = 11.25;
+const DISTANCE_3D: f32 = 624.;
+
+/// Where a flat stage point (X, Y) shows on a 3D HUD layer, in homogeneous 1280x720 stage coordinates (x right, y down):
+/// the landing jolt moves the layer down, then port ui/apt_projection.rs FocusLeftProjection (0x826082b0; the right
+/// layer turns by -angle, 0x82608748) projects it, and clip space maps back to the stage.
+fn screen_from_stage(angle: f32, jolt: f32) -> Mat3 {
+    let (sx, cx) = f32::from_bits(0x4049_0fdb).sin_cos();
+    let (sy, cy) = ((180. - angle) * f32::from_bits(0x3c8e_fa35)).sin_cos();
+    // The view half-turned about X, then about Y: the rotated X and Y axes the inverse APT view leaves.
+    let x_axis = Vec3::new(cy, sx * sy, -cx * sy);
+    let y_axis = Vec3::new(0., cx, sx);
+    let fov = f32::from_bits(0x3f86_0a92) * f32::from_bits(0x3f22_f983);
+    let horizontal = (f64::from(fov) * 1.777777777777778) as f32;
+    let p = Vec2::new((-1. / f64::from(horizontal)) as f32, (1. / f64::from(fov)) as f32);
+    let clip = Mat3::from_cols(
+        Vec3::new(p.x * x_axis.x, p.y * x_axis.y, x_axis.z),
+        Vec3::new(p.x * y_axis.x, p.y * y_axis.y, y_axis.z),
+        Vec3::new(0., 0., DISTANCE_3D),
+    );
+    let to_stage = Mat3::from_cols(Vec3::new(640., 0., 0.), Vec3::new(0., -360., 0.), Vec3::new(640., 360., 1.));
+    let centred = Mat3::from_cols(Vec3::X, Vec3::Y, Vec3::new(-640., -360. + jolt, 1.));
+    to_stage * clip * centred
+}
+
+/// AptIntegration's 3D HUD landing jolt (port ui/apt_jolt.rs; kfJolt* defaults, input_cvar_runtime.rs:7320-7340): an air
+/// that fell kfJoltThreshold or more pushes the 3D layers down to kfJoltDistance at kfJoltSpeed per front-end update,
+/// then eases back by kfJoltRecovery of the gap each update.
+#[derive(Default)]
+struct Jolt {
+    process: bool,
+    down: bool,
+    target: f32,
+    offset: f32,
+    /// Front-end updates owed (60 a second).
+    carry: f32,
+}
+const JOLT_THRESHOLD: f32 = f32::from_bits(0x3f3a_e148);
+const JOLT_DISTANCE: f32 = 50.;
+const JOLT_SPEED: f32 = 9.98;
+const JOLT_RECOVERY: f32 = 0.3258;
+impl Jolt {
+    fn trigger(&mut self) {
+        (self.process, self.down, self.target) = (true, true, JOLT_DISTANCE);
+    }
+    /// One front-end update (Update 0x826014c0).
+    fn update(&mut self) {
+        if !self.process {
+            return;
+        }
+        if self.down {
+            self.offset += JOLT_SPEED;
+            if self.offset >= JOLT_DISTANCE {
+                (self.offset, self.down, self.target) = (JOLT_DISTANCE, false, 0.);
+            }
+        } else {
+            self.offset = (self.target - self.offset).mul_add(JOLT_RECOVERY, self.offset);
+            if self.offset <= 0. {
+                self.offset = 0.;
+            }
+        }
+    }
+    /// Run the updates `dt` seconds owe.
+    fn step(&mut self, dt: f32) {
+        self.carry += dt * 60.;
+        while self.carry >= 1. {
+            self.carry -= 1.;
+            self.update();
+        }
+    }
+}
+
+/// TrickDisplayManager's AirFinished (0x823c88fc..891c): the fall from the air's peak to its landing, once, as the air
+/// ends. `peak` tracks the skater's height while `in_air`. ponytail: the animation root's height stands in for the
+/// port's height_to_peak - total_height_gain.
+fn air_finished(peak: &mut Option<f32>, in_air: bool, y: f32) -> Option<f32> {
+    match (in_air, *peak) {
+        (true, p) => {
+            *peak = Some(p.map_or(y, |p| p.max(y)));
+            None
+        }
+        (false, Some(p)) => {
+            *peak = None;
+            Some(p - y)
+        }
+        (false, None) => None,
+    }
+}
+
+/// The port's AirFinished under Skate 2 physics (protocol 6 `Tricks::landed_fall`; port trick_display.rs 67-68): the
+/// sim's last landing `(tick, fall)` jolts once, when it fell kfJoltThreshold or more. `seen` is the landing's tick
+/// last looked at: render frames outrun the sim's ticks.
+fn port_jolt(seen: &mut Option<u32>, landing: Option<(u32, f32)>) -> bool {
+    let Some((tick, fall)) = landing else { return false };
+    seen.replace(tick) != Some(tick) && fall >= JOLT_THRESHOLD
+}
 /// Skate 2's `fe` one-shots as wavs (skate-data example s2_fe_sounds), shared with the tutorial screens.
 const SFX: &str = "private/skate2-tutorial/screens/sfx";
 /// The session marker's front-end ids (player_audio/frontend.rs) and Skate 2's own `fe` records of the same names,
@@ -124,6 +225,14 @@ pub(crate) struct Skate2Hud {
     root: PathBuf,
     sfx: PathBuf,
     trick: Option<Screen>,
+    /// The 3D HUD layers' canvases (LAYER_3D_LEFT, LAYER_3D_RIGHT); `canvas` draws hudcentral flat.
+    left: Canvas,
+    right: Canvas,
+    jolt: Jolt,
+    /// The skater's highest point in the current air ([`air_finished`]).
+    air_peak: Option<f32>,
+    /// The port's landing last looked at ([`port_jolt`]).
+    port_landing: Option<u32>,
     /// The measurements behind the trick display's big-trick callouts.
     stats: (trick_stats::Sampler, trick_stats::BigTricks),
     district: Option<Screen>,
@@ -131,8 +240,8 @@ pub(crate) struct Skate2Hud {
     minimap_fade: MinimapFade,
     /// The key the screens were loaded for ([`reset_key`]).
     loaded: Option<(u64, bool, bool)>,
-    /// The district last seen; None until the first sighting after a load, so spawning shows no card.
-    district_seen: Option<Option<String>>,
+    /// The last district title seen; None until the first sighting after a load, so spawning shows no card.
+    district_seen: Option<String>,
 }
 impl Skate2Hud {
     /// The Skate 2 trick display is up, so the Skate 3 one stands aside.
@@ -167,21 +276,30 @@ fn setup(
 ) {
     let Ok(output) = cameras.single() else { return };
     let root = config.asset_root.join("private/hud-skate2");
-    let canvas = Canvas::new(&mut commands, &mut images, &mut composites, &window, root.clone(), LAYER, -7);
-    commands.spawn((
-        MaterialNode(canvas.composite.clone()),
-        crate::apt_canvas::CompositeOf(canvas.camera()),
-        UiTargetCamera(output),
-        GlobalZIndex(1),
-        Pickable::IGNORE,
-        Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() },
-    ));
+    let mut canvas = |layer, order| {
+        let canvas = Canvas::new(&mut commands, &mut images, &mut composites, &window, root.clone(), layer, order);
+        commands.spawn((
+            MaterialNode(canvas.composite.clone()),
+            crate::apt_canvas::CompositeOf(canvas.camera()),
+            UiTargetCamera(output),
+            GlobalZIndex(1),
+            Pickable::IGNORE,
+            Node { position_type: PositionType::Absolute, width: percent(100), height: percent(100), ..default() },
+        ));
+        canvas
+    };
+    let (canvas, left, right) = (canvas(LAYER, -7), canvas(LAYER_3D_LEFT, -21), canvas(LAYER_3D_RIGHT, -22));
     let sfx = config.asset_root.join(SFX);
     commands.insert_resource(Skate2Hud {
         canvas,
         root,
         sfx,
         trick: None,
+        left,
+        right,
+        jolt: Jolt::default(),
+        air_peak: None,
+        port_landing: None,
         stats: Default::default(),
         district: None,
         minimap: None,
@@ -198,7 +316,10 @@ fn resize_target(
     mut composites: ResMut<Assets<HudComposite>>,
 ) {
     if let Some(mut hud) = hud {
-        hud.canvas.resize(&window, &mut images, &mut composites);
+        let hud = &mut *hud;
+        for canvas in [&mut hud.canvas, &mut hud.left, &mut hud.right] {
+            canvas.resize(&window, &mut images, &mut composites);
+        }
     }
 }
 
@@ -226,6 +347,7 @@ fn reset(
     }
     hud.loaded = Some(key);
     hud.district_seen = None;
+    (hud.jolt, hud.air_peak, hud.port_landing) = (Jolt::default(), None, None);
     (hud.trick, hud.district, hud.minimap) = (None, None, None);
     hud.stats = Default::default();
     hud.minimap_fade = MinimapFade::default();
@@ -259,6 +381,7 @@ fn advance(
     skater: Res<SkaterRuntime>,
     district: Res<crate::retail_render::District>,
     time: Res<Time>,
+    skate2: Option<Res<crate::skate2_physics::Skate2Physics>>,
 ) {
     let Some(mut hud) = hud else { return };
     let hud = &mut *hud;
@@ -280,19 +403,26 @@ fn advance(
             error!("Skate 2 trick display stopped, back to Skate 3's: {error}");
             hud.trick = None;
         }
+        // Under Skate 2 physics the port's own AirFinished (the engine's air stands still meanwhile); else Skate 3's air.
+        let jolted = match skate2.as_deref().filter(|s| s.drives_local()) {
+            Some(port) => {
+                hud.air_peak = None;
+                port_jolt(&mut hud.port_landing, port.last_landing)
+            }
+            None => {
+                let y = crate::old_minimap::skater_pose(&skater).0.y;
+                air_finished(&mut hud.air_peak, s.in_air(), y).is_some_and(|fall| fall >= JOLT_THRESHOLD)
+            }
+        };
+        if jolted {
+            hud.jolt.trigger();
+        }
     }
     let Some(card) = &mut hud.district else { return };
     let result = (|| -> Result<(), String> {
-        match &hud.district_seen {
-            Some(seen) if *seen == district.0 => {}
-            Some(_) => {
-                if let Some(label) = &district.0 {
-                    let title = card.runtime.bindings.movie.text_assets.localize(label);
-                    card.runtime.show_district(&title)?;
-                }
-                hud.district_seen = Some(district.0.clone());
-            }
-            None => hud.district_seen = Some(district.0.clone()),
+        if let Some(label) = district_card(&mut hud.district_seen, district.0.as_ref()) {
+            let title = card.runtime.bindings.movie.text_assets.localize(&label);
+            card.runtime.show_district(&title)?;
         }
         card.runtime.advance()
     })();
@@ -342,13 +472,16 @@ fn render(
     hud: Option<ResMut<Skate2Hud>>,
     menu: Option<Res<crate::graphics_menu::Menu>>,
     customiser: Option<Res<crate::customiser::Customiser>>,
-    (skater, time, roster, matched, race): (
+    (skater, time, roster, matched, race, marker, window): (
         Res<SkaterRuntime>,
         Res<Time>,
         Option<Res<crate::online_roster::OnlineRoster>>,
         Option<Res<crate::match_core::Match>>,
         Res<Skate2RaceMap>,
+        Option<Res<crate::session_marker::SessionMarker>>,
+        Single<&Window, With<PrimaryWindow>>,
     ),
+    mut composites: ResMut<Assets<HudComposite>>,
     remotes: Query<(&crate::multiplayer::appearance::RemoteCharacter, &GlobalTransform)>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -374,13 +507,15 @@ fn render(
         m.trick_display_hidden && m.phase != crate::match_core::Phase::Idle || matches!(m.phase, crate::match_core::Phase::Intro { .. })
     });
     let match_hidden = matched.is_some_and(match_hides_minimap);
-    let mut draws = Vec::new();
+    // Per canvas: hudcentral flat, trickdisplay2 on the left 3D layer, the minimap on the right one.
+    let (mut draws, mut left, mut right) = (Vec::new(), Vec::new(), Vec::new());
     if !hidden {
         let trick = hud.trick.as_ref().filter(|_| !trick_hidden);
-        for screen in [trick, hud.district.as_ref()].into_iter().flatten() {
-            match screen.draws() {
-                Ok(d) => draws.extend(d),
-                Err(error) => error!("Skate 2 HUD geometry: {error}"),
+        for (screen, out) in [(trick, &mut left), (hud.district.as_ref(), &mut draws)] {
+            match screen.map(Screen::draws) {
+                Some(Ok(d)) => out.extend(d),
+                Some(Err(error)) => error!("Skate 2 HUD geometry: {error}"),
+                None => {}
             }
         }
     }
@@ -395,16 +530,111 @@ fn render(
             minimap.set_markers(waypoint.1.iter().chain(&race.0).cloned().collect());
             let mut map = minimap.draws(&crate::old_minimap::others(roster.as_deref(), remotes.iter()), waypoint.0);
             map.iter_mut().filter(|d| d.texture == "frame").for_each(|d| d.multiply[3] *= alpha);
-            draws.extend(map);
+            right.extend(map);
         }
     }
     hud.canvas.set_active(!draws.is_empty(), &mut cameras);
     hud.canvas.draw(&draws, &mut commands, &mut images, &mut meshes, &mut materials);
+    // The marker's Skate 2 phone draws on the left layer too (session_marker/hud.rs) while the HUD is up.
+    let phone = marker.is_some_and(|m| m.visible) && hud.loaded.is_some_and(|(_, want, _)| want);
+    hud.left.set_active(!left.is_empty() || phone, &mut cameras);
+    hud.left.draw(&left, &mut commands, &mut images, &mut meshes, &mut materials);
+    hud.right.set_active(!right.is_empty(), &mut cameras);
+    hud.right.draw(&right, &mut commands, &mut images, &mut meshes, &mut materials);
+    hud.jolt.step(time.delta_secs());
+    hud.left.set_warp(&mut composites, &window, Some(screen_from_stage(TILT, hud.jolt.offset)));
+    hud.right.set_warp(&mut composites, &window, Some(screen_from_stage(-TILT, hud.jolt.offset)));
+}
+
+/// The title card to show as the camera's painted district reads `now`: none for the first title after a load and
+/// none across unpainted gaps, which keep the last title (guess: ShowDistrictMessage's caller is untraced).
+fn district_card(seen: &mut Option<String>, now: Option<&String>) -> Option<String> {
+    let now = now?;
+    seen.replace(now.clone()).is_some_and(|was| was != *now).then(|| now.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tilt's homography is the port's FocusLeftProjection / focus_right (apt_projection.rs) at the stage corners.
+    #[test]
+    fn the_3d_hud_layers_project_as_the_ports_focus_left_and_right() {
+        use skate2_core::ui::apt_projection::FocusLeftProjection;
+        for (angle, port) in [(TILT, FocusLeftProjection::new(TILT, DISTANCE_3D)), (-TILT, FocusLeftProjection::focus_right(TILT, DISTANCE_3D))] {
+            let h = screen_from_stage(angle, 0.);
+            for corner in [[0., 0.], [1280., 0.], [0., 720.], [1280., 720.], [640., 360.], [200., 500.]] {
+                let c = port.project(corner);
+                let want = Vec2::new(640. + 640. * c[0] / c[3], 360. - 360. * c[1] / c[3]);
+                let got = h * Vec3::new(corner[0], corner[1], 1.);
+                let got = got.truncate() / got.z;
+                assert!((got - want).abs().max_element() < 0.01, "{angle} at {corner:?}: {got} vs {want}");
+            }
+        }
+        // The jolt moves the layer down before the projection.
+        let (still, jolted) = (screen_from_stage(TILT, 0.), screen_from_stage(TILT, 20.));
+        let (a, b) = (jolted * Vec3::new(300., 200., 1.), still * Vec3::new(300., 220., 1.));
+        assert!((a.truncate() / a.z - b.truncate() / b.z).abs().max_element() < 1e-3);
+        // Focus left turns the layer's left edge toward the camera (taller there, the right edge receding); focus
+        // right the other way.
+        let span = |h: Mat3, x: f32| {
+            let (a, b) = (h * Vec3::new(x, 0., 1.), h * Vec3::new(x, 720., 1.));
+            b.y / b.z - a.y / a.z
+        };
+        assert!(span(still, 0.) > 720. && span(still, 1280.) < 720.);
+        let right = screen_from_stage(-TILT, 0.);
+        assert!(span(right, 0.) < 720. && span(right, 1280.) > 720.);
+    }
+
+    /// port ui/apt_jolt.rs's test, at the movie rate: down to 50 in six updates, then easing back.
+    #[test]
+    fn landing_jolt_reaches_its_limit_then_recovers() {
+        let mut jolt = Jolt::default();
+        jolt.trigger();
+        jolt.step(6. / 60. + 1e-4);
+        assert_eq!(jolt.offset, 50.);
+        jolt.step(1. / 60.);
+        assert_eq!(jolt.offset, (-50.0_f32).mul_add(0.3258, 50.));
+        let before = jolt.offset;
+        jolt.trigger();
+        jolt.update();
+        assert_eq!(jolt.offset, (before + 9.98).min(50.));
+        jolt.step(10.);
+        assert!(jolt.offset < 1e-3, "settled");
+        assert!((JOLT_THRESHOLD - 0.73).abs() < 1e-6);
+    }
+
+    #[test]
+    fn an_air_jolts_on_a_fall_of_073_from_its_peak() {
+        let mut peak = None;
+        assert_eq!(air_finished(&mut peak, false, 0.), None, "grounded");
+        for y in [1., 2.5, 2.] {
+            assert_eq!(air_finished(&mut peak, true, y), None);
+        }
+        assert_eq!(air_finished(&mut peak, false, 1.), Some(1.5), "peak 2.5, landed at 1");
+        assert_eq!(air_finished(&mut peak, false, 1.), None, "once");
+    }
+
+    /// Fix 11-05: under Skate 2 physics the port's landing (its AirFinished fall) jolts from kfJoltThreshold up, once
+    /// per landing however many render frames see it.
+    #[test]
+    fn the_ports_landing_jolts_once_from_073() {
+        let mut seen = None;
+        assert!(!port_jolt(&mut seen, None), "no landing yet");
+        assert!(port_jolt(&mut seen, Some((40, 0.73))), "kfJoltThreshold");
+        assert!(!port_jolt(&mut seen, Some((40, 0.73))), "the same landing on the next render frame");
+        assert!(!port_jolt(&mut seen, Some((90, 0.72))), "under the threshold");
+        assert!(port_jolt(&mut seen, Some((150, 2.0))));
+    }
+
+    #[test]
+    fn district_card_shows_on_a_change_but_not_across_an_unpainted_gap() {
+        let (fin, old) = (Some("ID_DISTRICT_FINANCIAL".to_owned()), Some("ID_DISTRICT_OLDTOWN".to_owned()));
+        let mut seen = None;
+        let walk = [None, fin.clone(), fin.clone(), None, fin.clone(), None, old.clone(), fin.clone()];
+        let shown: Vec<_> = walk.iter().map(|d| district_card(&mut seen, d.as_ref())).collect();
+        assert_eq!(shown, [None, None, None, None, None, None, old, fin], "spawn silent; a gap back into the same district silent");
+    }
 
     /// hudminimap's intro/outro envelope on the 60 Hz frames, the same at 144 fps as at 24 fps.
     #[test]

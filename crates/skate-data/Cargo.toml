@@ -12,3 +12,7 @@ skate-audio-formats.workspace = true
 skate-audio-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# The interpreter: the audio tests check the native game side against the original code.
+skate-audio-core = { workspace = true, features = ["interpreter"] }

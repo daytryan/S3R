@@ -45,6 +45,8 @@ pub(crate) struct Line {
     pub creator: bool,
     pub text: String,
     pub born: f32,
+    /// Who sent it: their Steam ID where the session vouches for one, else their actor id (a name can change).
+    pub sender: u64,
 }
 
 #[derive(Resource, Default)]
@@ -115,10 +117,11 @@ impl Chat {
         }
         self.lines.push_back(line);
         // Audit 10-24: the oldest line of whoever holds the most goes, so one fast typist can't push everyone else out.
+        // Audit 11-24 (S-T7): counted by sender, not name (a spammer renamed each line).
         while self.lines.len() > FEED {
-            let held = |name: &str| self.lines.iter().filter(|l| l.name == name).count();
-            let most = self.lines.iter().map(|l| held(&l.name)).max().unwrap_or(0);
-            let oldest = self.lines.iter().position(|l| held(&l.name) == most).unwrap_or(0);
+            let held = |sender: u64| self.lines.iter().filter(|l| l.sender == sender).count();
+            let most = self.lines.iter().map(|l| held(l.sender)).max().unwrap_or(0);
+            let oldest = self.lines.iter().position(|l| held(l.sender) == most).unwrap_or(0);
             self.lines.remove(oldest);
         }
     }
@@ -283,6 +286,7 @@ pub(crate) fn name_of(members: &[skate_net::roster::Member], actor: u64) -> Stri
 }
 fn line(members: &[skate_net::roster::Member], actor: u64, local: bool, text: String, born: f32) -> Line {
     let host = members.iter().any(|m| m.actor == actor && m.host);
+    let steam = members.iter().find(|m| m.actor == actor).map_or(0, |m| m.steam);
     Line {
         name: name_of(members, actor),
         local,
@@ -291,6 +295,7 @@ fn line(members: &[skate_net::roster::Member], actor: u64, local: bool, text: St
         creator: crate::creator::is_creator(actor),
         text,
         born,
+        sender: if steam != 0 { steam } else { actor },
     }
 }
 
@@ -336,8 +341,10 @@ pub(crate) fn trade(chat: &mut Chat, session: &mut skate_net::lobby::Session, me
     }
     waiting.truncate(skate_net::chat::RATE);
     chat.outbox = waiting;
-    // C6: a muted or blocked sender, or one Chat From: Friends leaves out, never reaches the feed.
-    for (actor, text) in session.chat.drain(..).filter(|(actor, _)| crate::player_list::reads(*actor)).collect::<Vec<_>>() {
+    // C6: a muted or blocked sender, or one Chat From: Friends leaves out, never reaches the feed. Audit 11-24 (S-T2):
+    // nor one the roster doesn't list (no valid `@player`: nobody could mute or block them).
+    let listed = |actor: u64| members.iter().any(|m| m.actor == actor);
+    for (actor, text) in session.chat.drain(..).filter(|(actor, _)| listed(*actor) && crate::player_list::reads(*actor)).collect::<Vec<_>>() {
         // Online safety 10-26 (review 10-24 R3): by the Steam ID Steam vouches for, where there is one. A rejoin is a
         // new actor, and each brought a fresh budget into the shared glyph cache (text_fallback, never cleared).
         let sender = members.iter().find(|m| m.actor == actor).map_or(0, |m| m.steam);
@@ -449,14 +456,39 @@ mod tests {
     /// drops the oldest line of whoever holds the most; with one sender that is still the oldest.
     #[test]
     fn one_fast_typist_cannot_push_everyone_else_out_of_the_feed() {
-        let said = |name: &str, text: &str| Line { name: name.into(), text: text.into(), ..default() };
+        let said = |name: &str, sender, text: &str| Line { name: name.into(), sender, text: text.into(), ..default() };
         let mut chat = Chat::default();
-        chat.push(said("Bob", "hi"));
-        chat.push(said("Cat", "yo"));
+        chat.push(said("Bob", 1, "hi"));
+        chat.push(said("Cat", 2, "yo"));
         for n in 0..10 {
-            chat.push(said("Spam", &n.to_string()));
+            chat.push(said("Spam", 3, &n.to_string()));
         }
         assert_eq!(chat.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["hi", "yo", "6", "7", "8", "9"]);
+    }
+    /// Audit 11-24 (S-T7): the feed counted lines per name, so a spammer who changed name each line pushed everyone
+    /// else's out. It counts per sender.
+    #[test]
+    fn a_spammer_changing_name_cannot_push_everyone_else_out_of_the_feed() {
+        let said = |name: &str, sender, text: &str| Line { name: name.into(), sender, text: text.into(), ..default() };
+        let mut chat = Chat::default();
+        chat.push(said("Bob", 1, "hi"));
+        chat.push(said("Cat", 2, "yo"));
+        for n in 0..10 {
+            chat.push(said(&format!("Spam{n}"), 9, &n.to_string()));
+        }
+        assert_eq!(chat.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["hi", "yo", "6", "7", "8", "9"]);
+    }
+    /// Audit 11-24 (S-T2): a sender with no valid `@player` is in no list, so its chat showed as "Skater" and it could be
+    /// neither muted nor blocked. Only a listed member's chat shows.
+    #[test]
+    fn chat_from_a_sender_the_roster_does_not_list_is_not_shown() {
+        use skate_net::lobby::{Info, Session};
+        let mut session = Session::new(7, Info { id: 20, map: 1, rig: 2, physics: 3, appearance: 4 }, Some(1));
+        let members = vec![skate_net::roster::Member { actor: 30, name: "Ann".into(), steam: 0, host: true }];
+        session.chat.extend([(99, "unlisted".to_owned()), (30, "listed".to_owned())]);
+        let mut chat = Chat { live: true, ..default() };
+        trade(&mut chat, &mut session, &members, 1_000, 1.);
+        assert_eq!(chat.lines.iter().map(|l| (l.name.as_str(), l.text.as_str())).collect::<Vec<_>>(), [("Ann", "listed")]);
     }
 
     #[test]
@@ -502,7 +534,7 @@ mod tests {
             let members = roster::members(&host);
             trade(&mut at_host, &mut host, &members, now, 2.);
         }
-        let line = |local, born| Line { name: "Guest Name".into(), local, text: "gg".into(), born, ..default() };
+        let line = |local, born| Line { name: "Guest Name".into(), local, text: "gg".into(), born, sender: 20, ..default() };
         assert_eq!(at_host.lines, [line(false, 2.)]);
         assert_eq!(at_guest.lines, [line(true, 1.)], "ours shows at once, under our name");
         // User 10-25: a slur is masked before it leaves, so even a receiver without the filter never gets it (ROT13
@@ -653,12 +685,13 @@ mod tests {
             skate_net::roster::Member { actor: 2, name: "ann".into(), steam: 6, host: false },
         ];
         let mut shield = Shield::default();
-        shield.judge(&members, 99, &[skate_net::presence::Friend { id: 5, name: "Ann".into(), online: true, connect: None }]);
+        let verified = |actor: u64| Some(if actor == 1 { 5 } else { 6 });
+        shield.judge(&members, 99, &[skate_net::presence::Friend { id: 5, name: "Ann".into(), online: true, connect: None }], verified);
         assert!(shield.reads(1, true, true) && shield.reads(2, true, false));
         assert!(!shield.reads(2, true, true) && !shield.reads(1, false, false), "Chat From: Friends; Text Chat off");
         let person = crate::player_list::Person { name: "ann".into(), steam: 6, actor: Some(2), host: false, friend: false, online: true, connect: None, about: Vec::new() };
         shield.pick(crate::player_list::PlayerAction::Mute, &person);
-        shield.judge(&members, 99, &[]);
+        shield.judge(&members, 99, &[], verified);
         assert!(!shield.reads(2, true, false), "muted");
         assert_eq!((name_of(&members, 1), name_of(&members, 2)), ("Ann".into(), "ann #2".into()), "a copied name is numbered");
     }

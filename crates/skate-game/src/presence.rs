@@ -51,6 +51,9 @@ pub(crate) struct Presence {
     exe: Option<PathBuf>,
     /// A sign-in attempt or an open Friends' Skaters list wants Steam until then.
     held_until: Option<Instant>,
+    /// Audit 11-24 (O-2): the helper counts us among the players online (we last ordered it, it took it); a fresh
+    /// helper does not.
+    counting: bool,
 }
 
 struct Helper {
@@ -151,6 +154,7 @@ impl Presence {
             skater_reports: vec![],
             exe: None,
             held_until: None,
+            counting: false,
         }
     }
 
@@ -227,6 +231,14 @@ impl Presence {
         (self.connect, self.error) = (None, None);
         self.join_requests.clear();
         self.skater_reports.clear();
+    }
+
+    /// Audit 11-24 (O-2): counted online only while signed in to Online (not for a sign-in attempt or the friends list):
+    /// ordered on each change, and again to a fresh helper.
+    fn count(&mut self, signed_in: bool) {
+        if self.counting != signed_in && self.order(Order::Count(signed_in)) {
+            self.counting = signed_in;
+        }
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -340,6 +352,9 @@ impl Presence {
                     self.me = Some((id, name));
                     self.available = true;
                     self.error = None;
+                    if fresh {
+                        self.counting = false;
+                    }
                     // A restarted helper lost the rich presence; restore it.
                     if let (true, Some(c)) = (fresh, self.connect.clone()) {
                         self.order(Order::SetConnect(Some(c)));
@@ -388,7 +403,9 @@ fn demand(
     net: Option<Res<crate::multiplayer::Multiplayer>>,
 ) {
     let steam = net.is_some_and(|n| n.is_steam() || (n.engaged() && !n.active()));
-    presence.want(steam || ui.is_some_and(|u| u.signed_in));
+    let signed_in = ui.is_some_and(|u| u.signed_in);
+    presence.want(steam || signed_in);
+    presence.count(signed_in);
 }
 
 pub(crate) struct PresencePlugin;
@@ -451,6 +468,45 @@ mod tests {
         app.update();
         assert!(!app.world().resource::<Presence>().running(), "the hold ran out");
         let _ = std::fs::remove_dir_all(dir);
+    }
+    /// Audit 11-24 (O-2): the helper also runs for a failed sign-in or Import Skater's friends list, and it counted the
+    /// player online from its start. The game orders the count when the player signs in to Online, and ends it on
+    /// sign-out while the helper stays (held, or a Steam session).
+    #[test]
+    fn the_player_is_counted_online_only_while_signed_in() {
+        let fake = UdpSocket::bind("127.0.0.1:0").unwrap();
+        fake.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let mut presence = Presence::offline();
+        presence.helper = Some(Helper {
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            exe: PathBuf::new(),
+            cookie: "c".into(),
+            child: None,
+            spawned: Instant::now(),
+            peer: Some(fake.local_addr().unwrap()),
+            last_ping: Instant::now(),
+            buffer: vec![0; 64],
+        });
+        presence.available = true;
+        presence.hold();
+        let mut app = App::new();
+        app.insert_resource(presence).insert_resource(crate::online_menu::OnlineUi::default()).add_systems(Update, demand);
+        let orders = || {
+            let (mut out, mut buffer) = (vec![], [0u8; 512]);
+            while let Ok((n, _)) = fake.recv_from(&mut buffer) {
+                out.push(String::from_utf8_lossy(&buffer[..n]).into_owned());
+            }
+            out
+        };
+        app.update();
+        assert!(orders().iter().all(|o| !o.contains("Count")), "not signed in: not counted");
+        app.world_mut().resource_mut::<crate::online_menu::OnlineUi>().signed_in = true;
+        app.update();
+        assert!(orders().contains(&r#"CMD c {"Count":true}"#.to_string()), "signed in: counted");
+        app.world_mut().resource_mut::<crate::online_menu::OnlineUi>().signed_in = false;
+        app.update();
+        assert!(app.world().resource::<Presence>().running(), "held: the helper stays");
+        assert!(orders().contains(&r#"CMD c {"Count":false}"#.to_string()), "signed out: no longer counted");
     }
     #[test]
     fn no_helper_means_unavailable_and_orders_refused() {

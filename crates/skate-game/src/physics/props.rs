@@ -97,6 +97,13 @@ struct Instance {
     /// Slappy's gate, 929, the RWCM surface the map's own triangles carry); else the class's.
     #[serde(default)]
     surface: Option<u32>,
+    /// Its template's livingworld_dynamicobject_characteristics row (dynamic_props.py: the EB000D tInstance's +120
+    /// vault key); older reports have none.
+    #[serde(default)]
+    characteristics: Option<String>,
+    /// Skate 3 reports (dynamic_props.py, the locator's +64): its world bounds, min and max.
+    #[serde(default)]
+    bounds: Option<[[f32; 3]; 2]>,
 }
 
 fn grabbable() -> bool {
@@ -253,6 +260,49 @@ fn characteristics(name: &str) -> u64 {
         parts.pop();
     }
     skate_data::audio::world::hash64(&parts.join("_"))
+}
+
+/// A DMO's Mass: its template's characteristics row's (the class layout's +0x130, which the AI's DMO filter reads as
+/// [X+0xD0]+0x130, TU3 0x82464448), inherited like any vault field.
+fn mass(vault: Option<&skate_data::collections::Collections>, row: Option<&str>) -> Option<f32> {
+    vault?.float("livingworld_dynamicobject_characteristics", &format!("Hash_{}", row?), "Mass").ok()
+}
+
+/// A DMO's characteristics row: its template's (the report's `characteristics`, the EB000D tInstance's +120 key),
+/// else, for a report without it (Skate 2's packages, older exports), the name rule ([`characteristics`]).
+fn row_of(instance: &Instance) -> u64 {
+    instance
+        .characteristics
+        .as_deref()
+        .and_then(|row| u64::from_str_radix(row, 16).ok())
+        .unwrap_or_else(|| characteristics(&instance.name))
+}
+
+/// A DMO the render package draws that physics does not simulate (props off, or off the solid allowlist), as a Skate 3
+/// leader's avoider weighs it: its template's Mass, its authored At, the report's world bounds.
+#[derive(Clone, Copy, Debug)]
+struct Drawn {
+    mass: f32,
+    ahead: Vec3,
+    bounds: (Vec3, Vec3),
+}
+
+/// The report's DMOs that no live prop simulates (`live`: report instance -> prop) and that have a Mass and bounds.
+fn drawn(report: &Report, live: &[Option<usize>], vault: Option<&skate_data::collections::Collections>) -> Vec<Drawn> {
+    report
+        .instances
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| live.get(*i).copied().flatten().is_none())
+        .filter_map(|(_, instance)| {
+            let [lo, hi] = instance.bounds?;
+            Some(Drawn {
+                mass: mass(vault, instance.characteristics.as_deref())?,
+                ahead: Vec3::from_slice(&instance.matrix[2][..3]),
+                bounds: (Vec3::from_array(lo), Vec3::from_array(hi)),
+            })
+        })
+        .collect()
 }
 
 fn report(asset_root: &Path, map: &str) -> Option<Report> {
@@ -592,6 +642,8 @@ struct Prop {
     grab: bool,
     /// Its `livingworld_dynamicobject_characteristics` row ([`characteristics`]), which picks its drag sound.
     row: u64,
+    /// Its template's row's Mass ([`mass`]): a Skate 3 leader's avoider weighs DMOs by it.
+    mass: Option<f32>,
 }
 
 pub(crate) struct Props {
@@ -609,6 +661,8 @@ pub(crate) struct Props {
     /// DynamicHull defaults (dmos.json `hulls`) and each hull's state (`set_hulls`; None = no career, no hull).
     hull_defaults: BTreeMap<String, String>,
     hull_states: Option<BTreeMap<String, String>>,
+    /// The district's DMOs drawn but not simulated ([`Props::set_drawn`]).
+    drawn: Vec<Drawn>,
 }
 
 /// Each load starts a distinct revision range, so a reload re-presents.
@@ -627,7 +681,16 @@ impl Props {
             heard: None,
             hull_defaults: BTreeMap::new(),
             hull_states: None,
+            drawn: Vec::new(),
         }
+    }
+
+    /// Every DMO of `map`'s props report that no live prop simulates (P10r, lead 11-08 "feed drawn": props on or off,
+    /// a Skate 3 leader steers round what the player sees).
+    pub(super) fn set_drawn(&mut self, asset_root: &Path, map: &str) {
+        let Some(report) = report(asset_root, map) else { return };
+        let vault = skate_data::collections::Collections::shared(asset_root).ok();
+        self.drawn = drawn(&report, &self.by_instance, vault.as_deref());
     }
 
     /// Append every movable prop of `map` to `world` (one query mesh each) and
@@ -700,6 +763,7 @@ impl Props {
             }
         }
         props.by_instance = vec![None; report.instances.len()];
+        let vault = skate_data::collections::Collections::shared(asset_root).ok();
         for (index, (instance, tris)) in report.instances.iter().zip(&triangles).enumerate() {
             // Drawn props only: physics never adds one the render split cannot show.
             let Some((pose, half, local, tag)) = shape(instance, tris).filter(|_| !tris.is_empty()) else {
@@ -742,7 +806,8 @@ impl Props {
                 features,
                 tag,
                 grab: instance.grab,
-                row: characteristics(&instance.name),
+                row: row_of(instance),
+                mass: mass(vault.as_deref(), instance.characteristics.as_deref()),
             });
         }
         // Everything fallible runs before the world is taken apart.
@@ -875,6 +940,30 @@ impl Props {
     }
 
     /// Active tutorial DMOs: (instance id, retail origin), for the lesson's testers.
+    /// The DMOs a Skate 3 leader at `ai` weighs (skate3_avoider::Obstacle::dmo, 0x82464448): each active prop at its
+    /// live pose (its velocity the mover's while held), then each drawn one at the report's world bounds, still,
+    /// facing its authored At. INFERRED: a DMO's width and length (the vcalls behind param +0x94 / +0x98) as its hull's
+    /// or its bounds' extent.
+    pub(crate) fn avoidable(&self, ai: Vec3) -> Vec<crate::skate3_avoider::Obstacle> {
+        use crate::skate3_avoider::Obstacle;
+        self.props
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.active)
+            .filter_map(|(i, p)| {
+                let r = p.pose.rotation;
+                let v = self.held.filter(|h| h.prop == i).map_or(Vec3::ZERO, |h| h.velocity);
+                let rows = [r.x_axis, r.y_axis, r.z_axis, p.pose.centre];
+                Obstacle::dmo(ai, p.mass?, v, rows, (-p.half, p.half), [p.half.x * 2., p.half.z * 2.])
+            })
+            .chain(self.drawn.iter().filter_map(|d| {
+                let size = d.bounds.1 - d.bounds.0;
+                let rows = [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ZERO];
+                Obstacle::dmo(ai, d.mass, Vec3::ZERO, rows, d.bounds, [size.x, size.z]).map(|o| Obstacle { ahead: d.ahead, ..o })
+            }))
+            .collect()
+    }
+
     pub(crate) fn dmos(&self) -> impl Iterator<Item = (u64, Vec3)> + '_ {
         self.props
             .iter()
@@ -1551,7 +1640,124 @@ mod tests {
             tag: METAL,
             grab: true,
             row: 0,
+            mass: None,
         }
+    }
+
+    /// A straight recording along +Z: `n` nodes 1 m apart (6 m/s, 10 ticks), corridor 1 m each side.
+    fn line(n: usize) -> crate::skate2_rider::Path {
+        crate::skate2_rider::Path {
+            name: "a".into(),
+            pos: (0..n).map(|i| [0., 0., i as f32]).collect(),
+            step: vec![[0., 0., 0.1]; n],
+            ticks: (0..n).map(|i| if i == 0 { 0 } else { 10 }).collect(),
+            state: vec![0; n],
+            board: vec![[0., 0., 0., 1.]; n],
+            skater: vec![[0., 0., 0., 1.]; n],
+            widths: vec![[50, 50]; n],
+            flags: vec![0; n],
+            h44: 7,
+            branches: Vec::new(),
+            tricks: Vec::new(),
+            packed: Vec::new(),
+        }
+    }
+
+    fn vault() -> skate_data::collections::Collections {
+        serde_json::from_str(
+            r#"{"version": 1, "collections": [
+                {"class": "livingworld_dynamicobject_characteristics", "key": "Hash_0123456789ABCDEF", "parent": "",
+                 "source": "", "sha256": "", "fields": {"Mass": {"type": "EA::Reflection::Float", "data": "42C80000"}}},
+                {"class": "livingworld_dynamicobject_characteristics", "key": "Hash_FEDCBA9876543210", "parent": "",
+                 "source": "", "sha256": "", "fields": {"Mass": {"type": "EA::Reflection::Float", "data": "3F800000"}}}]}"#,
+        )
+        .unwrap()
+    }
+
+    /// P10r-STATIC (lead 11-08 "feed drawn"): a heavy DMO the package only draws (props off) beside his line is fed at
+    /// the report's bounds, and the leader steers into the free side (state 3); a light one (Mass 1) is not fed.
+    #[test]
+    fn a_heavy_drawn_only_dmo_on_his_line_is_fed_and_he_steers() {
+        let report: Report = serde_json::from_str(
+            r#"{"instances": [
+                {"instance_id": "A", "template_id": "T", "name": "x", "characteristics": "0123456789ABCDEF",
+                 "matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0.6, 0, 4, 1]], "bounds": [[0.3, 0, 3.6], [0.9, 1.8, 4.4]]},
+                {"instance_id": "B", "template_id": "U", "name": "y", "characteristics": "FEDCBA9876543210",
+                 "matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 8, 1]], "bounds": [[-0.2, 0, 7.8], [0.2, 0.8, 8.2]]}]}"#,
+        )
+        .unwrap();
+        let mut props = Props::empty(material());
+        props.drawn = drawn(&report, &props.by_instance, Some(&vault()));
+        let seen = props.avoidable(Vec3::ZERO);
+        assert_eq!(seen.len(), 1, "the heavy one only: {seen:?}");
+        let ai = crate::skate3_avoider::Ai {
+            pos: Vec3::ZERO,
+            vel: Vec3::Z * 6.,
+            forward: Vec3::Z,
+            up: Vec3::Y,
+            node: 0,
+            lateral: 0.,
+            timed: true,
+            recorded: 6.,
+            pop_ahead: false,
+            held: false,
+        };
+        let mut avoider = crate::skate3_avoider::Avoider::default();
+        avoider.frame(&line(40), &ai, &seen, false);
+        assert_eq!(avoider.state, 3, "he steers round it");
+    }
+
+    /// P10r-STATIC: a prop physics simulates is fed once, where it is now: moved off its authored spot, the report
+    /// does not feed it there too.
+    #[test]
+    fn a_live_prop_moved_off_its_authored_spot_is_fed_where_it_is_now() {
+        let report: Report = serde_json::from_str(
+            r#"{"instances": [{"instance_id": "A", "template_id": "T", "name": "x", "characteristics": "0123456789ABCDEF",
+                "matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0.5, 4, 1]], "bounds": [[-0.5, 0, 3.5], [0.5, 1, 4.5]]}]}"#,
+        )
+        .unwrap();
+        let mut props = Props::empty(material());
+        let mut prop = box_prop(Vec3::splat(0.5), Vec3::new(3., 0.5, 6.));
+        prop.mass = Some(100.);
+        props.props.push(prop);
+        props.by_instance = vec![Some(0)];
+        props.drawn = drawn(&report, &props.by_instance, Some(&vault()));
+        let seen = props.avoidable(Vec3::ZERO);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].pos.distance(Vec3::new(3., 0.5, 6.)) < 1e-4, "{:?}", seen[0].pos);
+    }
+
+    /// PROPS-AUDIO: a DMO's audio row is its template's (the report's characteristics key): University's closed
+    /// dumpster (template 2C701707000600CF) is dumpster_wheeled, which the name rule (ag_dmo_un_dumpsterclosed) misses.
+    #[test]
+    fn a_dmos_audio_row_is_its_templates_row() {
+        let instance: Instance = serde_json::from_str(
+            r#"{"instance_id": "A", "template_id": "2C701707000600CF", "name": "ag_DMO_UN_DumpsterClosed_1000",
+                "characteristics": "CBA19C62CD291FEA", "matrix": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]}"#,
+        )
+        .unwrap();
+        assert_eq!(row_of(&instance), skate_data::audio::world::hash64("dumpster_wheeled"));
+        assert_eq!(skate_data::audio::world::hash64("dumpster_wheeled"), 0xCBA1_9C62_CD29_1FEA);
+    }
+
+    /// P10r: a prop's Mass is its template row's, inherited from the row's parent like any vault field.
+    #[test]
+    fn a_props_mass_is_its_characteristics_rows() {
+        let vault: skate_data::collections::Collections = serde_json::from_str(
+            r#"{"version": 1, "collections": [
+                {"class": "livingworld_dynamicobject_characteristics", "key": "default", "parent": "", "source": "",
+                 "sha256": "", "fields": {"Mass": {"type": "EA::Reflection::Float", "data": "42C80000"}}},
+                {"class": "livingworld_dynamicobject_characteristics", "key": "Hash_0123456789ABCDEF",
+                 "parent": "default", "source": "", "sha256": "", "fields": {}},
+                {"class": "livingworld_dynamicobject_characteristics", "key": "Hash_FEDCBA9876543210",
+                 "parent": "default", "source": "", "sha256": "",
+                 "fields": {"Hash_E5778CDD4576D890": {"type": "EA::Reflection::Float", "data": "3F800000"}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(mass(Some(&vault), Some("0123456789ABCDEF")), Some(100.), "the parent's");
+        assert_eq!(mass(Some(&vault), Some("FEDCBA9876543210")), Some(1.), "its own, by the field's hash");
+        assert_eq!(mass(Some(&vault), None), None, "an older report");
+        assert_eq!(mass(Some(&vault), Some("1111111111111111")), None, "no such row");
     }
 
     /// 82761100 / 82DA6F58 over a prop: its bounds sit on its matrix origin (here its base), so a probe that went

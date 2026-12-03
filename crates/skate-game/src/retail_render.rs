@@ -365,7 +365,11 @@ pub(crate) struct RetailKey {
     alpha_test: bool,
     /// perf 11-01: the shader path retail_world.wgsl takes, game * 8 + family group ([`shader_path`]); 0: all paths.
     path: u8,
+    /// An overlay drawn nearer the camera (flag [`ZBIAS`]).
+    zbias: bool,
 }
+/// The material flag (mode.y) of an overlay drawn with a depth bias; the shaders never read it.
+const ZBIAS: u32 = 1 << 18;
 impl From<&RetailWorldMaterial> for RetailKey {
     fn from(m: &RetailWorldMaterial) -> Self {
         Self {
@@ -373,6 +377,7 @@ impl From<&RetailWorldMaterial> for RetailKey {
             // Alpha is at least 0, so a negative cutoff (opaque: -1) never discards.
             alpha_test: m.params.mode.z >= 0.,
             path: if crate::config::perf_on("SKATE_RETAIL_SPECIALIZE") { shader_path(m.params.mode) } else { 0 },
+            zbias: m.params.mode.y as u32 & ZBIAS != 0,
         }
     }
 }
@@ -400,6 +405,14 @@ fn specialize_retail(
     key: RetailKey,
 ) {
     descriptor.primitive.cull_mode = cull_mode(key.two_sided);
+    // Skate 1's decal.vsh moves the overlay 1e-4 of its depth nearer. Depth32Float's bias unit is 2^(exponent - 23):
+    // 4096 is 2.4e-4 to 4.9e-4 of the depth (about 1 mm at 3 m, 2 cm at 50 m), nearer under reverse Z; the slope term
+    // holds at grazing angles.
+    if key.zbias
+        && let Some(depth) = descriptor.depth_stencil.as_mut()
+    {
+        depth.bias = bevy::render::render_resource::DepthBiasState { constant: 4096, slope_scale: 1., clamp: 0. };
+    }
     if let Some(fragment) = descriptor.fragment.as_mut().filter(|_| !key.alpha_test) {
         fragment.shader_defs.push("RETAIL_NO_ALPHA_TEST".into());
     }
@@ -598,6 +611,15 @@ impl Definition {
             {
                 1
             }
+            // Skate 1 transparentlightmap and kin from the disc (convert_s1.py names the lightmap channel): the PBR
+            // fallback (0) would read the layer page as colour. 7 draws in the Skate 1 branch, which takes alpha from the
+            // diffuse for 7+; 7's early discard runs only for an alpha-tested material. The mod's pre-coloured pages
+            // ("tex_0x", no channel) keep the fallback.
+            "environment.transparent"
+                if family == 0 && *S1_LIGHTING && lightmap_channel(&parameters).is_some() =>
+            {
+                7
+            }
             // baseterrain / decalterrain (GRADING_AUDIT_S2.md §7) once the converter binds their slope maps; maps
             // converted before keep the fallback. decalterrain reads i_specular for both, so it has no specular2.
             "terrain.default"
@@ -704,6 +726,9 @@ impl Definition {
         let zbias_decal = skate2 && self.shader == "decal.default";
         let zbias_glow = skate2 && self.shader == "incandescent.backlitzbias";
         let s2_alpha_test = clear || zbias_decal || zbias_glow;
+        // Overlays lying on what they cover draw nearer the camera ([`specialize_retail`]): those two, and the Skate 1
+        // decal.vsh / decalincandescent.vsh ones s1_materials.py marks.
+        let zbias = zbias_decal || zbias_glow || self.parameters.contains_key("zbias");
         // Skate 1 lighting (retail_world.wgsl bit 16384; GRADING_AUDIT_S1.md part 5).
         let skate1 = !skate2 && skate1_lighting(&self.parameters);
         let flags = u32::from(normal.is_some())
@@ -724,7 +749,10 @@ impl Definition {
             | (u32::from(zbias_decal) << 12)
             | (u32::from(zbias_glow) << 13)
             | (u32::from(skate1) << 14)
-            | (u32::from(terrain) << 15);
+            | (u32::from(terrain) << 15)
+            // Skate 1 disc pages: channel + 1 (retail_world.wgsl s1_lut); 0 for the mod's pre-coloured pages.
+            | (lightmap_channel(&self.parameters).filter(|_| skate1).map_or(0, |c| c + 1) << 16)
+            | (u32::from(zbias) * ZBIAS);
         // scene.hlsl's retail world ALPHAREF is 30, not the portable 0.5.
         let cutoff = 30. / 255.;
         let debug_foliage = matches!(self.family, 9 | 10)
@@ -899,13 +927,21 @@ fn skate2_lighting(parameters: &BTreeMap<String, Vec<String>>) -> bool {
 static S1_LIGHTING: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| s2_lighting_switch(std::env::var_os("SKATE_S1_LIGHTING").as_deref()));
 
-/// Skate 1 package evidence: its converted lightmaps are "tex_0x…" (Skate 3 "lightpage_", Skate 2 "layerpage_").
+/// Skate 1 package evidence: the Skate1Map mod's pre-coloured lightmaps are "tex_0x…" (Skate 3 "lightpage_", Skate 2
+/// "layerpage_" with chromaticity); a map converted from the Skate 1 disc names each material's lightmap channel.
 fn skate1_lighting(parameters: &BTreeMap<String, Vec<String>>) -> bool {
     *S1_LIGHTING
-        && parameters
+        && (parameters
             .get("lightmap")
             .and_then(|v| v.first())
             .is_some_and(|l| l.starts_with("tex_0x"))
+            || lightmap_channel(parameters).is_some())
+}
+
+/// The Skate 1 disc's monoLightmap_Dot as convert_s1.py writes it: which of the layer page's R, G, B (0-2) is this
+/// material's greyscale lightmap.
+fn lightmap_channel(parameters: &BTreeMap<String, Vec<String>>) -> Option<u32> {
+    parameters.get("lightmap_channel")?.first()?.parse::<u32>().ok().filter(|c| *c < 3)
 }
 
 #[cfg(test)]
@@ -1183,6 +1219,67 @@ mod skate2_lighting_tests {
         for (params, s2) in [(&[S2[0], S2[1]][..], 1024), (&[("lightmap", "lightpage_0x1")][..], 0), (&[S2[0]][..], 0), (&[][..], 0)] {
             assert_eq!(build("environment.decal", 3, params).1.mode.y as u32 & (1024 | 16384), s2);
         }
+    }
+    #[test]
+    fn skate1_disc_transparent_materials_draw_in_the_skate1_branch() {
+        // environment.transparent is family 0, the PBR fallback, which reads the lightmap as colour: a disc page holds
+        // three greyscale lightmaps. With a channel it draws as 7, blended (no alpha cutoff); the mod's pre-coloured
+        // pages, Skate 3's and Skate 2's keep their own.
+        let page = ("lightmap", "layerpage_[0x0000000c03e38704]_HighLOD_0001");
+        let (f, p) = build("environment.transparent", 0, &[page, ("lightmap_channel", "2")]);
+        assert_eq!((f, p.mode.x, p.mode.y as u32 & (16384 | 3 << 16), p.mode.z), (7, 7., 16384 | 3 << 16, -1.));
+        assert_eq!(build("environment.transparent", 0, &[page]).0, 0);
+        assert_eq!(build("environment.transparent", 0, &[("lightmap", "tex_0x33c23eae66843942")]).0, 0);
+        assert_eq!(build("environment.transparent", 0, &[("lightmap", "lightpage_0x1")]).0, 0);
+        assert_eq!(build("environment.transparent", 0, &[S2[0], S2[1]]).0, 1);
+    }
+    #[test]
+    fn skate1_disc_materials_light_by_their_lightmap_channel() {
+        // convert_s1.py: a map from the Skate 1 disc keeps raw layer pages and names each material's channel; the
+        // shader reads flags >> 16 (channel + 1) and applies the colour ramp. The mod's pre-coloured "tex_0x" pages: 0.
+        let page = ("lightmap", "layerpage_[0x0000000c03e38704][0x0000009403e38705]_HighLOD_0001");
+        let flags = |params: &[(&str, &str)]| build("environment.decal", 3, params).1.mode.y as u32;
+        for (channel, bits) in [("0", 1), ("1", 2), ("2", 3)] {
+            assert_eq!(flags(&[page, ("lightmap_channel", channel)]) & (1024 | 16384 | 3 << 16), 16384 | bits << 16, "{channel}");
+        }
+        assert_eq!(flags(&[("lightmap", "tex_0x33c23eae66843942")]) & (16384 | 3 << 16), 16384);
+        // Skate 2 (chromaticity) wins; no channel, or one Skate 1 never writes, is not Skate 1 evidence.
+        assert_eq!(flags(&[S2[0], S2[1], ("lightmap_channel", "1")]) & (1024 | 16384 | 3 << 16), 1024);
+        for params in [&[page][..], &[page, ("lightmap_channel", "3")], &[page, ("lightmap_channel", "")]] {
+            assert_eq!(flags(params) & (16384 | 3 << 16), 0, "{params:?}");
+        }
+    }
+    /// User 11-04: the N.W.A poster and the Library's signs flickered. Overlays lying on the surface they cover draw
+    /// nearer the camera: Skate 1's decal.vsh / decalincandescent.vsh (Out.Pos.z -= 0.0001 * Out.Pos.z), which
+    /// s1_materials.py marks 'zbias', and Skate 2's decalzbias / zbiasincandescentbacklit.
+    #[test]
+    fn overlay_decals_draw_with_a_depth_bias() {
+        let page = ("lightmap", "layerpage_[0x0000000c03e38704]_HighLOD_0001");
+        let zbias = |shader: &str, params: &[(&str, &str)]| RetailKey::from(&material(shader, 0, params).1).zbias;
+        assert!(zbias("environment.transparent", &[page, ("lightmap_channel", "1"), ("zbias", "1")]), "a Skate 1 sign");
+        assert!(!zbias("environment.transparent", &[page, ("lightmap_channel", "1")]), "a Skate 1 window");
+        assert!(zbias("decal.default", &[S2[0], S2[1]]), "Skate 2 decalzbias");
+        assert!(zbias("incandescent.backlitzbias", &[S2[0], S2[1]]), "Skate 2 zbiasincandescentbacklit");
+        assert!(!zbias("environment.transparent", &[S2[0], S2[1]]), "Skate 2 transparentenvironment");
+        assert!(!zbias("environmentsimple.default", &[("lightmap", "lightpage_0x1")]), "Skate 3");
+        use bevy::render::render_resource::{CompareFunction, DepthBiasState, DepthStencilState, RenderPipelineDescriptor, TextureFormat};
+        let bias = |zbias: bool| {
+            let mut descriptor = RenderPipelineDescriptor {
+                depth_stencil: Some(DepthStencilState {
+                    format: TextureFormat::Depth32Float,
+                    depth_write_enabled: false,
+                    depth_compare: CompareFunction::GreaterEqual,
+                    stencil: default(),
+                    bias: default(),
+                }),
+                ..default()
+            };
+            specialize_retail(&mut descriptor, RetailKey { two_sided: false, alpha_test: false, path: 0, zbias });
+            descriptor.depth_stencil.unwrap().bias
+        };
+        // Reverse Z: a positive bias is nearer the camera.
+        assert!(bias(true).constant > 0 && bias(true).slope_scale > 0.);
+        assert_eq!(bias(false), DepthBiasState::default());
     }
 }
 

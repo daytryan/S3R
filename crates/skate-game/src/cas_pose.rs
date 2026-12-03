@@ -261,14 +261,14 @@ pub(crate) fn apply(
     let online = net.is_some_and(|n| n.active());
     let gender = customiser.gender().to_owned();
     let needed = state.poser.as_ref().is_none_or(|p| p.gender != gender) && !state.failed && animation.ready;
-    if needed && (online || customiser.open) && state.loading.as_ref().is_none_or(|(g, _)| *g != gender) {
+    if needed && (online || customiser.in_room()) && state.loading.as_ref().is_none_or(|(g, _)| *g != gender) {
         let (root, bones, g) = (config.asset_root.clone(), skater.animation.evaluator.frames.bone_names.clone(), gender.clone());
         state.loading = Some((
             gender.clone(),
             std::thread::spawn(move || Poser::load(&root, &g, &bones).map(|p| (p, Poser::skate2(&root, &g, &bones).ok()))),
         ));
     }
-    let wait = customiser.open && !online;
+    let wait = customiser.in_room() && !online;
     if let Some((loaded, worker)) = state.loading.take_if(|(_, w)| w.is_finished() || wait) {
         match worker.join().unwrap_or_else(|_| Err("the loader panicked".into())) {
             Ok((poser, skate2)) if loaded == gender => (state.poser, state.skate2) = (Some(poser), skate2),
@@ -281,7 +281,7 @@ pub(crate) fn apply(
     }
     // From the frame Edit Skater opens, while the original screen still loads too (10-11: the skater stood in its
     // riding pose for that second, then snapped); only the classic fallback panel keeps the riding pose.
-    if !customiser.open || (!customiser.original && customiser.fallback) || !animation.ready {
+    if !customiser.in_room() || (customiser.open && !customiser.original && customiser.fallback) || !animation.ready {
         state.gesture = None;
         state.time = 0.;
         state.flip = 0.;

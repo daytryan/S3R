@@ -57,6 +57,25 @@ pub(crate) struct Ribbon {
     pub darken: String,
     pub points: Vec<[f32; 3]>,
     pub closed: bool,
+    /// Its visualindicators profile (a kind-1 ribbon's is "default", [`Profile::DEFAULT`]).
+    pub profile: Profile,
+}
+
+/// A spline indicator's visualindicators profile (class 2F57F64DD2B4F257) as its update hands it to the draw
+/// (VisualIndicator 0x827B1B70, the follow line's DynamicIndicator 0x827B2720): `half` the strip, (+0x3C + +0x40) / 4
+/// (0x827B2834..0x827B283C); `intensity` i_intensity, glow +0x44 and darken +0x5C (0x827B27E4..0x827B2808); `clip`
+/// i_clipvalues, its graph's g4, g5 - g4, g6, g7 - g6 (0x827B279C..0x827B27D8): spline_defaultVS fades the strip in from
+/// g4 to g5 metres of view depth and out from g6 to g7 (a zero length cuts it at g6).
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub(crate) struct Profile {
+    pub half: f32,
+    pub intensity: [f32; 2],
+    pub clip: [f32; 4],
+}
+impl Profile {
+    /// "default" (D7EDBD362D7D2152), a kind-1 entry's: its width parts 0.4 and 0.3, glow 1, darken 0.7, graph g4..g7
+    /// 0, 8.31, 94.3, 100.
+    pub(crate) const DEFAULT: Self = Self { half: 0.175, intensity: [1., 0.7], clip: [0., 8.30619, 94.2997, 5.7003] };
 }
 
 /// A row's kind-1 VisualIndicator as tools/skate3_online.py exports it (`outlines`): its spline's world points.
@@ -77,6 +96,7 @@ impl Outline {
             darken: format!("{dir}/visual_indicator_background.png"),
             points: self.points.clone(),
             closed: self.closed,
+            profile: Profile::DEFAULT,
         }
     }
 }
@@ -105,6 +125,12 @@ struct Look {
     /// Metres the outline stands over its locator ([`merge`]).
     #[serde(skip)]
     lift: f32,
+    /// The type's visualindicators profile and Offset (the Skate 3 career's looks, 1108d P8): such a look is drawn as
+    /// retail draws a kind-0 indicator ([`outline_world`], the spline strips); without them, the flat ribbon below.
+    #[serde(default)]
+    profile: Option<Profile>,
+    #[serde(default)]
+    offset: [f32; 3],
 }
 
 type Pass = (Handle<StandardMaterial>, Option<Handle<StandardMaterial>>);
@@ -116,9 +142,13 @@ struct Spawned {
     face: bool,
     ribbons: Vec<Ribbon>,
     roots: Vec<Entity>,
+    /// The ribbons' roots: rebuilt alone when only they change (the follow line changes every frame).
+    ribbon_roots: Vec<Entity>,
     data: Option<Option<Data>>,
     meshes: HashMap<String, Handle<Mesh>>,
     materials: HashMap<String, Pass>,
+    /// The spline passes by texture, pass and profile.
+    splines: HashMap<String, Handle<SplineMaterial>>,
 }
 
 pub(crate) struct Skate2ArrowsPlugin;
@@ -130,12 +160,6 @@ impl Plugin for Skate2ArrowsPlugin {
             .add_systems(Update, (sync, face_camera).chain());
     }
 }
-
-/// The default spline profile's i_intensity: glow 1, darken 0.7 (+0x44, +0x5C; 0x827B27E4..0x827B2808).
-const SPLINE_INTENSITY: Vec4 = Vec4::new(1., 0.7, 0., 0.);
-/// Its i_clipvalues (g4, g5 - g4, g6, g7 - g6 of its graph, 0x827B279C..0x827B27D8): spline_defaultVS fades the
-/// ribbon in over the first 8.3 m of view depth and out from 94.3 to 100 m.
-const SPLINE_CLIP: Vec4 = Vec4::new(0., 8.30619, 94.2997, 5.7003);
 
 /// A kind-1 ribbon pass as retail draws it: spline_darkenPS blended over the scene, or spline_defaultPS added
 /// (skate2_arrows_spline.wgsl). Blend states are assumed from Skate 2's spline.fx; retail's are set through its
@@ -180,14 +204,12 @@ impl Material for SplineMaterial {
     }
 }
 
-/// Half a spline indicator's strip, metres: (+0x3C + +0x40) / 4 of its vault profile (0x827B2834..0x827B283C). A
-/// kind-1 entry resolves to profile 2F57F64DD2B4F257 "default", whose fields there are 0.4 and 0.3.
-const SPLINE_HALF: f32 = 0.175;
-
-/// A kind-1 outline as retail draws it (0x827B2BA8): the strip three times over the same points, its two edges at
-/// -/+SPLINE_HALF along z, then y, then x (i_spline_pos_offset, filled at 0x827B2894..0x827B2950 while the profile's
-/// bool 5D92E494915216BD is set, as in "default"), so the line reads from every side.
-pub(crate) fn tube(points: &[[f32; 3]], closed: bool) -> Mesh {
+/// A spline indicator's strips as retail draws them (0x827B2200 / 0x827B2BA8): the strip three times over the same
+/// points, its two edges at -/+`half` along z, then y, then x (i_spline_pos_offset, filled at 0x827B2894..0x827B2950 /
+/// 0x827B1F34..0x827B1FF4 while the profile's bool 5D92E494915216BD is set, as in every profile the Skate 3 looks use),
+/// so the line reads from every side. INFERRED: the offsets are world axes (Skate 2's spline.fx defaultVS works in world
+/// space after i_matWorld; Skate 3's adds the offsets, whose order is not in that source).
+pub(crate) fn tube(points: &[[f32; 3]], closed: bool, half: f32) -> Mesh {
     let mut points: Vec<Vec3> = points.iter().map(|&p| Vec3::from(p)).collect();
     points.dedup_by(|a, b| a.distance(*b) < 1e-4);
     if closed && points.len() > 2 && points[0].distance(points[points.len() - 1]) >= 1e-4 {
@@ -204,9 +226,9 @@ pub(crate) fn tube(points: &[[f32; 3]], closed: bool) -> Mesh {
             }
             let along = points.get(k + 1).map_or(p - points[k.saturating_sub(1)], |&next| next - p);
             for (edge, v) in [(-1., 0.), (1., 1.)] {
-                positions.push((p + axis * SPLINE_HALF * edge).to_array());
+                positions.push((p + axis * half * edge).to_array());
                 normals.push(axis.cross(along).normalize_or(Vec3::Y).to_array());
-                uvs.push([length / (2. * SPLINE_HALF), v]);
+                uvs.push([length / (2. * half), v]);
             }
         }
     }
@@ -215,6 +237,30 @@ pub(crate) fn tube(points: &[[f32; 3]], closed: bool) -> Mesh {
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
         .with_inserted_indices(Indices::U32(indices))
+}
+
+/// 1108d P8: a kind-0 outline as retail places it (0x827ABA68..0x827ABBA0, then SetMatrix 0x827B14E0 every frame): each
+/// point of the outline's plane (x, y, 0), moved by the type's Offset, then by the locator's matrix. Nothing turns it
+/// after that: no camera or time term reaches the matrix (0x827A9F48, 0x827AB9C8, 0x827B1B70).
+pub(crate) fn outline_world(outline: &[[f32; 2]], matrix: &[[f32; 4]; 4], offset: [f32; 3]) -> Vec<[f32; 3]> {
+    let m = Mat4::from_cols_array_2d(matrix);
+    outline.iter().map(|&[x, y]| m.transform_point3(Vec3::new(x, y, 0.) + Vec3::from(offset)).to_array()).collect()
+}
+
+/// The uniform cubic B-spline spline_defaultVS draws through its control points (Skate 2's spline.fx source; Skate 3's
+/// vertex count, (n - 3) x steps x 2 at 0x827B2C00): segment s blends points s..s + 3 by (1 - t)^3, 3t^3 - 6t^2 + 4,
+/// -3t^3 + 3t^2 + 3t + 1 and t^3, over 6, at t = 0, 1 / steps, .. (steps - 1) / steps.
+pub(crate) fn bspline(cp: &[[f32; 3]], steps: usize) -> Vec<[f32; 3]> {
+    let mut out = Vec::with_capacity(cp.len().saturating_sub(3) * steps);
+    for s in 0..cp.len().saturating_sub(3) {
+        for k in 0..steps {
+            let t = k as f32 / steps as f32;
+            let w = [(1. - t).powi(3), 3. * t.powi(3) - 6. * t * t + 4., -3. * t.powi(3) + 3. * t * t + 3. * t + 1., t.powi(3)];
+            let p = (0..4).fold(Vec3::ZERO, |p, i| p + Vec3::from(cp[s + i]) * w[i]) / 6.;
+            out.push(p.to_array());
+        }
+    }
+    out
 }
 
 /// A flat ribbon WIDTH wide centred on the outline, mitred at corners.
@@ -278,6 +324,18 @@ fn merge(base: Option<Data>, extras: Vec<Data>) -> Option<Data> {
     Some(data)
 }
 
+/// The look an unlisted locator borrows: Skate 2's sign-up indicator for a `signup:` locator (Skate 2's tutorial), the
+/// guide chevron for any other. 1108d P15: a Skate 3 career look (`career:`) borrows nothing (no Skate 2 asset there).
+fn unlisted(locator: &str) -> Option<(&'static str, &'static str)> {
+    if locator.starts_with("career:") {
+        None
+    } else if locator.starts_with("signup:") {
+        Some(SIGNUP)
+    } else {
+        Some(FALLBACK)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync(
     mut commands: Commands,
@@ -289,8 +347,8 @@ fn sync(
     mut splines: ResMut<Assets<SplineMaterial>>,
     mut spawned: Local<Spawned>,
 ) {
-    if spawned.at == arrows.wanted && spawned.more == arrows.more && spawned.face == arrows.face_camera && spawned.ribbons == arrows.ribbons
-    {
+    let markers = spawned.at != arrows.wanted || spawned.more != arrows.more || spawned.face != arrows.face_camera;
+    if !markers && spawned.ribbons == arrows.ribbons {
         return;
     }
     spawned.face = arrows.face_camera;
@@ -299,17 +357,31 @@ fn sync(
         spawned.more = arrows.more.clone();
         spawned.data = None;
     }
-    for root in spawned.roots.drain(..) {
+    for root in spawned.ribbon_roots.drain(..) {
         commands.entity(root).despawn();
     }
-    spawned.at = arrows.wanted.clone();
+    if markers {
+        for root in spawned.roots.drain(..) {
+            commands.entity(root).despawn();
+        }
+        spawned.at = arrows.wanted.clone();
+    }
     let spawned = &mut *spawned;
     let Some(data) = spawned.data.get_or_insert_with(|| load(&config, &spawned.more)) else { return };
-    for (locator, matrix) in &arrows.wanted {
-        let unlisted = if locator.starts_with("signup:") { SIGNUP } else { FALLBACK };
+    for (locator, matrix) in arrows.wanted.iter().filter(|_| markers) {
         let listed = data.locators.get(locator);
-        let (shape, style) = listed.map_or(unlisted, |l| (l.shape.as_str(), l.style.as_str()));
+        let Some((shape, style)) = listed.map(|l| (l.shape.as_str(), l.style.as_str())).or_else(|| unlisted(locator)) else { continue };
         let (Some(outline), Some(look)) = (data.shapes.get(shape), data.styles.get(style)) else { continue };
+        if let Some((l, profile)) = listed.and_then(|l| Some((l, l.profile?))) {
+            // 1108d P8: retail's own kind-0 indicator (VisualIndicator 0x827B1B70 / 0x827B2200): its outline in the
+            // locator's frame, drawn in its profile's strips, darken then glow, never turned.
+            let mesh = tube(&outline_world(outline, matrix, l.offset), false, profile.half);
+            let darken = look.background.as_deref().map(texture_path);
+            let name = format!("Skate 3 visual indicator {locator}");
+            let root = spline_root(&mut commands, (&mut meshes, &mut splines, &mut spawned.splines), &server, name, mesh, (texture_path(&look.texture).as_str(), darken.as_deref()), &profile);
+            spawned.roots.push(root);
+            continue;
+        }
         let mesh = spawned.meshes.entry(shape.to_owned()).or_insert_with(|| meshes.add(ribbon(outline))).clone();
         let pass = spawned.materials.entry(style.to_owned()).or_insert_with(|| passes(look, &server, &mut materials)).clone();
         let mut at = Transform::from_matrix(Mat4::from_cols_array_2d(matrix));
@@ -321,30 +393,55 @@ fn sync(
         spawned.roots.push(root);
     }
     for r in &arrows.ribbons {
-        let mesh = meshes.add(tube(&r.points, r.closed));
-        let mut pass = |texture: &str, glow| {
-            let intensity = SPLINE_INTENSITY.with_z(if glow { 1. } else { 0. });
-            splines.add(SplineMaterial { intensity, clip: SPLINE_CLIP, texture: server.load(texture.to_owned()), glow })
-        };
-        let (darken, glow) = (pass(&r.darken, false), pass(&r.glow, true));
-        let root = commands
-            .spawn((Name::new("Skate 3 ribbon indicator"), Transform::IDENTITY, Visibility::Inherited))
-            .with_children(|root| {
-                root.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(darken)));
-                root.spawn((Mesh3d(mesh), MeshMaterial3d(glow)));
-            })
-            .id();
-        spawned.roots.push(root);
+        let mesh = tube(&r.points, r.closed, r.profile.half);
+        let name = "Skate 3 ribbon indicator".to_owned();
+        let root = spline_root(&mut commands, (&mut meshes, &mut splines, &mut spawned.splines), &server, name, mesh, (r.glow.as_str(), Some(r.darken.as_str())), &r.profile);
+        spawned.ribbon_roots.push(root);
     }
+}
+
+/// A spline indicator's two passes over `mesh` (0x827AFBE8 draws pass 0, the darken texture, then pass 1, the glow), the
+/// materials kept by texture, pass and profile.
+fn spline_root(
+    commands: &mut Commands,
+    (meshes, splines, cache): (&mut Assets<Mesh>, &mut Assets<SplineMaterial>, &mut HashMap<String, Handle<SplineMaterial>>),
+    server: &AssetServer,
+    name: String,
+    mesh: Mesh,
+    (glow, darken): (&str, Option<&str>),
+    profile: &Profile,
+) -> Entity {
+    let mut pass = |texture: &str, glow: bool| {
+        let key = format!("{texture}|{glow}|{:?}|{:?}", profile.intensity, profile.clip);
+        let intensity = Vec4::new(profile.intensity[0], profile.intensity[1], if glow { 1. } else { 0. }, 0.);
+        let clip = Vec4::from_array(profile.clip);
+        cache.entry(key).or_insert_with(|| splines.add(SplineMaterial { intensity, clip, texture: server.load(texture.to_owned()), glow })).clone()
+    };
+    let darken = darken.map(|t| pass(t, false));
+    let glow = pass(glow, true);
+    let mesh = meshes.add(mesh);
+    commands
+        .spawn((Name::new(name), Transform::IDENTITY, Visibility::Inherited))
+        .with_children(|root| {
+            if let Some(darken) = darken {
+                root.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(darken)));
+            }
+            root.spawn((Mesh3d(mesh), MeshMaterial3d(glow)));
+        })
+        .id()
+}
+
+/// A style's texture: in DIR, or (with a `/`) an asset path.
+fn texture_path(texture: &str) -> String {
+    if texture.contains('/') { texture.to_owned() } else { format!("{DIR}/{texture}") }
 }
 
 /// A style's two passes: the background darkening (alpha blend) and the colour glow (additive).
 fn passes(look: &Style, server: &AssetServer, materials: &mut Assets<StandardMaterial>) -> Pass {
     let [r, g, b, a] = look.tint;
-    let path = |texture: &str| if texture.contains('/') { texture.to_owned() } else { format!("{DIR}/{texture}") };
     let pass = |texture: &str, alpha_mode, color| StandardMaterial {
         base_color: color,
-        base_color_texture: Some(server.load(path(texture))),
+        base_color_texture: Some(server.load(texture_path(texture))),
         unlit: true,
         alpha_mode,
         double_sided: true,
@@ -389,7 +486,8 @@ mod tests {
 
     #[test]
     fn an_outline_is_drawn_three_times_crossed_on_z_y_and_x() {
-        let mesh = tube(&[[0., 0., 0.], [2., 0., 0.]], false);
+        const SPLINE_HALF: f32 = Profile::DEFAULT.half;
+        let mesh = tube(&[[0., 0., 0.], [2., 0., 0.]], false, SPLINE_HALF);
         let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
             panic!("positions")
         };
@@ -399,7 +497,45 @@ mod tests {
             assert!((gap - axis * 2. * SPLINE_HALF).length() < 1e-5, "copy {copy}: {gap}");
         }
         assert_eq!(mesh.indices().map(Indices::len), Some(3 * 6));
-        assert_eq!(tube(&[[0., 0., 0.], [1., 0., 0.], [1., 0., 1.]], true).indices().map(Indices::len), Some(3 * 3 * 6));
+        assert_eq!(tube(&[[0., 0., 0.], [1., 0., 0.], [1., 0., 1.]], true, SPLINE_HALF).indices().map(Indices::len), Some(3 * 3 * 6));
+    }
+
+    /// 1108d P8 (0x827ABA68..0x827ABBA0, SetMatrix 0x827B14E0): a kind-0 outline stands in its locator's frame, moved
+    /// first by its type's Offset in that frame (arrow_nonfade's (0, 1, 0)), and is never turned after that.
+    #[test]
+    fn a_kind_0_outline_stands_in_its_locators_frame_moved_by_its_offset() {
+        // The locator turned a quarter round about Y (its x axis on -Z), at (10, 2, 5).
+        let matrix = [[0., 0., -1., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.], [10., 2., 5., 1.]];
+        let got = outline_world(&[[1., 0.], [0., 2.]], &matrix, [0., 1., 0.]);
+        let want = [[10., 3., 4.], [10., 5., 5.]];
+        for (g, w) in got.iter().zip(want) {
+            assert!((Vec3::from(*g) - Vec3::from(w)).length() < 1e-5, "{got:?}");
+        }
+        assert_eq!(got.len(), 2);
+    }
+
+    /// 1108d P5 (spline.fx defaultVS; 0x827B2C00): n control points draw n - 3 segments of `steps` points each, the
+    /// uniform cubic B-spline (on evenly spaced points it is the straight line from the second point on).
+    #[test]
+    fn the_strip_is_the_uniform_cubic_b_spline_of_its_control_points() {
+        let cp: Vec<[f32; 3]> = (0..5).map(|i| [i as f32, 0., 0.]).collect();
+        let got = bspline(&cp, 10);
+        assert_eq!(got.len(), 2 * 10, "(5 - 3) segments of 10");
+        for (k, p) in got.iter().enumerate() {
+            assert!((p[0] - (1. + k as f32 / 10.)).abs() < 1e-5 && p[1].abs() < 1e-6, "{k}: {p:?}");
+        }
+        let bent = bspline(&[[0., 0., 0.], [0., 6., 0.], [6., 6., 0.], [6., 0., 0.]], 2);
+        assert_eq!(bent, [[1., 5., 0.], [3., 5.75, 0.]], "(p0 + 4 p1 + p2) / 6, then t = 1/2: (p0 + 23 p1 + 23 p2 + p3) / 48");
+        assert!(bspline(&cp[..3], 10).is_empty(), "three points draw nothing (0x827B2C0C)");
+    }
+
+    /// 1108d P15: a Skate 3 career look that no file lists draws nothing; Skate 2's own unlisted locators keep their
+    /// sign-up indicator and guide chevron.
+    #[test]
+    fn a_career_look_never_borrows_a_skate_2_look() {
+        assert_eq!(unlisted("career:follow:default"), None);
+        assert_eq!(unlisted("signup:m_1a_05_photo_rail_challengelocator01"), Some(SIGNUP));
+        assert_eq!(unlisted("m_waypoint"), Some(FALLBACK));
     }
 
     /// skate_indu_03 ("Can You Spill SKATE?"): its arrow's locator plane runs along the attempt spawn's heading, so
@@ -426,7 +562,10 @@ mod tests {
     #[test]
     fn a_modes_arrow_stands_a_metre_up_and_its_chevron_does_not() {
         let file = |looks: &[(&str, &str)]| Data {
-            locators: looks.iter().map(|&(name, shape)| (name.to_owned(), Look { shape: shape.into(), style: "s".into(), lift: 0. })).collect(),
+            locators: looks
+                .iter()
+                .map(|&(name, shape)| (name.to_owned(), Look { shape: shape.into(), style: "s".into(), lift: 0., profile: None, offset: [0.; 3] }))
+                .collect(),
             ..default()
         };
         let mode = file(&[("arrow", "0001AE2203E38707"), ("chevron", "0001AE2403E38707")]);

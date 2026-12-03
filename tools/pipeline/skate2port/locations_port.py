@@ -95,11 +95,7 @@ DETAILS = {
     'new_san_vanelona_school_pool_teleport_locator': (lambda: s2photo('pj_1_oliverhigh'), "G.E.D. High's pool has been drained for maintenance. That's what they think."),
     'new_san_vanelona_z_svm01_damstart': (lambda: s2photo('svm_3_dam'), s2text['ID_LOCATION_DESC_DAM']),
     'new_san_vanelona_a_startwaterfront_seawall': (lambda: s2photo('wf_0_waterfront'), "Where it all started in New San Vanelona: the Waterfront sea wall, with the whole city behind you."),
-    'skate_2_center_freeskate_online_dlc_communitycenter': (lambda: s1photo('08_location_photo_communitycenter'), "The Community Center from the original San Vanelona, back for Skate 2's online sessions."),
-    'skate_2_factory_freeskate_online_dlc_dyrdek': (lambda: s1photo('24_location_photo_clankityclank'), "Rob Dyrdek's warehouse, wall to wall with Dyrdek-approved obstacles."),
     'skate_2_maloof_skate_2_maloof': (lambda: texture(dlc, 'data/fe/source/images/locations/ss_dlc_01_maloof.rx2'), None),
-    'skate_2_parkade_freeskate_online_dlc_parkade': (lambda: s1photo('03_location_photo_parkade'), "The Parkade: stacked levels of banks, rails and concrete, all of it skateable."),
-    'skate_2_school_freeskate_online_dlc_school': (lambda: s1photo('10_location_photo_elementaryschool'), "Oliver Elementary after hours. Benches, handrails and stairs, and no hall monitors."),
     'skate_1_san_vanelona_freeskate_sanvanelona_art_gallery_locator': (lambda: s1photo('07_location_photo_artGallery'), "San Van's Art Gallery: marble ledges, sculptures and plenty of security. Worth the risk."),
     'skate_1_san_vanelona_freeskate_sanvanelona_cathedral_locator': (lambda: s1loading('06_loadingimage_online'), "The Old Town cathedral grounds: stone ledges and big sets right under the bell towers."),
     'skate_1_san_vanelona_freeskate_sanvanelona_city_hall_locator': (lambda: s1loading('21_loadingimage_online'), "City Hall in Old Town. Perfect marble, long ledges and absolutely no skating allowed."),
@@ -118,7 +114,8 @@ DETAILS = {
     'skate_1_san_vanelona_freeskate_sanvanelona_skate_plaza_locator': (lambda: s1photo('05_location_photo_loweroldtown'), "Old Town's skate plaza: smooth ground and ledges made for lines."),
     'skate_1_san_vanelona_freeskate_sanvanelona_slappys_locator': (lambda: s1loading('26_loadingimage_online'), "Slappy's skate shop in Old Town, with a spot waiting right out back."),
     'skate_1_san_vanelona_freeskate_sanvanelona_urban_res_top_locator': (lambda: s1loading('20_loadingimage_online'), "The top of the Urban Res. Steep concrete walls and a long drop to the bottom."),
-    'skate_1_san_vanelona_freeskate_sanvanelona_zen_plaza_locator': (lambda: s1loading('14_loadingimage_online'), "Zen Plaza, under the glass domes Downtown. Calm, clean and full of perfect ledges."),
+    'skate_1_san_vanelona_freeskate_sanvanelona_xgames_locator': (lambda: s1photo('13_location_photo_xgames'), "The X Games stadium. Session the street course, then ride the elevator to the top of the mega ramp."),
+    'skate_1_san_vanelona_freeskate_sanvanelona_zen_plaza_locator':(lambda: s1loading('14_loadingimage_online'), "Zen Plaza, under the glass domes Downtown. Calm, clean and full of perfect ledges."),
 }
 
 

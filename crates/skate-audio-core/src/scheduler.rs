@@ -458,6 +458,9 @@ pub fn detach_instance(g: &mut Guest, system: u64, instance: u32) -> Result<u64>
 
 // ------------------------------------------------------------- sub_82B1DC00: release by key
 
+/// `sub_82B1DC00`, a command-ring handler: [`release_by_key`].
+pub const RELEASE_BY_KEY: u32 = 0x82B1_DC00;
+
 /// `lis -31997 ; addi 28492` — a global list and the record that follows its head.
 pub const KEYED_LIST: u32 = (((-31997i32 as u32) & 0xFFFF) << 16) + 28492;
 /// `lwz r11,8(r8)` — the list head, and the emptiness test.

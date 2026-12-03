@@ -29,7 +29,9 @@ const COUNT_EVERY: Duration = Duration::from_secs(30);
 /// The most lobbies one count asks Steam for.
 const COUNT_MAX: u64 = 1000;
 const TICK: Duration = Duration::from_secs(5);
-const SILENCE: Duration = Duration::from_secs(10);
+/// Audit 11-24 (I3): the game PINGs every 2 s from its frame loop, so a slow map load is silence too (10 s signed the
+/// player out). 60 s is 4x a 15 s load; a game that is gone ends us at once through its process (`game` in `serve`).
+const SILENCE: Duration = Duration::from_secs(60);
 /// How long a Steam lobby join waits for the lobby's map label. A knob.
 const LOBBY_DATA_WAIT: Duration = Duration::from_secs(3);
 
@@ -229,10 +231,9 @@ enum Count {
 /// RequestLobbyList), so a lobby for one was never found and the count said 0 (user 10-27); nothing of ours joins one.
 const COUNT_SLOTS: u32 = 2;
 
-/// We count as online on `build` while this helper runs (signed in): an invisible lobby, tagged with
-/// [`directory::PLAYERS`] (its own `sk8game` value, so no browse lists it) and the build. Made once, at sign-in, so a
-/// session's lobby joined later is never left for it: Steam allows one regular lobby (a session's) and up to two
-/// invisible ones at once (ELobbyType).
+/// We count as online on `build` while the game says we are signed in to Online ([`Order::Count`]): an invisible lobby,
+/// tagged with [`directory::PLAYERS`] (its own `sk8game` value, so no browse lists it) and the build. A session's lobby
+/// is never left for it: Steam allows one regular lobby (a session's) and up to two invisible ones at once (ELobbyType).
 fn count_lobby(mm: &Matchmaking, tx: Sender<Count>) {
     mm.create_lobby(LobbyType::Invisible, COUNT_SLOTS, move |made| {
         let _ = tx.send(Count::Made(made.ok()));
@@ -285,6 +286,9 @@ fn serve(parent: &str, cookie: &str, build: &str) -> Result<(), String> {
     // A PublishSkater order is up to MAX_ORDER bytes.
     let mut buffer = vec![0u8; 65536];
     let mut parent_seen = Instant::now();
+    // Audit 11-24 (I3): the game that started us, as the session relay watches it: its end ends us within a loop.
+    let game = crate::parent_pid().and_then(crate::watch);
+    let alive = |seen: &Instant| seen.elapsed() <= SILENCE && !game.is_some_and(crate::ended);
     // Drains waiting datagrams: (QUIT seen, orders). Foreign or malformed ones are ignored.
     let mut receive = |seen: &mut Instant| -> (bool, Vec<Order>) {
         let mut orders = Vec::new();
@@ -309,7 +313,7 @@ fn serve(parent: &str, cookie: &str, build: &str) -> Result<(), String> {
         Err(_) => {
             // Stay alive (the game would respawn us) and keep telling it why lists are empty.
             let mut sent = Instant::now() - TICK;
-            while parent_seen.elapsed() <= SILENCE {
+            while alive(&parent_seen) {
                 if receive(&mut parent_seen).0 {
                     break;
                 }
@@ -351,15 +355,14 @@ fn serve(parent: &str, cookie: &str, build: &str) -> Result<(), String> {
     let mut skaters = Skaters::new(id);
     let (steam_tx, steam_rx) = channel::<Event>();
     // The players online on our build: counted once our count lobby is up (us included), then every COUNT_EVERY. An
-    // older game names no build and counts nobody.
+    // older game names no build and counts nobody. Audit 11-24 (O-2): only while the game says we are signed in
+    // (`counting`, [`Order::Count`]); the helper also runs for a sign-in attempt or the friends list.
     let (count_tx, count_rx) = channel::<Count>();
-    if !build.is_empty() {
-        count_lobby(&mm, count_tx.clone());
-    }
+    let (mut counting, mut making) = (false, false);
     let mut count_at: Option<Instant> = None;
     // Our count lobby, left when we stop (signed out, the game gone) so we stop counting at once.
     let mut counted: Option<LobbyId> = None;
-    while parent_seen.elapsed() <= SILENCE {
+    while alive(&parent_seen) {
         client.run_callbacks();
         for report in std::mem::take(&mut *events.lock().unwrap()) {
             status(&report);
@@ -368,6 +371,14 @@ fn serve(parent: &str, cookie: &str, build: &str) -> Result<(), String> {
         while let Ok(count) = count_rx.try_recv() {
             match count {
                 Count::Made(lobby) => {
+                    making = false;
+                    if !counting {
+                        // Signed out while it was being made.
+                        if let Some(l) = lobby {
+                            mm.leave_lobby(l);
+                        }
+                        continue;
+                    }
                     counted = lobby.filter(|&l| tag_count_lobby(&mm, l, build));
                     count_at = Some(now);
                     count_players(&mm, build, count_tx.clone());
@@ -382,9 +393,26 @@ fn serve(parent: &str, cookie: &str, build: &str) -> Result<(), String> {
                 }
             }
         }
-        if count_at.is_some_and(|at| now.duration_since(at) >= COUNT_EVERY) {
-            count_at = Some(now);
-            count_players(&mm, build, count_tx.clone());
+        if counting && !making && count_at.is_some_and(|at| now.duration_since(at) >= COUNT_EVERY) {
+            match counted {
+                // Audit 11-09: nothing of ours joins a count lobby. Someone in ours (a modified build listing who is
+                // online) makes it full, so no search finds it and we drop out of everyone's count: a new one takes its
+                // place.
+                Some(full) if mm.lobby_member_count(full) > 1 => {
+                    mm.leave_lobby(full);
+                    (counted, count_at, making) = (None, None, true);
+                    count_lobby(&mm, count_tx.clone());
+                }
+                // Audit 11-24 (O-4): Steam made (or tagged) none: try again, else we stayed uncounted until a restart.
+                None => {
+                    (count_at, making) = (None, true);
+                    count_lobby(&mm, count_tx.clone());
+                }
+                Some(_) => {
+                    count_at = Some(now);
+                    count_players(&mm, build, count_tx.clone());
+                }
+            }
         }
         for lobby in std::mem::take(&mut *lobbies.lock().unwrap()) {
             // SAFETY: a flat Steam API call, valid for `client`'s lifetime; the interface pointer is checked.
@@ -461,6 +489,18 @@ fn serve(parent: &str, cookie: &str, build: &str) -> Result<(), String> {
                 }
                 Order::FetchSkater { friend } => skaters.fetch(friend, Instant::now()),
                 Order::PublishSkater(metadata) => skaters.publish(metadata),
+                Order::Count(on) => {
+                    counting = on && !build.is_empty();
+                    if !counting {
+                        if let Some(lobby) = counted.take() {
+                            mm.leave_lobby(lobby);
+                        }
+                        count_at = None;
+                    } else if counted.is_none() && !making {
+                        making = true;
+                        count_lobby(&mm, count_tx.clone());
+                    }
+                }
             }
         }
         if quit {

@@ -43,7 +43,7 @@ const REFRESH_ITEM: f64 = 50.;
 /// and 6); X is "Search" (ID_COMMON_SEARCH), Y "Top" (no retail string).
 const SEARCH_LEGEND: [(&str, &str); 2] = [("Y", "#Top"), ("X", "ID_COMMON_SEARCH")];
 /// Beside a game-filtered grid's name (cas_menu::GAMES).
-const GAME_PROMPT: &str = "LB / RB";
+pub(crate) const GAME_PROMPT: &str = "LB / RB";
 
 /// String-table markup as plain text: '^' breaks the line and `<B:DPad_Down_hud>`
 /// names its button. ponytail: words, not glyphs, until APT text draws inline icons.

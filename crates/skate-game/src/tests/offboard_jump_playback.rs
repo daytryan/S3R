@@ -424,3 +424,106 @@ fn an_on_foot_marker_returns_facing_the_way_it_was_set() {
         }
     }
 }
+
+/// User 11-04: after a travel (Challenge Map, teleport menu: travel_and_mark), returning to the marker the travel set
+/// faced the skater backwards. session_marker::update sets that marker (session_marker::capture) as soon as the travel
+/// has landed, before the tick's physics (SimulationSet::Input .. Controls); the return heads the board along the saved
+/// Z (82DB8998). Standing and still rolling when the travel goes, both stances; and on foot (the user's 11-04 log: Y off
+/// the board, travel, walk off at the landing, return from BipedGround).
+#[test]
+#[ignore = "requires private stock animation banks and collections"]
+fn a_travel_marker_returns_facing_the_way_the_travel_landed() {
+    let root = std::env::var_os("SKATE3_ASSET_ROOT").expect("set SKATE3_ASSET_ROOT");
+    let root = std::path::Path::new(&root);
+    let assets = skate_data::GameAssets::load(root).unwrap();
+    let graphs = crate::graph_runtime::StockGraphs::load(root, &assets).unwrap();
+    let heading = |z: [f32; 4]| {
+        let l = z[0].hypot(z[2]);
+        [z[0] / l, z[2] / l]
+    };
+    let facing = |s: &SkaterRuntime| {
+        heading(crate::session_marker::effective_root(s.animated_skeleton.roots.animation_to_world, s.player_input.processed.flags_2476)[2])
+    };
+    let deck_heading = |physics: &GamePhysics| {
+        let z = physics.board.part_transforms()[6].basis.columns[2];
+        heading([z[0], z[1], z[2], 0.])
+    };
+    // How the player sees it: the leading foot (stance) and the camera behind the skater (> 0) or in front (< 0).
+    let seen = |s: &SkaterRuntime, camera: &crate::camera::CameraRuntime| {
+        let at = s.animated_skeleton.roots.animation_to_world[3];
+        let behind = camera.frame.as_ref().map_or(f32::NAN, |f| {
+            let to = heading([at[0] - f.position[0], 0., at[2] - f.position[2], 0.]);
+            let face = facing(s);
+            to[0] * face[0] + to[1] * face[1]
+        });
+        (s.animation.checkpoint_stance(), behind)
+    };
+    let mut results = Vec::new();
+    for (natural, rolling, on_foot) in [(1, false, false), (1, true, false), (0, false, false), (0, true, false), (1, false, true), (0, false, true)] {
+        let mut physics = GamePhysics::load(root).unwrap();
+        physics.world = ground::Terrain::Flat.world(physics.settings.floor_material);
+        let mut skater = SkaterRuntime::load(root, &graphs, &physics, "normal").unwrap();
+        skater.animation.set_customisation(natural, 0);
+        let mut controls = PlayerControls::default();
+        let mut input = crate::input::ControllerInput::default();
+        let mut camera = crate::camera::CameraRuntime::load(root).unwrap();
+        let (mut marker, mut landed, mut landed_seen, mut back_seen) = (None, None, None, None);
+        for tick in 0..900 {
+            let push = rolling && (20..140).contains(&tick) && tick % 40 < 30;
+            // On foot: Y off the board before the travel and again once it has landed, then walk off and stop.
+            let y = on_foot && (tick == 20 || tick == 200);
+            let left = if on_foot && (220..280).contains(&tick) { [24000, 0] } else { [0; 2] };
+            input.sample_raw_for_test(XboxState { buttons: if push { 0x1000 } else if y { 0x8000 } else { 0 }, triggers: [0; 2], left, right: [0; 2] });
+            let at = skater.animated_skeleton.roots.animation_to_world[3];
+            if tick == 150 {
+                // 20 m off, heading +x.
+                skater.travel_and_mark([[0., 0., -1., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.], [at[0] + 20., at[1], at[2] + 20., 0.]]).unwrap();
+            }
+            if tick > 150 && marker.is_none() && skater.player_input.pending_teleport().is_none() {
+                marker = Some((crate::session_marker::capture(&skater, &physics), skater.animation.foot_forward()));
+            }
+            if tick == 190 {
+                landed = Some((facing(&skater), deck_heading(&physics)));
+                landed_seen = Some(seen(&skater, &camera));
+            }
+            if tick == 520 {
+                // What the player sees 1/3 s after the return.
+                back_seen = Some(seen(&skater, &camera));
+            }
+            if tick == 300 && !on_foot {
+                // Somewhere else, heading -z, then back to the marker.
+                skater.travel_to([[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., -1., 0.], [at[0] - 30., at[1], at[2], 0.]]).unwrap();
+            }
+            if tick == 500 {
+                if on_foot {
+                    assert_eq!(skater.player_state.current(), PhysicalStateId::BipedGround, "returning on foot");
+                }
+                let ((saved, on_board), foot) = marker.unwrap();
+                skater.player_input.request_teleport(saved).unwrap();
+                skater.animation.restore_foot_forward(foot);
+                skater.teleport_state.request_manual(saved, on_board);
+            }
+            let mut actions = input.player_actions();
+            controls.update_for_physics(&mut actions, &physics, &skater, &camera).unwrap();
+            frame::advance(&mut physics, &mut skater, &mut controls, &graphs, &mut actions, true, &mut camera)
+                .unwrap_or_else(|e| panic!("travel marker tick{tick}: {e}"));
+        }
+        let ((before, deck_before), after) = (landed.unwrap(), facing(&skater));
+        let dot = before[0] * after[0] + before[1] * after[1];
+        let ((saved, on_board), saved_foot) = marker.unwrap();
+        let (landed_seen, returned_seen) = (landed_seen.unwrap(), back_seen.unwrap());
+        eprintln!(
+            "TRAVEL MARKER natural={natural} rolling={rolling} on_foot={on_foot} on_board={on_board} saved_z={:?} landed={before:?} deck={deck_before:?} returned={after:?} deck={:?} dot={dot} state={:?} stance/camera landed={landed_seen:?} saved_foot={saved_foot} returned={returned_seen:?} settled={:?}",
+            heading(saved[2]),
+            deck_heading(&physics),
+            skater.player_state.current(),
+            seen(&skater, &camera)
+        );
+        results.push((natural, rolling, on_foot, dot, landed_seen, returned_seen));
+    }
+    for (natural, rolling, on_foot, dot, landed, returned) in results {
+        assert!(dot > 0.95, "natural {natural} rolling {rolling} on foot {on_foot}: returned facing {dot} of the way the travel landed");
+        assert_eq!(returned.0, landed.0, "natural {natural} rolling {rolling} on foot {on_foot}: the return changed the leading foot");
+        assert!(returned.1 > 0.5, "natural {natural} rolling {rolling} on foot {on_foot}: the camera is not behind the returned skater ({returned:?}, landed {landed:?})");
+    }
+}

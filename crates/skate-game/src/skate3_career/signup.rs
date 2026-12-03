@@ -72,16 +72,19 @@ pub enum Prompt {
     None,
     /// The D-pad Up prompt for these rows.
     Ready(Vec<String>),
-    /// In range, but the system is busy (a sequence, popup 306, a challenge).
-    Waiting,
+    /// SI3: in range with the challenge system idle but its ready list not (the source's state 3, Please wait).
+    Waiting(Vec<String>),
 }
 
+/// The sign-up manager's state 1 (0x82D531A0): rows in range show the prompt when 0x82D53058 passes (`system_idle`, the
+/// challenge system's vt+4 0x82BD0418, and every member of its ready list, `members_ready`), Please wait when only the
+/// system is idle, nothing while a challenge runs.
 #[must_use]
-pub fn prompt(in_range: &[String], ready: bool) -> Prompt {
-    match (in_range.is_empty(), ready) {
-        (true, _) => Prompt::None,
-        (false, true) => Prompt::Ready(in_range.to_vec()),
-        (false, false) => Prompt::Waiting,
+pub fn prompt(in_range: &[String], system_idle: bool, members_ready: bool) -> Prompt {
+    match (in_range.is_empty(), system_idle, members_ready) {
+        (true, ..) | (false, false, _) => Prompt::None,
+        (false, true, true) => Prompt::Ready(in_range.to_vec()),
+        (false, true, false) => Prompt::Waiting(in_range.to_vec()),
     }
 }
 
@@ -116,7 +119,7 @@ pub fn exempt_from_teleport(kind: u32) -> bool {
 }
 
 /// Where a row starts: its world's map when that is not the current one, and its MapStartLocation, else its Location
-/// (0x82D54C90).
+/// (0x82D54C90), at the locator's spawn slot 0 (GetSpawnLocation, User preview 11-08 P3).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Launch {
     pub row: String,
@@ -131,32 +134,7 @@ pub fn launch(d: &CareerData, row: &str, current_map: &str) -> Option<Launch> {
     let locator = r.map_start.iter().chain(std::iter::once(&r.location)).find_map(|l| d.locators.get(l))?;
     let file = |p: &str| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_ascii_lowercase());
     let map = d.worlds.get(&r.world).cloned().flatten().filter(|m| file(m) != file(current_map));
-    Some(Launch { row: row.to_owned(), map, at: locator.matrix })
-}
-
-/// The pending auto sign-up's state while its poster is up (spec 6.2): decline clears it for good; a mode exit drops
-/// it without the decline's sound or anything on the rules.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Poster {
-    pub row: Option<String>,
-}
-
-impl Poster {
-    pub fn open(&mut self, row: &str) {
-        self.row = Some(row.to_owned());
-    }
-    /// A: the row to start.
-    pub fn accept(&mut self) -> Option<String> {
-        self.row.take()
-    }
-    /// B (`challenge_decline`): the row stays active, so its marker stays.
-    pub fn decline(&mut self) {
-        self.row = None;
-    }
-    /// A mode exit (0x82D527F0): closed, nothing else.
-    pub fn mode_exit(&mut self) {
-        self.row = None;
-    }
+    Some(Launch { row: row.to_owned(), map, at: locator.spawn(0) })
 }
 
 #[cfg(test)]
@@ -220,9 +198,10 @@ mod tests {
         let five: Vec<String> = (0..5).map(|i| format!("r{i}")).collect();
         assert_eq!(press(&five), Some(Press::Picker(five[..4].to_vec())));
         assert_eq!(press(&[]), None);
-        assert_eq!(prompt(&one, true), Prompt::Ready(one.clone()));
-        assert_eq!(prompt(&one, false), Prompt::Waiting);
-        assert_eq!(prompt(&[], true), Prompt::None);
+        assert_eq!(prompt(&one, true, true), Prompt::Ready(one.clone()));
+        assert_eq!(prompt(&one, true, false), Prompt::Waiting(one.clone()), "SI3: Please wait");
+        assert_eq!(prompt(&one, false, true), Prompt::None, "a challenge runs");
+        assert_eq!(prompt(&[], true, true), Prompt::None);
     }
 
     #[test]
@@ -236,28 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn decline_clears_it_and_nothing_reissues_it() {
-        let mut p = Poster::default();
-        p.open("ftl_univ_02");
-        p.decline();
-        assert_eq!(p.accept(), None);
-        p.open("ftl_univ_02");
-        assert_eq!(p.accept().as_deref(), Some("ftl_univ_02"));
-        assert_eq!(p.accept(), None);
-    }
-
-    #[test]
-    fn a_pause_mid_popup_drops_the_poster_and_keeps_the_marker() {
-        let d = data();
-        let r = rules(&["ftl_univ_02"]);
-        let mut p = Poster::default();
-        p.open("ftl_univ_02");
-        p.mode_exit();
-        assert_eq!(p.row, None);
-        assert_eq!(boxes(&r, &d, "dist_university", &|_| false).len(), 1, "the row stays active");
-    }
-
-    #[test]
     fn the_launch_loads_another_map_and_places_at_the_start() {
         let d = data();
         let l = launch(&d, "tut_sksc_01", "C:/x/maps/University.skate").unwrap();
@@ -266,5 +223,16 @@ mod tests {
         let here = launch(&d, "ftl_univ_02", "C:/x/maps/University.skate").unwrap();
         assert_eq!(here.map, None);
         assert_eq!(launch(&d, "nope", "x"), None);
+    }
+
+    /// User preview 11-08 P3: a sign-up's start lands at its locator's spawn slot 0 (GetSpawnLocation: the first child),
+    /// not on the locator itself (the marker), whose facing is turned half round on the challenge locators.
+    #[test]
+    fn the_launch_lands_on_the_locators_first_slot() {
+        let mut d = data();
+        let child = vec![vec![-1., 0., 0., 0.], vec![0., 1., 0., 0.], vec![0., 0., -1., 0.], vec![14., 0., 7., 1.]];
+        d.locators.get_mut("l_ftl").unwrap().slots = vec![child];
+        let l = launch(&d, "ftl_univ_02", "C:/x/maps/SkateSchool.skate").unwrap();
+        assert_eq!((l.at[2], l.at[3]), ([0., 0., -1., 0.], [14., 0., 7., 1.]), "the child's place and facing");
     }
 }

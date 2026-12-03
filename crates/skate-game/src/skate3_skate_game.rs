@@ -303,6 +303,23 @@ pub(crate) struct AttemptResult {
     pub outcome: Outcome,
 }
 
+/// Another console's result as this console's trick table reads it (`kind`: [`Data::kind`]). Audit 11-24: a landed
+/// trick's TrickType is the table's, not the sender's; an id the table lacks is a step off the board (the leader's
+/// invalid trick, a follower's not copied), so no leader sets a trick nobody can copy and no peer's text reaches the HUD.
+fn known(mut r: AttemptResult, kind: impl Fn(&str) -> Option<u32>) -> AttemptResult {
+    let table = if let Outcome::Landed { trick, .. } = &r.outcome { Some(kind(&trick.id)) } else { None };
+    match table {
+        Some(None) => r.outcome = Outcome::OffBoard,
+        Some(Some(t)) => {
+            if let Outcome::Landed { kind: k, .. } = &mut r.outcome {
+                *k = t;
+            }
+        }
+        None => {}
+    }
+    r
+}
+
 /// SkatersList's entry.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Player {
@@ -574,8 +591,9 @@ impl Turn {
                 self.marker = Some(self.attempter());
             }
             Step::Ready if self.copying() && dt >= SETTLE + PRE_ATTEMPT => self.go(now),
-            // A player who left: nobody reports its attempt, so every game times it out.
-            Step::Attempt if self.players[self.attempter()].gone && now >= self.ends => {
+            // A player who left: nobody reports its attempt, so every game times it out. Audit 11-09: one still here
+            // whose console never reports it (a modified build) too, 10 s past the attempt's end.
+            Step::Attempt if now >= self.ends + if self.players[self.attempter()].gone { 0. } else { 10. } => {
                 let r = AttemptResult { player: self.attempter(), attempt: self.attempt, outcome: Outcome::TimeUp };
                 self.result(&r, now);
             }
@@ -1111,8 +1129,11 @@ impl SkateGame {
             // The core relays attempts (match_core `@ev` records) and blanks the name of a slot whose player left.
             let mut m = world.resource_mut::<Match>();
             // Only the attempter's own console reports its attempt: no letters given to another player.
-            let received = m.inbox.drain(..).filter_map(|(from, r)| serde_json::from_str::<AttemptResult>(&r).ok().filter(|a| a.player == from));
+            let received = (m.inbox.drain(..))
+                .filter_map(|(from, r)| serde_json::from_str::<AttemptResult>(&r).ok().filter(|a| a.player == from))
+                .map(|r| known(r, |t| data.kind(t)));
             self.inbox.extend(received);
+            crate::match_core::bound(&mut self.inbox, "S.K.A.T.E. results");
             let left: Vec<usize> = (0..turn.players.len()).filter(|&p| m.players.get(p).is_none_or(String::is_empty)).collect();
             for p in left {
                 turn.gone(p, now);
@@ -1152,7 +1173,8 @@ impl SkateGame {
         } else if local
             && let Some(outcome) = self.watch.outcome(turn, seen, |t| data.kind(t), now)
         {
-            let r = AttemptResult { player: attempter, attempt: turn.attempt, outcome };
+            // As every other console reads it (known), so all judge the same.
+            let r = known(AttemptResult { player: attempter, attempt: turn.attempt, outcome }, |t| data.kind(t));
             if turn.result(&r, now) && turn.online {
                 let sent = serde_json::to_string(&r).expect("plain data");
                 world.resource_mut::<Match>().outbox.push(sent);
@@ -1160,7 +1182,9 @@ impl SkateGame {
         }
         // The others' attempts; one for an attempt this game hasn't reached yet waits.
         for r in std::mem::take(&mut self.inbox) {
-            if r.attempt > turn.attempt {
+            // Audit 11-24: the current attempt's too while its fade is still on here (the attempter's console began it
+            // first); dropped, this console stayed an attempt behind for the rest of the game.
+            if r.attempt > turn.attempt || (r.attempt == turn.attempt && turn.moving(now)) {
                 self.inbox.push(r);
             } else {
                 turn.result(&r, now);
@@ -1288,7 +1312,7 @@ fn board(data: &Data, row: &Row, turn: &Turn, me: usize, now: f32) -> Vec<(&'sta
             [json!(p + 1), json!(turn.shown_letters(p, now)), json!(""), json!(highlight), json!(turn.marker == Some(p)), json!(0), json!(p), json!(p)]
         })
         .collect();
-    let names: Vec<String> = turn.players.iter().map(|p| format!("#{}", p.name)).collect();
+    let names: Vec<String> = turn.players.iter().map(|p| crate::apt_text::literal(&p.name)).collect();
     vec![
         ("HUDComponents.Leaderboard_GetSetupDataBlock", setup),
         ("HUDComponents.Leaderboard_GetLeaderboardNameBlock", json!(names)),
@@ -1310,7 +1334,7 @@ fn results(data: &Data, row: &Row, turn: &Turn, me: usize, status: Option<i64>) 
     let block: Vec<Json> = (order.iter().enumerate())
         .flat_map(|(i, &p)| {
             let s = &turn.players[p];
-            [json!(s.rank), json!(format!("#{}", s.letters)), json!(0), json!(""), json!(""), json!(false), json!(i), json!(format!("#{}", s.name))]
+            [json!(s.rank), json!(format!("#{}", s.letters)), json!(0), json!(""), json!(""), json!(false), json!(i), json!(crate::apt_text::literal(&s.name))]
         })
         .collect();
     let position = order.iter().position(|&p| p == me).map_or(0, |i| i + 1);
@@ -1729,6 +1753,7 @@ mod tests {
             darken: format!("{OUTLINE_DIR}/visual_indicator_background.png"),
             points: square,
             closed: true,
+            profile: crate::skate2_arrows::Profile::DEFAULT,
         };
         assert_eq!(arrows.ribbons, [ribbon], "the blue look");
         assert!(arrows.more.iter().any(|m| m == INDICATORS), "its style's file is loaded");
@@ -1906,6 +1931,68 @@ mod tests {
         relay(&mut world, Outcome::Bailed);
         frame(&mut world);
         assert_eq!(turn_of(&world).cached, Some(0));
+    }
+
+    /// Audit 11-24: the attempt's own result, arriving while this console is still behind that attempt's fade (the
+    /// attempter's console started it earlier), waits for the fade's end and counts then. Dropped, this console stayed
+    /// an attempt behind for the rest of the game.
+    #[test]
+    fn a_result_that_arrives_behind_the_fade_counts_after_it() {
+        let mut world = online_world(2, 1);
+        let mut now = frame(&mut world);
+        let t = turn_of(&world);
+        assert!(t.moving(now), "round_setup's fade is still on here");
+        relay(&mut world, Outcome::Bailed);
+        while now < t.since + DT {
+            now = frame(&mut world);
+        }
+        let t = turn_of(&world);
+        assert_eq!((t.cached, t.step), (Some(0), Step::Result(Some(Fail::Bailed))), "the leader's bail, once the fade is over");
+    }
+
+    /// Audit 11-24: a set trick counts only as this console's trick table reads it: an id the table does not know, or a
+    /// grind sent as a flip, is the leader's invalid trick, not a set nobody can copy.
+    #[test]
+    fn a_relayed_set_trick_is_read_from_this_consoles_trick_table() {
+        for (id, why) in [("made_up_trick", "an id the table does not know"), ("50_50", "a grind sent as a flip")] {
+            let mut world = online_world(2, 1);
+            let grind = ("ID_TRICK_GRIND_5050".to_owned(), "none".to_owned(), 4);
+            world.resource_mut::<SkateGame>().data.as_mut().unwrap().tricks.insert("50_50".into(), grind);
+            let mut now = frame(&mut world);
+            let t = turn_of(&world);
+            while now < t.since {
+                now = frame(&mut world);
+            }
+            relay(&mut world, Outcome::Landed { trick: trick(id, 0), kind: FLIP, spots: true });
+            frame(&mut world);
+            let t = turn_of(&world);
+            assert_eq!((t.set, t.step), (None, Step::Result(Some(Fail::Invalid))), "{why}");
+        }
+    }
+
+    /// Review 11-24: this console's own landing goes through the same trick-table reading before it is judged and sent,
+    /// so the attempter's console and every other read one thing: a trick the table lacks is sent as off the board,
+    /// not as a landing the others would read differently.
+    #[test]
+    fn a_local_landing_is_read_from_the_trick_table_before_it_is_sent() {
+        // This console is the leader (slot 0); one spot volume around the spawn.
+        let mut world = online_world(2, 0);
+        world.resource_mut::<SkateGame>().data.as_mut().unwrap().rules.rows.get_mut(ROW).unwrap().spot_volumes =
+            vec![Volume { min: [-1.; 3], max: [1.; 3] }];
+        let mut now = frame(&mut world);
+        let t = turn_of(&world);
+        while now < t.since.max(t.cut) {
+            now = frame(&mut world);
+        }
+        // The engine's own teleport is over (no core in this World takes it).
+        world.resource_mut::<Match>().teleport = None;
+        world.resource_mut::<Match>().outbox.clear();
+        let landed = Seen::Landed { tricks: vec!["made_up_trick"], turns: 0 };
+        world.resource_mut::<SkateGame>().seen.extend([Seen::LeftStart, Seen::Spot { index: 0, inside: true, air: true }, landed]);
+        frame(&mut world);
+        let sent: Vec<AttemptResult> = world.resource::<Match>().outbox.iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(sent.iter().map(|r| r.outcome.clone()).collect::<Vec<_>>(), [Outcome::OffBoard], "sent as the others read it");
+        assert_eq!(turn_of(&world).step, Step::Result(Some(Fail::Invalid)), "judged so here too");
     }
 
     /// M6 (online audit 10-06): the glue writes RepositionAI's fade to ChallengeFade every frame (B4: `step` never
@@ -2128,7 +2215,7 @@ mod tests {
             outlines: vec![],
         };
         let r: HashMap<String, Json> = results(&data, &row, &t, 1, None).into_iter().collect();
-        assert_eq!(r["HUDComponents.Results_GetLeaderboardDataBlock"][7], json!("#P0"));
+        assert_eq!(r["HUDComponents.Results_GetLeaderboardDataBlock"][7], json!(crate::apt_text::literal("P0")));
         assert_eq!(r["Mission.GetCurrentPlayerPosition"], json!(2));
         assert_eq!(map_of("skate_indu_02"), Some("Industrial"));
         // Lead 10-06: the DLC row plays on Art_Gallery (it refused with "not this map"); skate_dwgh_01 has no ported map.
@@ -2138,6 +2225,33 @@ mod tests {
         for (id, map) in [("street_mmcp_01", "MaloofMoneyCup"), ("1up_bbpk_01", "BlackBoxPark"), ("otl_bbx_01", "BlackBoxPark"), ("vert_skp5_01", "University")] {
             assert_eq!(map_of(id), Some(map), "{id}");
         }
+    }
+
+    /// Audit 11-24: the board and the results show a player's name as written: a name spelling a string id or a button
+    /// tag is not looked up (a `#` text is, token by token).
+    #[test]
+    fn the_board_and_the_results_show_names_as_written() {
+        let names: Vec<String> = ["ID_ONLINE_KICKED_BY_GAME_HOST", "<B:A> me"].map(String::from).to_vec();
+        let want: Vec<Json> = names.iter().map(|n| json!(crate::apt_text::literal(n))).collect();
+        let t = Turn::new(names, true, setup(), 0, 0.);
+        let row = Row {
+            title: "T".into(),
+            online: true,
+            time_limit: LIMIT,
+            intro: None,
+            spawn: Locator { matrix: [[0.; 4]; 4], slots: vec![] },
+            wait: Locator { matrix: [[0.; 4]; 4], slots: vec![] },
+            start_volume: None,
+            spot_volumes: vec![],
+            visual_indicators: vec![],
+            outlines: vec![],
+        };
+        let data = blank();
+        let b: HashMap<&str, Json> = board(&data, &row, &t, 1, 0.).into_iter().collect();
+        assert_eq!(b["HUDComponents.Leaderboard_GetLeaderboardNameBlock"], json!(want), "the board");
+        let r: HashMap<String, Json> = results(&data, &row, &t, 1, None).into_iter().collect();
+        let block = &r["HUDComponents.Results_GetLeaderboardDataBlock"];
+        assert_eq!([&block[7], &block[15]], [&want[0], &want[1]], "the results (unranked: slot order)");
     }
 
     #[test]

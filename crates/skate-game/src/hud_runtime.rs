@@ -502,6 +502,21 @@ impl Runtime {
         self.vm.call_method(self.controller, method, vec![], &mut self.bindings)?;
         self.drain()
     }
+    /// SI7: Activate (true) / DeactivateMinimalScoringHUD (false) as the trick display's update (0x82666BC0) sends them:
+    /// SetState 20 / 21, 22 / 23, 24 / 25 for the element's +0x8D, +0x8E, +0x8F, which the HUD provider (0x82578A80)
+    /// clears for 49 and sets for 50. Skate 3's trickdisplay2 hides (20, 24) or shows (21, 25) multiplier_mc and
+    /// mcScoreModes.mcScore; 22 / 23 have no case. Nothing where the movie has no SetState.
+    pub fn minimal_scoring(&mut self, minimal: bool) -> Result<(), String> {
+        if matches!(self.vm.get(self.controller, "SetState"), Value::Undefined) {
+            return Ok(());
+        }
+        self.vm.begin_update();
+        for state in if minimal { [20., 22., 24.] } else { [21., 23., 25.] } {
+            self.vm.call_method(self.controller, "SetState", vec![Value::Number(state)], &mut self.bindings)?;
+            self.drain()?;
+        }
+        Ok(())
+    }
     /// One frame of a screen driven by calls rather than trick input (Skate 2's district card).
     pub fn advance(&mut self) -> Result<(), String> {
         self.vm.begin_update();
@@ -630,6 +645,25 @@ mod tests {
         for _ in 0..120 {
             runtime.update_skate2(input("", 0, false), false, false, false).unwrap();
         }
+    }
+
+    /// SI7: Skate 3's own trickdisplay2 (SKATE3_ASSET_ROOT private/hud): Activate / DeactivateMinimalScoringHUD hide and
+    /// show the multiplier and the trick score (SetState 20 / 22 / 24, then 21 / 23 / 25).
+    #[test]
+    #[ignore = "requires SKATE3_ASSET_ROOT (the install's assets, read only: the HUD movie)"]
+    fn the_minimal_scoring_hud_hides_the_multiplier_and_the_score() {
+        let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").unwrap()).join("private/hud");
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("runtime/trickdisplay.json")).unwrap()).unwrap();
+        let mut runtime = Runtime::load(&json, input("", 0, false)).unwrap();
+        let shown = |r: &Runtime| {
+            let at = |path: &[&str]| clip(r, &[&["trickdisplay2", "mScreen"], path].concat()).2;
+            (at(&["multiplier_mc"]), at(&["mcScoreModes", "mcScore"]))
+        };
+        assert_eq!(shown(&runtime), (true, true), "a fresh movie shows both");
+        runtime.minimal_scoring(true).unwrap();
+        assert_eq!(shown(&runtime), (false, false), "49: the multiplier and the score hidden");
+        runtime.minimal_scoring(false).unwrap();
+        assert_eq!(shown(&runtime), (true, true), "50 (and the provider's Reset): both back");
     }
 
     /// The clip at `path` from `_global`: its 0-based timeline frame, the alpha multiplier its parent's timeline

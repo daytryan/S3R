@@ -430,3 +430,16 @@ fn switch_parts_return_cpu_memory() {
         live(&format!("{cycle} test world committed"));
     }
 }
+
+/// Boot speed 11-04: the startup map's early read goes to the loader that asks for that path, once; a loader asking
+/// for another path reads its own (the early one is let go).
+#[test]
+fn the_early_map_read_goes_only_to_its_own_path() {
+    let missing = std::env::temp_dir().join(format!("s3r-no-such-map-{}.skate", std::process::id()));
+    prefetch(missing.clone());
+    assert!(prefetched(std::path::Path::new("other.skate")).is_none(), "another path reads its own");
+    assert!(prefetched(&missing).is_none(), "and the early read was let go");
+    prefetch(missing.clone());
+    assert!(matches!(prefetched(&missing), Some(Err(_))), "its own path gets the early read's result");
+    assert!(prefetched(&missing).is_none(), "once");
+}

@@ -100,9 +100,22 @@ fn push_root(remote: &mut Remote, captured: u64, received: u64, pose: skate_net:
     if remote.roots.back().is_some_and(|r| r.captured >= captured as f64 / 1000.) {
         return;
     }
+    let n = remote.roots.len();
     if remote.roots.back().is_some_and(|p| {
         let gap = (captured as f64 / 1000. - p.captured) as f32;
-        Vec3::from_array(p.pose.p).distance(Vec3::from_array(pose.p)) > 10. + FAST_SKATER * gap
+        let jump = Vec3::from_array(p.pose.p).distance(Vec3::from_array(pose.p));
+        // Audit 11-24 (M-I1): between close samples, judged by the skater's own speed (its fastest part in the last
+        // BODY, or how fast it came from the sample before) and room for 20 m/s2, so a short reset snaps too. Not while
+        // driving (`send`'s seated bit): a car's root is written per frame, so two BODYs of a long frame can repeat it.
+        let seated = remote.body.enabled & (1u64 << 62) != 0;
+        match n.checked_sub(2).map(|i| &remote.roots[i]).filter(|_| gap <= 0.25 && !seated) {
+            Some(o) => {
+                let paced = Vec3::from_array(o.pose.p).distance(Vec3::from_array(p.pose.p)) / ((p.captured - o.captured) as f32).max(1e-3);
+                let parts = remote.body.bodies.iter().map(|b| Vec3::from_array(b.velocity).length()).fold(0., f32::max);
+                jump > 2. + 1.5 * paced.max(parts) * gap + 10. * gap * gap
+            }
+            None => jump > 10. + FAST_SKATER * gap,
+        }
     }) {
         remote.roots.clear();
         remote.poses.clear();
@@ -121,8 +134,20 @@ struct Remote {
     visual_since: u64,
     body: BodyState,
     body_at: Instant,
+    /// `body`'s sim time (s), and the playout time its skater was last drawn at (render::present) with when.
+    body_time: f64,
+    drawn: Option<(f64, Instant)>,
     body_seq: u32,
     pose_seq: u32,
+}
+/// How far (s) from `remote.body` its collision proxies go ([`prepare`]): to where its skater is drawn, else ahead by
+/// the time since it arrived.
+fn proxy_age(remote: &Remote) -> f32 {
+    match remote.drawn {
+        // Audit 11-24 (M-I2): the drawn skater plays 80-120 ms behind its newest BODY; the proxy was 0.6-1.4 m ahead.
+        Some((time, at)) => ((time + at.elapsed().as_secs_f64() - remote.body_time) as f32).clamp(-0.15, 0.05),
+        None => remote.body_at.elapsed().as_secs_f32().min(0.05),
+    }
 }
 /// The remote skaters follow the session's actors: made on an actor's first BODY, fed every new BODY / POSE sample.
 fn sync_remotes(remotes: &mut BTreeMap<u64, Remote>, lobby: &Session, rig: u64, anchors: &[usize], now: u64) {
@@ -150,6 +175,8 @@ fn sync_remotes(remotes: &mut BTreeMap<u64, Remote>, lobby: &Session, rig: u64, 
                 visual_since: 0,
                 body: initial,
                 body_at: Instant::now(),
+                body_time: 0.,
+                drawn: None,
                 body_seq: 0,
                 pose_seq: 0,
             });
@@ -165,6 +192,7 @@ fn sync_remotes(remotes: &mut BTreeMap<u64, Remote>, lobby: &Session, rig: u64, 
             };
             push_root(remote, revision.state.captured, revision.received, state.root);
             remote.body = state;
+            remote.body_time = revision.state.captured as f64 / 1000.;
             remote.body_at =
                 Instant::now() - Duration::from_millis(now.saturating_sub(revision.received));
             remote.body_seq = revision.seq;
@@ -247,11 +275,15 @@ pub(crate) struct Multiplayer {
     pub(crate) join_error: String,
     /// Audit 10-24: the Steam relay stopped mid-session and we left it (online_roster says so in the event log).
     pub(crate) steam_lost: bool,
+    /// Since when a Steam session has had no host ([`HOST_SILENT`]).
+    host_silent: Option<Instant>,
     /// Not retail (user 10-25): the server browser listing Host Actions set, for every Steam lobby we own this game run
     /// ([`Multiplayer::publish_details`]).
     pub(crate) details: skate_net::directory::Details,
-    /// What went to which lobby, and when.
-    details_sent: Option<(u64, skate_net::directory::Details, Instant)>,
+    /// What went to which lobby, and when (None: the listing a migration left, sent again only once changed).
+    details_sent: Option<(u64, skate_net::directory::Details, Option<Instant>)>,
+    /// The player's own `details` while a migrated lobby's stand in for them; back at [`Multiplayer::leave`].
+    own_details: Option<skate_net::directory::Details>,
 }
 impl Multiplayer {
     /// Tests only: in session `lobby`, with no transport and no skater rig.
@@ -290,8 +322,10 @@ impl Multiplayer {
             join_failed: false,
             join_error: String::new(),
             steam_lost: false,
+            host_silent: None,
             details: Default::default(),
             details_sent: None,
+            own_details: None,
         }
     }
     pub(crate) fn diagnostic_summary(&self) -> String {
@@ -341,9 +375,12 @@ impl Multiplayer {
             return false;
         }
         let now = self.now_ms();
-        self.lobby
-            .as_mut()
-            .is_some_and(|l| l.publish_application(key, value, now))
+        self.lobby.as_mut().is_some_and(|l| {
+            // Audit 11-09: 32 of a player's record keys stay free for the game's own. A removed mod record keeps its
+            // key (empty), so a mod going through many objects used them all up and its player could never ready up.
+            let records = &l.actors[&l.local].application;
+            (records.contains_key(key) || records.len() < skate_net::lobby::MAX_APP_KEYS - 32) && l.publish_application(key, value, now)
+        })
     }
     pub(crate) fn session_mut(&mut self) -> Option<&mut Session> {
         self.lobby.as_mut()
@@ -352,7 +389,7 @@ impl Multiplayer {
         self.lobby.as_ref()
     }
     /// Voice chat (user 10-26): where ours goes (verified links, less the `exclude`d endpoints) and whose we take.
-    pub(crate) fn voice_route(&self, exclude: impl Fn(u64) -> bool) -> Option<skate_net::voice::VoiceRoute> {
+    pub(crate) fn voice_route(&self, exclude: impl Fn(u64, u64) -> bool) -> Option<skate_net::voice::VoiceRoute> {
         self.lobby.as_ref().map(|l| l.voice_route(exclude))
     }
     pub(crate) fn voice_listen(&self) -> Option<skate_net::voice::VoiceListen> {
@@ -512,9 +549,10 @@ impl Multiplayer {
     fn publish_details(&mut self) {
         const AGAIN: Duration = Duration::from_secs(5);
         let Some((room, _)) = self.room.filter(|_| self.lobby.as_ref().is_some_and(|l| l.is_host())) else { return };
-        let due = (self.details_sent.as_ref()).is_none_or(|(lobby, sent, at)| *lobby != room || *sent != self.details || at.elapsed() >= AGAIN);
+        let due = (self.details_sent.as_ref())
+            .is_none_or(|(lobby, sent, at)| *lobby != room || *sent != self.details || at.is_some_and(|at| at.elapsed() >= AGAIN));
         if due && self.transport.as_mut().is_some_and(|t| t.details(&self.details)) {
-            self.details_sent = Some((room, self.details.clone(), Instant::now()));
+            self.details_sent = Some((room, self.details.clone(), Some(Instant::now())));
         }
     }
     /// In a session and hearing from at least one other player: a join is complete.
@@ -540,6 +578,10 @@ impl Multiplayer {
         self.host_code.clear();
         self.room = None;
         self.joining = false;
+        // Audit 11-24 (M1): a migrated lobby's listing was only lent; every session of ours starts after a leave.
+        if let Some(own) = self.own_details.take() {
+            self.details = own;
+        }
         self.status = "Offline. Steam is only needed for Steam multiplayer.".into();
     }
     /// Leave, and stop the Steam relay too (3.3: signed out, nothing of ours keeps Steam showing us in a game; audit
@@ -709,6 +751,8 @@ pub(crate) fn engaged(world: &World) -> bool {
     world.get_resource::<Online>().is_some_and(|o| o.0)
 }
 
+/// A Steam session whose host has been lost this long, with no new one from Steam, is left.
+const HOST_SILENT: Duration = Duration::from_secs(30);
 /// The Steam relay's status once it can no longer serve (transport::Steam).
 fn relay_down(status: &str) -> bool {
     status.starts_with("ERROR") || status.contains("stopped") || status.contains("did not respond")
@@ -798,8 +842,10 @@ impl Plugin for MultiplayerPlugin {
             join_failed: false,
             join_error: String::new(),
             steam_lost: false,
+            host_silent: None,
             details: Default::default(),
             details_sent: None,
+            own_details: None,
         };
         if let Some(bind) = config
             .multiplayer
@@ -837,6 +883,7 @@ impl Plugin for MultiplayerPlugin {
             )
             .add_systems(FixedUpdate, send.after(SimulationSet::Physics))
             .init_resource::<appearance::Appearances>()
+            .add_systems(Startup, appearance::claim_cache)
             .add_systems(Last, (appearance::cleanup, leave_on_exit))
             .add_systems(Update, appearance::sync.before(render::spawn))
             .add_plugins(render::RemoteRenderPlugin);
@@ -925,8 +972,28 @@ fn receive(mut net: ResMut<Multiplayer>) {
                 if net.room != Some((room, owner)) {
                     let host = (owner != own).then_some(owner);
                     if net.room.is_some_and(|(id, _)| id == room) {
+                        // Audit 11-09: a kick takes a player out of the session, not out of the Steam lobby, and Steam
+                        // may pick them as its next owner: followed, a kicked player was everyone's host.
+                        if host.is_some_and(|h| net.lobby.as_ref().is_some_and(|s| s.is_banned(h))) {
+                            warn!("MULTIPLAYER_OWNER_BANNED lobby={room}");
+                            net.leave();
+                            net.steam_lost = true;
+                            return;
+                        }
                         if let Some(session) = &mut net.lobby {
                             session.migrate(host, now);
+                        }
+                        // Audit 11-24 (M1): Steam keeps the old host's listing; ours went out at once (shown again,
+                        // renamed). All we know of it is a browser row (listed then), else it stays unlisted.
+                        if host.is_none() {
+                            let row = net.browser_rows.iter().find(|r| r.id == room);
+                            let inherited = row.map_or(skate_net::directory::Details { listed: false, ..Default::default() }, |r| {
+                                skate_net::directory::Details { name: r.name.clone(), description: r.description.clone(), listed: true }
+                            });
+                            // The player's own stay for their next lobby (leave puts them back).
+                            let own = std::mem::replace(&mut net.details, inherited);
+                            net.own_details.get_or_insert(own);
+                            net.details_sent = Some((room, net.details.clone(), None));
                         }
                         info!(
                             "MULTIPLAYER_HOST_MIGRATED lobby={room} owner={owner} local_host={}",
@@ -960,6 +1027,16 @@ fn receive(mut net: ResMut<Multiplayer>) {
         net.leave();
         // Steam closed: online_menu says so once the presence helper notices (one popup, not two).
         net.steam_lost = provider != skate_net::directory::STEAM_CLOSED;
+        return;
+    }
+    // Audit 11-09: the host gone (5 s of silence, or its goodbye) and Steam naming no new one: the session stood frozen
+    // without a word (a Direct session ends at once: online_roster).
+    if !(net.room.is_some() && net.lobby.as_ref().is_some_and(|l| l.host_lost)) {
+        net.host_silent = None;
+    } else if net.host_silent.get_or_insert_with(Instant::now).elapsed() > HOST_SILENT {
+        warn!("MULTIPLAYER_HOST_SILENT");
+        net.leave();
+        (net.host_silent, net.steam_lost) = (None, true);
         return;
     }
     let Some(lobby) = &mut net.lobby else {
@@ -1056,7 +1133,7 @@ pub(crate) fn prepare(
                 &net.schema,
                 &physics,
                 &skater,
-                remote.body_at.elapsed().as_secs_f32().min(0.05),
+                proxy_age(remote),
             );
         }
     }
@@ -1128,7 +1205,12 @@ fn sim_stamp(net: &Multiplayer, real: &Time<Real>, fixed: &Time<Fixed>) -> u64 {
         return net.now_ms();
     }
     let frame = real.last_update().map_or(net.now_ms(), |at| at.saturating_duration_since(net.started).as_millis() as u64);
-    frame.saturating_sub(fixed.overstep().min(Duration::from_millis(100)).as_millis() as u64)
+    stamp(frame, fixed.overstep())
+}
+/// The sim time (ms) of a frame starting at `frame` with `overstep` of it not stepped yet ([`sim_stamp`]). Audit 11-24
+/// (M-M3): unclamped (100 ms stamped a hitch's catch-up steps alike); at most Time<Virtual>'s 250 ms online.
+fn stamp(frame: u64, overstep: Duration) -> u64 {
+    frame.saturating_sub(overstep.as_millis() as u64)
 }
 fn send(
     mut net: ResMut<Multiplayer>,
@@ -1277,7 +1359,7 @@ mod tests {
         let at = |x: f32| skate_net::Pose { p: [x, 0., 0.], q: [0., 0., 0., 1.] };
         let body = BodyState { root: at(0.), enabled: 0, bodies: vec![] };
         let now = Instant::now();
-        let mut r = Remote { roots: VecDeque::new(), poses: VecDeque::new(), epoch: 0, visual_since: 0, body, body_at: now, body_seq: 0, pose_seq: 0 };
+        let mut r = Remote { roots: VecDeque::new(), poses: VecDeque::new(), epoch: 0, visual_since: 0, body, body_at: now, body_time: 0., drawn: None, body_seq: 0, pose_seq: 0 };
         push_root(&mut r, 1_000, 1_000, at(0.));
         push_root(&mut r, 2_000, 2_000, at(15.));
         assert_eq!(r.epoch, 0, "15 m in a second: skating");
@@ -1285,6 +1367,165 @@ mod tests {
         assert_eq!(r.epoch, 1, "15 m in 50 ms: a teleport");
         push_root(&mut r, 3_050, 3_050, at(330.));
         assert_eq!(r.epoch, 2, "300 m in a second: a teleport");
+    }
+
+    /// A remote skater for `push_root` tests whose last BODY had every part moving at `speed` m/s.
+    fn remote_moving(speed: f32) -> Remote {
+        let pose = skate_net::Pose { p: [0.; 3], q: [0., 0., 0., 1.] };
+        let body = BodyState { root: pose, enabled: 0, bodies: vec![skate_net::Body { pose, velocity: [speed, 0., 0.], angular: [0.; 3] }; 33] };
+        Remote { roots: VecDeque::new(), poses: VecDeque::new(), epoch: 0, visual_since: 0, body, body_at: Instant::now(), body_time: 0., drawn: None, body_seq: 0, pose_seq: 0 }
+    }
+
+    /// Online audit 11-24 (M-I1): a marker reset or respawn a few metres away was drawn as a slide (only a jump past
+    /// 10 m + 30 m/s counted). Judged by how fast the skater was going, a short one is a teleport; honest movement never
+    /// is, with the last BODY's speed as stale as it gets (it is not updated here).
+    #[test]
+    fn a_short_teleport_is_not_drawn_as_a_slide() {
+        let at = |(x, y): (f32, f32)| skate_net::Pose { p: [x, y, 0.], q: [0., 0., 0., 1.] };
+        let mut r = remote_moving(5.);
+        for (k, x) in [0., 0.25, 0.5].into_iter().enumerate() {
+            push_root(&mut r, 1_000 + 50 * k as u64, 1_000 + 50 * k as u64, at((x, 0.)));
+        }
+        assert_eq!(r.epoch, 0, "rolling at 5 m/s, a sample every 50 ms");
+        push_root(&mut r, 1_150, 1_150, at((-5.5, 0.)));
+        assert_eq!(r.epoch, 1, "a marker reset 6 m back is a teleport");
+        // (what, the BODY's speed m/s, ms between samples, where at t s).
+        let honest: [(&str, f32, u64, fn(f32) -> (f32, f32)); 6] = [
+            ("a 30 m/s bomb at 20 Hz", 30., 50, |t| (30. * t, 0.)),
+            ("a fall from rest at 20 Hz", 0., 50, |t| (0., -4.9 * t * t)),
+            ("a fall from rest at the crowd's 3 Hz", 0., 333, |t| (0., -4.9 * t * t)),
+            ("a car at 25 m/s, its skater's parts still, at 3 Hz", 0., 333, |t| (25. * t, 0.)),
+            ("a car setting off at 8 m/s2 at 20 Hz", 0., 50, |t| (4. * t * t, 0.)),
+            ("a far one at 15 m/s once a second", 15., 1000, |t| (15. * t, 0.)),
+        ];
+        for (what, speed, every, path) in honest {
+            let mut r = remote_moving(speed);
+            for k in 0..=3000 / every {
+                push_root(&mut r, 1_000 + k * every, 1_000 + k * every, at(path((k * every) as f32 / 1000.)));
+            }
+            assert_eq!(r.epoch, 0, "{what}: followed, not teleported");
+        }
+    }
+
+    /// Review 11-24 (M-I1): a driver's root is the car's, written once a frame (vehicles::present) and read by every
+    /// fixed step's BODY, so two samples can carry the same root and the next one the whole move: a car at 40 m/s
+    /// moving 2.4 m right after a repeat looked like a teleport. A seated skater keeps the old allowance.
+    #[test]
+    fn a_seated_remote_at_40_m_s_is_followed_not_snapped() {
+        let at = |x: f32| skate_net::Pose { p: [x, 0., 0.], q: [0., 0., 0., 1.] };
+        let mut r = remote_moving(0.);
+        r.body.enabled = 1u64 << 62;
+        for k in 0..50u64 {
+            let (t, x) = (1_000 + 60 * k, 2.4 * k as f32);
+            push_root(&mut r, t, t, at(x));
+            push_root(&mut r, t + 10, t + 10, at(x));
+        }
+        assert_eq!(r.epoch, 0, "followed");
+    }
+
+    /// Online audit 11-24 (M-M3): after a 200 ms hitch the fixed steps catching up were stamped alike (the time not yet
+    /// stepped was clamped to 100 ms), so the remote skater lurched. Each step keeps its own sim time, in order.
+    #[test]
+    fn the_steps_after_a_hitch_each_keep_their_own_stamp() {
+        let (frame, step) = (10_000, Duration::from_secs_f64(1. / 60.));
+        let (mut left, mut last) = (Duration::from_millis(200), None);
+        // Time<Fixed>::expend: each step takes its timestep off the overstep before it runs.
+        while let Some(after) = left.checked_sub(step) {
+            left = after;
+            let at = stamp(frame, left);
+            assert_eq!(at, frame - left.as_millis() as u64, "{left:?} not stepped yet");
+            assert!(last.is_none_or(|l| at > l), "{at} after {last:?}");
+            last = Some(at);
+        }
+    }
+
+    /// Online audit 11-24 (M-I2): with collisions on, a remote skater's collision proxy went ahead of its newest BODY
+    /// while the skater drawn plays 80-120 ms behind it (render::present): 0.6-1.4 m ahead of what we see. It goes where
+    /// the skater is drawn, at most 0.15 s back.
+    #[test]
+    fn a_collision_proxy_stands_where_the_skater_is_drawn() {
+        let mut r = remote_moving(10.);
+        r.body_time = 20.;
+        r.drawn = Some((19.9, Instant::now()));
+        assert!((proxy_age(&r) + 0.1).abs() < 0.01, "drawn 0.1 s behind its BODY: {}", proxy_age(&r));
+        r.drawn = Some((18., Instant::now()));
+        assert!((proxy_age(&r) + 0.15).abs() < 1e-3, "at most 0.15 s back: {}", proxy_age(&r));
+        r.drawn = None;
+        assert!((0. ..=0.05).contains(&proxy_age(&r)), "not drawn yet: from when it arrived");
+    }
+
+    /// A Steam relay for `receive` tests: hands out the events queued in `events` and keeps each server browser listing
+    /// it is given.
+    struct Relay {
+        events: Vec<skate_net::directory::Response>,
+        details: std::sync::Arc<std::sync::Mutex<Vec<skate_net::directory::Details>>>,
+    }
+    impl transport::Transport for Relay {
+        fn send(&mut self, _: u64, _: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn receive(&mut self) -> std::io::Result<Vec<(u64, Vec<u8>)>> {
+            Ok(vec![])
+        }
+        fn status(&self) -> String {
+            "READY 2".into()
+        }
+        fn events(&mut self) -> Vec<skate_net::directory::Response> {
+            std::mem::take(&mut self.events)
+        }
+        fn details(&mut self, details: &skate_net::directory::Details) -> bool {
+            self.details.lock().unwrap().push(details.clone());
+            true
+        }
+    }
+
+    /// Online audit 11-24 (M1): Steam made a guest the host of a lobby the old host had hidden from the server browser
+    /// and named, and the new host at once published its own listing: shown again, under its name (one it gave a lobby
+    /// of its own earlier). It now sends none until it changes one itself; then it lists the lobby only if it knew it
+    /// listed (a row of it in its browser).
+    #[test]
+    fn a_new_host_leaves_the_old_hosts_listing_until_it_changes_it() {
+        let migrate = |rows: Vec<Row>| {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+            let info = Info { id: 20, map: 1, rig: 2, physics: 3, appearance: 4 };
+            let mut net = Multiplayer::for_test(Session::new(7, info, Some(1)));
+            (net.room, net.browser_rows) = (Some((900, 1)), rows);
+            net.details.name = "My old lobby".into();
+            let owner = skate_net::directory::Response { request: 0, event: Event::Owner { lobby: 900, owner: 2, own: 2 } };
+            net.transport = Some(Box::new(Relay { events: vec![owner], details: sent.clone() }));
+            let mut app = App::new();
+            app.insert_resource(net).add_systems(Update, receive);
+            for _ in 0..5 {
+                app.update();
+            }
+            assert!(app.world().resource::<Multiplayer>().session().is_some_and(Session::is_host), "Steam made us the host");
+            let early = sent.lock().unwrap().clone();
+            assert!(early.is_empty(), "the old host's listing stays as it was: {early:?}");
+            app.world_mut().resource_mut::<Multiplayer>().details.name = "Park".into();
+            app.update();
+            (app, sent)
+        };
+        let (mut app, sent) = migrate(vec![]);
+        let hidden = sent.lock().unwrap().clone();
+        assert_eq!(hidden.len(), 1, "its own change goes out");
+        assert_eq!((hidden[0].name.as_str(), hidden[0].listed), ("Park", false), "never listed by a host that didn't know it listed");
+        // Review 11-24: the lobby it hosts next goes out under the player's own listing, not the borrowed one.
+        sent.lock().unwrap().clear();
+        {
+            let mut net = app.world_mut().resource_mut::<Multiplayer>();
+            net.leave();
+            let owner = skate_net::directory::Response { request: 0, event: Event::Owner { lobby: 901, owner: 2, own: 2 } };
+            net.transport = Some(Box::new(Relay { events: vec![owner], details: sent.clone() }));
+        }
+        for _ in 0..3 {
+            app.update();
+        }
+        let next = sent.lock().unwrap().clone();
+        assert!(!next.is_empty() && next.iter().all(|d| d.name == "My old lobby" && d.listed), "{next:?}");
+        let row = Row { id: 900, map: "Park".into(), players: 2, capacity: 10, compatible: true, ping: None, mode: String::new(), name: "Bowl".into(), description: "Come".into() };
+        let listed = migrate(vec![row]).1.lock().unwrap().clone();
+        assert_eq!(listed.len(), 1);
+        assert_eq!((listed[0].name.as_str(), listed[0].description.as_str(), listed[0].listed), ("Park", "Come", true), "known listed: kept so");
     }
 
     /// Audit 10-28 #7: when only our link to one member died, the host still listed it, and its skater stood frozen on
@@ -1381,7 +1622,7 @@ mod tests {
         host.receive(99, &hello, 1);
         assert_eq!(host.stats.invalid, 1, "still refused, never misread");
         assert_eq!(host.mismatch, Some(*b"08"));
-        assert!(host.notice.contains("version 08") && host.notice.contains("this build 18"), "{}", host.notice);
+        assert!(host.notice.contains("version 08") && host.notice.contains("this build 19"), "{}", host.notice);
         host.notice.clear();
         host.receive(99, &hello, 2);
         assert!(host.notice.is_empty(), "said once");
@@ -1399,7 +1640,7 @@ mod tests {
         // Not another game's or a garbled datagram.
         let mut quiet = Session::new(7, info(1), None);
         hello[..8].copy_from_slice(b"SK8NET\x1b\n"); // Q12: a stranger's bytes never reach the screen
-        for junk in [&b"XXXXXXXX"[..], b"SK8NE", b"SK8NET18", &hello] { // 18: ours, truncated
+        for junk in [&b"XXXXXXXX"[..], b"SK8NE", b"SK8NET19", &hello] { // 19: ours, truncated
             quiet.receive(99, junk, 1);
         }
         assert_eq!((quiet.mismatch, quiet.notice.as_str()), (None, ""));

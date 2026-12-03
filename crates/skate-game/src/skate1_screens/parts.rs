@@ -2,7 +2,8 @@
 //! overlays' VMs see those components as undefined. RETAIL AS (scratch/as):
 //! - hudobjective on `objectivehud`;
 //! - the tutorial overlay's controller lines on `tutorial`;
-//! - hud_action_overlay on `actionoverlay` + `inkaction`.
+//! - hud_action_overlay on `actionoverlay` + `inkaction`;
+//! - hud_film_challenge_overlay on `filmtreatment`.
 use super::Card;
 use crate::{
     apt_screen::Screen,
@@ -11,6 +12,20 @@ use crate::{
     skate1_online_hud::{clip_call, go, method, put},
 };
 use serde_json::Value as Json;
+
+/// hud_film_challenge_overlay on its 'film' component: SetState(3), the replay review, plays filmtreatment's 'intro'
+/// (whose first frame shows it) and sets mcReplayText to ID_COMMON_REPLAY_CAPS; Show(false) (SetState 0) plays its
+/// 'outro', which hides it at its end. Screen_EdgeOffset is 0 (apt_screen), so never the '43' labels.
+pub(crate) fn film_treatment(s: &mut Screen, state: i64) -> Result<(), String> {
+    match state {
+        3 => {
+            go(s, "", "intro")?;
+            put(s, "mcReplayText.labelText", "text", Value::Text("ID_COMMON_REPLAY_CAPS".into()))
+        }
+        0 => go(s, "", "outro"),
+        _ => Ok(()),
+    }
+}
 
 /// objectivehud's three result rows.
 const RESULTS: usize = 3;
@@ -354,6 +369,15 @@ impl Action {
             _ => return Ok(()),
         };
         put(a, LABEL, "text", Value::Text(label.into()))?;
+        self.show(a, ink, true)?;
+        game_icon(a, ICON, icon)
+    }
+
+    /// State 16 Teleporter (hud_action_overlay kActionOverlayState_Teleporter): Mission.GetTeleportOverlayTitle on the
+    /// panel and Mission.GetTeleportOverlayIconString's icon (elevator, chal_xgames, misc_planb).
+    pub(crate) fn set_teleporter(&mut self, a: &mut Screen, ink: Option<&mut Screen>, label: &str, icon: &str) -> Result<(), String> {
+        // Already English (s1_teleporters): shown as written, never looked up as a string id.
+        put(a, LABEL, "text", Value::Text(crate::apt_text::literal(label)))?;
         self.show(a, ink, true)?;
         game_icon(a, ICON, icon)
     }

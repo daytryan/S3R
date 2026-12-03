@@ -1425,11 +1425,18 @@ def skate_indicators(disc, vault, rows, out):
                          for r in rows.values() for c in r["visual_indicators"] if c["matrix"]}}
 
 
+def swatch(name):
+    """A colour swatch of vitextures.rx2: a tint whose alpha is unused, so it is written opaque. The backgrounds keep the disc's
+    alpha (visual_indicator_background and every visual_indicator_bg_*: 0 at the ribbon's edges, 255 along its middle), which
+    spline_darkenPS blends with (1108d P8: the bg_ swatches were made opaque, an opaque band under every career indicator)."""
+    return name.startswith("visual_indicator_") and not name.startswith(("visual_indicator_background", "visual_indicator_bg_"))
+
+
 def indicator_looks(disc, vault, looks, out):
     """Per indicator type key (`looks`: (type, style) pairs) its outline (miscload.big visual_indicators_sk82.rx2, the
     type's model's asset), per style key its textures and tint (miscboot.big vitextures.rx2), through the
     skatercollections vault, read as skate2port/old_death_race.py reads Skate 2's. Writes out/indicator/<texture>.png and
-    returns {"shapes", "styles"}."""
+    returns {"shapes", "styles", "profiles", "offsets"} (per type its visualindicators profile and its Offset)."""
     src = (TOOLS / "pipeline/skate2port/old_indicators.py")
     g = {"__file__": str(src), "__name__": "__old_indicators__"}
     argv, sys.argv = sys.argv, ["x", str(TOOLS.parent), "", str(out)]
@@ -1458,8 +1465,7 @@ def indicator_looks(disc, vault, looks, out):
             name = t.name.removesuffix(".Texture")
             if name.startswith(("visual_indicator_", "volume_indicator_")):
                 pixels = g["rgba"](t).copy()
-                # The colour swatches are tints (alpha unused); the background keeps its own.
-                if name.startswith("visual_indicator_") and name != "visual_indicator_background":
+                if swatch(name):
                     pixels[..., 3] = 255
                 g["Image"].fromarray(pixels).save(folder / f"{name}.png")
                 textures[t.name] = f"{name}.png"
@@ -1475,8 +1481,32 @@ def indicator_looks(disc, vault, looks, out):
     def shape(key):
         model = field(g["TYPE"], vault_key(key), "Hash_8D090C8B5931547A")[16:32]
         return outlines[field(g["MODEL"], vault_key(model), "Hash_1AFE1B981FB92727")]
-    return {"shapes": {k: shape(k) for k in sorted({r for r, _ in looks})},
-            "styles": {k: style(k) for k in sorted({s for _, s in looks})}}
+
+    def offset(key):
+        """The type's Offset (4374C0E6F4CB45ED, Vector3), turned by the locator's matrix onto it (0x827ABA68..0x827ABBA0)."""
+        o = field(g["TYPE"], vault_key(key), "Hash_4374C0E6F4CB45ED")
+        return list(struct.unpack(">3f", bytes.fromhex(o)[:12])) if o else [0.0, 0.0, 0.0]
+    types = sorted({r for r, _ in looks})
+    return {"shapes": {k: shape(k) for k in types},
+            "styles": {k: style(k) for k in sorted({s for _, s in looks})},
+            "profiles": {k: indicator_profile(field, vault_key, field(g["TYPE"], vault_key(k), "Hash_66FC5F54E2D8B317")[16:32]) for k in types},
+            "offsets": {k: offset(k) for k in types}}
+
+
+# The visualindicators profile (class 2F57F64DD2B4F257; skaterschema layout): +0x00 its graph (12 floats), +0x3C / +0x40 the
+# strip's two width parts, +0x44 the glow and +0x5C the darken intensity.
+PROFILE, PROFILE_GRAPH = "Hash_2F57F64DD2B4F257", "Hash_51573D0DA2F211E1"
+PROFILE_WIDTH, PROFILE_GLOW, PROFILE_DARKEN = ("Hash_284E9294277D21DC", "Hash_A6313118DF989363"), "Hash_031DE0F2619E2697", "Hash_1643BB6ADCDC41AD"
+
+
+def indicator_profile(field, vault_key, key):
+    """A visualindicators record (hex key) as the spline indicator's update hands it to the draw (0x827B1B70 / 0x827B2720):
+    half the strip, (+0x3C + +0x40) / 4; i_intensity, (+0x44 glow, +0x5C darken); i_clipvalues, the graph's (g4, g5 - g4, g6,
+    g7 - g6). `field` / `vault_key` are indicator_looks' (a record's field through its parents; a key's record name)."""
+    f = lambda name: struct.unpack(">f", bytes.fromhex(field(PROFILE, vault_key(key), name)))[0]  # noqa: E731
+    g = struct.unpack(">12f", bytes.fromhex(field(PROFILE, vault_key(key), PROFILE_GRAPH)))
+    return {"half": (f(PROFILE_WIDTH[0]) + f(PROFILE_WIDTH[1])) / 4, "intensity": [f(PROFILE_GLOW), f(PROFILE_DARKEN)],
+            "clip": [g[4], g[5] - g[4], g[6], g[7] - g[6]]}
 
 
 def race_heats(db, rel, own, binary, locators, volumes):

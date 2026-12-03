@@ -27,7 +27,7 @@ use std::{
 };
 
 /// Host objects the Skate 1/2 screens address beyond native_vm's.
-const NATIVES: [&str; 23] = [
+const NATIVES: [&str; 25] = [
     "HUDComponents",
     "Mission",
     // Skate 1's pro intro cards (intro_overlay.rs): pro_bioinfo_overlay's NIS.GetProInfo. Missing, the call went to an
@@ -60,6 +60,9 @@ const NATIVES: [&str; 23] = [
     // Skate 3's career reward screens (skate3_career::screens): unlock_milestone, unlockoverlay.
     "FERewardSummary",
     "coremenu",
+    // Skate 3's Free Play list and its Settings (skate3_career::freeplay): spawnskater, freeskate_options.
+    "SkaterSpawner",
+    "FreeSkateOption",
 ];
 /// A native the game answers as it is called (nucleus_tos's `tos.GetWordRange` clumps): `Object.Method` and the
 /// arguments; None falls back to the static answers.
@@ -170,7 +173,7 @@ fn lookup(answers: &HashMap<String, Json>, key: &str, args: &[Json]) -> Option<J
 
 /// `{i}` / `{i:fmt}` in a FELanguage format string replaced by `values[i]` (a text value's `^` breaks no line: only the
 /// format's own do).
-fn fill(mut text: String, values: &[Json]) -> String {
+pub(crate) fn fill(mut text: String, values: &[Json]) -> String {
     for (i, value) in values.iter().enumerate() {
         let value = value.as_str().map_or_else(|| value.to_string(), crate::apt_text::unbroken);
         let (open, mut from) = (format!("{{{i}"), 0);
@@ -270,10 +273,12 @@ pub(crate) struct Screen {
     sfx: Option<PathBuf>,
     /// The movie's own export root when its textures don't live under its layer's root ([`Screen::own_assets`]).
     assets: Option<PathBuf>,
+    /// A loadMovie child: drawn in clip `.1` of screen `.0` on its layer, placed after each advance ([`pin_children`]).
+    pub(crate) parent: Option<(String, &'static str)>,
 }
 
 /// Points every texture of `draws` at `root` (an absolute path wins over the canvas's layer root in `Path::join`).
-fn rooted(draws: &mut [Draw], root: &Path) {
+pub(crate) fn rooted(draws: &mut [Draw], root: &Path) {
     for draw in draws.iter_mut().filter(|d| !d.texture.is_empty()) {
         draw.texture = root.join(&draw.texture).to_string_lossy().into_owned();
     }
@@ -479,7 +484,7 @@ impl Screen {
                 _ => None,
             })
             .unwrap_or(root);
-        Ok(Self { vm, bindings, shapes, controller, placement: [1., 0., 0., 1., 0., 0.], sfx: None, assets: None })
+        Ok(Self { vm, bindings, shapes, controller, placement: [1., 0., 0., 1., 0., 0.], sfx: None, assets: None, parent: None })
     }
 
     /// What the movie gets back from `Object.Method`, or from `Object.Method(first argument)` for one argument
@@ -661,6 +666,19 @@ pub(crate) struct Screens {
     pub photo: bool,
 }
 impl Screens {
+    /// STAGE1-E2E: every layer of [`setup`] on a canvas that draws nothing, the career's at `career_root` (the export
+    /// the test reads); [`advance_headless`] runs them.
+    #[cfg(test)]
+    pub(crate) fn headless(asset_root: &Path, career_root: &Path) -> Self {
+        let layers = GAMES
+            .iter()
+            .map(|&(folder, layer, _)| {
+                let root = if folder == CAREER_FOLDER { career_root.join("screens") } else { asset_root.join(folder) };
+                Layer { canvas: Canvas::headless(root.clone(), layer), root, open: BTreeMap::new(), extra: BTreeMap::new(), modal: false, shows: false }
+            })
+            .collect();
+        Self { layers, accumulated: 0., photo: false }
+    }
     /// "layer/name" of every open screen (SKATE_PERF_MODES census).
     pub fn census(&self) -> Vec<String> {
         self.layers.iter().enumerate().flat_map(|(i, l)| l.open.keys().map(move |n| format!("{}/{n}", i + 1))).collect()
@@ -807,9 +825,54 @@ fn fe_fallback(slot: usize, played: bool, key: &str) -> Option<u64> {
     (!played && slot + 1 == ONLINE as usize).then(|| crate::core_menu_runtime::fe_sound_id(key))
 }
 
+/// loadMovie children follow their parent's clip on the frame it moved (the medical bill's X-ray slides in with its
+/// card): placed after the advance, before the draws.
+pub(crate) fn pin_children(open: &mut BTreeMap<String, Screen>) {
+    let placed: Vec<(String, [f32; 6])> = (open.iter())
+        .filter_map(|(name, s)| {
+            let (parent, clip) = s.parent.as_ref()?;
+            let p = open.get(parent)?;
+            Some((name.clone(), p.stage_matrix(p.clip(clip)?)))
+        })
+        .collect();
+    for (name, m) in placed {
+        if let Some(s) = open.get_mut(&name) {
+            s.place(m);
+        }
+    }
+}
+
 /// Advances every open screen on real time (they animate while the game is paused) and draws them. A screen that
 /// fails is closed with an error, never stopping the game.
 #[allow(clippy::too_many_arguments)]
+/// STAGE1-E2E: [`render`]'s advance with no drawing: every open screen steps its 60 Hz frames, its sounds are
+/// dropped, a screen that stops is closed (logged), child screens stay pinned.
+#[cfg(test)]
+pub(crate) fn advance_headless(mut screens: ResMut<Screens>, real: Res<Time<Real>>) {
+    let screens = &mut *screens;
+    screens.accumulated = (screens.accumulated + real.delta_secs()).min(4. * FRAME);
+    let mut frames = 0;
+    while screens.accumulated >= FRAME {
+        screens.accumulated -= FRAME;
+        frames += 1;
+    }
+    for layer in &mut screens.layers {
+        let mut failed = Vec::new();
+        for (name, screen) in &mut layer.open {
+            let result = (0..frames).try_for_each(|_| screen.advance());
+            screen.bindings.sounds.clear();
+            if let Err(error) = result {
+                error!("Screen {name} stopped: {error}");
+                failed.push(name.clone());
+            }
+        }
+        for name in failed {
+            layer.open.remove(&name);
+        }
+        pin_children(&mut layer.open);
+    }
+}
+
 pub(crate) fn render(
     mut commands: Commands,
     screens: Option<ResMut<Screens>>,
@@ -852,6 +915,7 @@ pub(crate) fn render(
         for name in failed.drain(..) {
             layer.open.remove(&name);
         }
+        pin_children(&mut layer.open);
         // perf 10-18: the canvas keeps last frame's draws while nothing in them changed.
         let shown = drawn(hidden, layer.modal, photo);
         let key = if shown {
@@ -917,6 +981,132 @@ fn drawn(menu_open: bool, modal: bool, photo: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// P13b-GLYPHS: every exported APT screen under SCREEN_RENDER_ROOT (each `runtime/<movie>.json` manifest), loaded alone
+    /// with no answers and advanced 30 frames, rastered to SCREEN_RENDER_OUT/<path>.png, to compare an export before and
+    /// after a change. A screen that fails to load or advance is listed, not fatal (the same both sides).
+    #[test]
+    #[ignore = "needs SCREEN_RENDER_ROOT and SCREEN_RENDER_OUT"]
+    fn every_exported_screen_renders() {
+        let root = std::path::PathBuf::from(std::env::var("SCREEN_RENDER_ROOT").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("SCREEN_RENDER_OUT").unwrap());
+        let manifests = manifests(&root);
+        let (mut drawn, mut failed) = (0, Vec::new());
+        for manifest in &manifests {
+            let relative = manifest.strip_prefix(&root).unwrap();
+            let shot = out.join(relative).with_extension("png");
+            let screens = manifest.parent().unwrap().parent().unwrap().to_path_buf();
+            let render = std::panic::catch_unwind(|| -> Result<(), String> {
+                let mut screen = super::Screen::load(manifest, &[])?;
+                for _ in 0..30 {
+                    screen.advance()?;
+                }
+                std::fs::create_dir_all(shot.parent().unwrap()).map_err(|e| e.to_string())?;
+                crate::core_menu_runtime::tests::raster_draws(&screen.draws()?, &screens, &shot);
+                Ok(())
+            });
+            match render {
+                Ok(Ok(())) => drawn += 1,
+                Ok(Err(e)) => failed.push(format!("{}: {e}", relative.display())),
+                Err(_) => failed.push(format!("{}: panicked", relative.display())),
+            }
+        }
+        std::fs::write(out.join("failed.txt"), failed.join("\n")).unwrap();
+        println!("{} manifests, {drawn} drawn, {} failed", manifests.len(), failed.len());
+        assert!(drawn > 0, "nothing drawn under {}", root.display());
+    }
+
+    /// Every APT screen manifest under `root` (a `runtime/<movie>.json` with `dropped_clip_actions`), sorted.
+    fn manifests(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut manifests = Vec::new();
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(dir) = todo.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    todo.push(path);
+                } else if path.extension().is_some_and(|e| e == "json")
+                    && path.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "runtime")
+                    && std::fs::read(&path).is_ok_and(|b| b.windows(22).any(|w| w == &b"\"dropped_clip_actions\""[..]))
+                {
+                    manifests.push(path);
+                }
+            }
+        }
+        manifests.sort();
+        manifests
+    }
+
+    /// A screen loaded alone with no answers, 30 frames on: its draws, or None when it fails to load, advance or draw.
+    fn draws_at_30(manifest: &std::path::Path) -> Option<Vec<super::Draw>> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Option<Vec<super::Draw>> {
+            let mut screen = super::Screen::load(manifest, &[]).ok()?;
+            for _ in 0..30 {
+                screen.advance().ok()?;
+            }
+            screen.draws().ok()
+        }))
+        .ok()
+        .flatten()
+    }
+
+    /// APT-GAMMA (lead 11-09): every exported APT screen under SCREEN_RENDER_ROOT (as every_exported_screen_renders) in
+    /// both blends, with core_menu_runtime's gamma_compare (gamma, as retail and the GPU now | linear, as the GPU drew it
+    /// before, over what the screen draws): SCREEN_RENDER_OUT/gamma/<path>.png, and gamma.csv (screen, max, mean, pixels
+    /// over 8 / 255) for the review. A screen that draws nothing visible is left out.
+    #[test]
+    #[ignore = "needs SCREEN_RENDER_ROOT and SCREEN_RENDER_OUT"]
+    fn every_exported_screen_in_gamma_and_linear() {
+        let root = std::path::PathBuf::from(std::env::var("SCREEN_RENDER_ROOT").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("SCREEN_RENDER_OUT").unwrap()).join("gamma");
+        let mut rows = vec!["screen,max,mean,over8".to_owned()];
+        for manifest in manifests(&root) {
+            let relative = manifest.strip_prefix(&root).unwrap().to_path_buf();
+            let shot = out.join(&relative).with_extension("png");
+            let screens = manifest.parent().unwrap().parent().unwrap().to_path_buf();
+            let Some(draws) = draws_at_30(&manifest) else { continue };
+            std::fs::create_dir_all(shot.parent().unwrap()).unwrap();
+            let name = relative.display().to_string();
+            let compared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::core_menu_runtime::tests::gamma_compare(&draws, &screens, &name, &shot)
+            }));
+            if let Ok((max, mean, over)) = compared {
+                rows.push(format!("{name},{max},{mean:.2},{over}"));
+            }
+        }
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("gamma.csv"), rows.join("\n")).unwrap();
+        println!("{} screens compared", rows.len() - 1);
+        assert!(rows.len() > 1, "nothing drawn under {}", root.display());
+    }
+
+    /// APT-GAMMA (lead 11-09): two front-end menus in both blends for the side-by-sides, from SKATE_FE_ROOT (the
+    /// install's private/boot): welcomescreen and the screen the blends move most (the mean of each pixel's largest
+    /// channel difference over the frame), each loaded alone, 30 frames on, through gamma_compare
+    /// (SKATE_CORE_MENU_OUT/apt-gamma-fe-<movie>.png; APT_GAMMA_GPU adds the GPU's frame).
+    #[test]
+    #[ignore = "needs SKATE_FE_ROOT and SKATE_CORE_MENU_OUT"]
+    fn front_end_menus_in_gamma_and_linear() {
+        let root = std::path::PathBuf::from(std::env::var("SKATE_FE_ROOT").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("SKATE_CORE_MENU_OUT").unwrap());
+        let mut scored = Vec::new();
+        for manifest in manifests(&root) {
+            let movie = manifest.file_stem().unwrap().to_string_lossy().into_owned();
+            let screens = manifest.parent().unwrap().parent().unwrap().to_path_buf();
+            let Some(draws) = draws_at_30(&manifest) else { continue };
+            let raster = |linear| crate::core_menu_runtime::tests::raster_image(&draws, &screens, linear);
+            let (gamma, linear) = (raster(false), raster(true));
+            let moved = gamma.pixels().zip(linear.pixels()).map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap() as u64).sum::<u64>();
+            println!("{movie}: {:.2}", moved as f64 / f64::from(gamma.width() * gamma.height()));
+            scored.push((moved, movie, screens, draws));
+        }
+        let welcome = scored.iter().position(|s| s.1 == "welcomescreen").expect("welcomescreen draws");
+        let most = (0..scored.len()).filter(|&i| i != welcome).max_by_key(|&i| scored[i].0).expect("another front-end screen draws");
+        for i in [welcome, most] {
+            let (_, movie, screens, draws) = &scored[i];
+            crate::core_menu_runtime::tests::gamma_compare(draws, screens, &format!("fe-{movie}"), &out.join(format!("apt-gamma-fe-{movie}.png")));
+        }
+    }
+
     /// Bug 10-17 #38: the now-playing chyron draws over Edit Skater's screens (create_skater.rs GlobalZIndex 21 / 22).
     #[test]
     fn the_chyron_draws_over_edit_skater() {
@@ -1034,6 +1224,36 @@ mod tests {
         assert_eq!(get(&[Json::from(0), Json::from(3)]), Some(Json::from(false)));
         assert_eq!(get(&[Json::from(0), Json::from(2)]), Some(Json::from(true)));
         assert_eq!(get(&[]), Some(Json::from(true)));
+    }
+
+    /// Skate 1's medical bill (skate1_screens): its X-ray, a loadMovie child, sits in the bill's mcDynamicClip on the
+    /// frame the clip moved, the intro's slide included.
+    #[test]
+    #[ignore = "requires $SKATE3_ASSET_ROOT/private/hud-skate1/tutorial"]
+    fn a_loadmovie_child_moves_with_its_parent_clip() {
+        let runtime = PathBuf::from(std::env::var("SKATE3_ASSET_ROOT").unwrap()).join("private/hud-skate1/tutorial/runtime");
+        let mut open = BTreeMap::new();
+        open.insert("bill".to_owned(), Screen::load(&runtime.join("medicalbill.json"), &[]).unwrap());
+        let mut x = Screen::load(&runtime.join("skeleton.json"), &[]).unwrap();
+        x.parent = Some(("bill".into(), "mcDynamicClip"));
+        open.insert("x".to_owned(), x);
+        // The constructor stopped the bill on frame 0 ('intro'); a seek would run it again (skate1_screens open_bill).
+        let bill = open.get_mut("bill").unwrap();
+        let root = bill.bindings.movie.root;
+        bill.vm.begin_update();
+        bill.vm.call_method(root, "play", Vec::new(), &mut bill.bindings).unwrap();
+        drain(&mut bill.vm, &mut bill.bindings).unwrap();
+        let mut placed = Vec::new();
+        for frame in 0..12 {
+            for s in open.values_mut() {
+                s.advance().unwrap();
+            }
+            pin_children(&mut open);
+            let bill = &open["bill"];
+            assert_eq!(open["x"].placement, bill.stage_matrix(bill.clip("mcDynamicClip").unwrap()), "frame {frame}");
+            placed.push(open["x"].placement);
+        }
+        assert_ne!(placed[6], placed[11], "the card slides in, the X-ray with it");
     }
 
     #[test]

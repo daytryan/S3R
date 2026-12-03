@@ -8,6 +8,8 @@ pub enum Command { Ready, PickFolders { add: bool }, RemoveFolder(usize), Scan, 
                    SetAnimations(bool), SetAutoUpdate(bool), Set(String, Value), OpenFolder(String), Verify, Storage,
                    Clear(String), OpenDefender, LongPathsOn, MoveGame, Uninstall { all: bool }, BackupSaves, RestoreSaves, ResetGameSettings,
                    SupportBundle, Shortcut, SendCrash(String), OpenCrashFolder(String),
+                   // user 11-12, Settings > Display (display.rs). monitor: None leaves it, Some(None) is the game's Automatic
+                   Display, SetDisplay { mode: Option<String>, monitor: Option<Option<String>> },
                    // sent by the launcher itself, never by the page:
                    CheckUpdatesQuietly, UpdateAutomatically }
 
@@ -25,7 +27,10 @@ impl Command {
             "set_animations" => Self::SetAnimations(v["on"].as_bool().ok_or("missing on")?),
             "set_auto_update" => Self::SetAutoUpdate(v["on"].as_bool().ok_or("missing on")?),
             "set" => Self::Set(text("key")?, v["value"].clone()),
-            "open_folder" => match v["which"].as_str() { Some(w @ ("game" | "logs")) => Self::OpenFolder(w.into()), _ => return Err("bad which".into()) },
+            "open_folder" => match v["which"].as_str() {
+                Some(w @ ("game" | "logs" | "mods" | "music" | "replays")) => Self::OpenFolder(w.into()),
+                _ => return Err("bad which".into()),
+            },
             "verify" => Self::Verify, "storage" => Self::Storage,
             "clear" => match v["what"].as_str() {
                 Some(w @ ("leftovers" | "temp" | "audio" | "logs" | "crashes" | "cache" | "tools")) => Self::Clear(w.into()),
@@ -35,6 +40,16 @@ impl Command {
             "backup_saves" => Self::BackupSaves, "restore_saves" => Self::RestoreSaves, "reset_game_settings" => Self::ResetGameSettings,
             "support_bundle" => Self::SupportBundle, "shortcut" => Self::Shortcut,
             "send_crash" => Self::SendCrash(text("name")?), "open_crash_folder" => Self::OpenCrashFolder(text("name")?),
+            "display" => Self::Display,
+            "set_display" => Self::SetDisplay {
+                mode: v["mode"].as_str().map(str::to_owned),
+                monitor: match v.get("monitor") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(Value::String(name)) if name.len() <= 64 => Some(Some(name.clone())),  // Windows' own are 32 at most
+                    Some(_) => return Err("bad monitor".into()),
+                },
+            },
             other => return Err(format!("unknown command {other:?}")),
         })
     }
@@ -90,6 +105,19 @@ pub fn save_settings(dir: &Path, settings: &Settings) -> std::io::Result<()> {
     let temp = dir.join("launcher.json.tmp");
     std::fs::write(&temp, text)?;
     std::fs::rename(&temp, dir.join("launcher.json")).inspect_err(|_| { let _ = std::fs::remove_file(&temp); })
+}
+
+/// The folder `open_folder` opens. Mods and music sit beside skate3rust.exe and replays under Documents, where the game
+/// reads them (skate-game modding::package_root, music::folder, replay::file::folder). None: not one of the five, or
+/// Windows did not say where Documents is.
+pub fn folder(game: &Path, which: &str, documents: Option<&Path>) -> Option<PathBuf> {
+    Some(match which {
+        "game" => game.to_path_buf(),
+        "logs" => game.join("data").join("logs"),
+        "mods" | "music" => game.join(which),
+        "replays" => documents?.join("Skate 3 Remaster").join("Replays"),
+        _ => return None,
+    })
 }
 
 /// The update check at startup runs once, and only for an installed game. No key is needed: a public repository
@@ -243,12 +271,28 @@ impl App {
             Command::Open(url) if openable(&url) => { let _ = std::process::Command::new("explorer").arg(url).spawn(); }
             Command::OpenDefender => { let _ = std::process::Command::new("explorer").arg("windowsdefender://threatsettings").spawn(); }
             Command::OpenFolder(which) => {
-                let folder = if which == "logs" { self.game().join("data").join("logs") } else { self.game() };
+                let game = self.game();
+                // mods and music are in the game folder: making them before an install would make that folder too
+                if matches!(which.as_str(), "mods" | "music") && !game.join("skate3rust.exe").is_file() { return self.toast("Install the game first."); }
+                let Some(folder) = folder(&game, &which, crate::system::documents().as_deref()) else { return self.toast("Could not find your Documents folder.") };
                 let _ = std::fs::create_dir_all(&folder);
                 let _ = std::process::Command::new("explorer").arg(folder).spawn();
             }
+            Command::Display => self.send(self.display_message()),
+            Command::SetDisplay { mode, monitor } => {
+                // the running game saves graphics.json itself and would write over the change
+                if self.game_running() { self.toast("Close the game first."); }
+                else if let Some(saves) = crate::maintenance::saves_dir(&self.game())
+                    && let Err(e) = crate::display::write(&saves, mode.as_deref(), monitor.as_ref().map(|m| m.as_deref())) { self.toast(&e); }
+                self.send(self.display_message());  // what is saved now, whether or not it changed
+            }
             other => crate::pipeline::handle(self, other),
         }
+    }
+
+    /// The page's `display` message: the game's saved choice, this PC's screens, and whether it can change now.
+    fn display_message(self: &std::sync::Arc<Self>) -> Value {
+        crate::display::message(crate::maintenance::saves_dir(&self.game()).as_deref(), &crate::system::monitors(), self.game_running())
     }
 
     pub fn save_or_report(&self) {
@@ -322,6 +366,31 @@ pub fn test_app(game: &Path) -> std::sync::Arc<App> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// User 11-12: Settings > Display. `monitor: null` is the game's Automatic; a missing key leaves that half alone.
+    #[test]
+    fn the_display_commands_parse() {
+        assert!(matches!(Command::parse(r#"{"cmd":"display"}"#), Ok(Command::Display)));
+        assert!(matches!(Command::parse(r#"{"cmd":"set_display","mode":"Windowed"}"#), Ok(Command::SetDisplay { mode: Some(m), monitor: None }) if m == "Windowed"));
+        assert!(matches!(Command::parse(r#"{"cmd":"set_display","monitor":null}"#), Ok(Command::SetDisplay { mode: None, monitor: Some(None) })));
+        assert!(matches!(Command::parse(r#"{"cmd":"set_display","monitor":"\\\\.\\DISPLAY2"}"#), Ok(Command::SetDisplay { mode: None, monitor: Some(Some(m)) }) if m == r"\\.\DISPLAY2"));
+    }
+
+    /// User 11-12: Settings opens the player's own folders, each where the game reads it (skate-game).
+    #[test]
+    fn the_players_folders_are_where_the_game_reads_them() {
+        let (game, docs) = (Path::new(r"D:\S3R\game"), Path::new(r"C:\Users\me\Documents"));
+        assert_eq!(folder(game, "game", None), Some(game.to_path_buf()));
+        assert_eq!(folder(game, "logs", None), Some(game.join("data").join("logs")));
+        assert_eq!(folder(game, "mods", None), Some(game.join("mods")));    // modding::package_root
+        assert_eq!(folder(game, "music", None), Some(game.join("music")));  // music::folder
+        assert_eq!(folder(game, "replays", Some(docs)), Some(docs.join("Skate 3 Remaster").join("Replays")));  // replay::file::folder
+        assert_eq!(folder(game, "replays", None), None);
+        assert_eq!(folder(game, r"C:\Windows", None), None);
+        for which in ["mods", "music", "replays"] {
+            assert!(matches!(Command::parse(&format!(r#"{{"cmd":"open_folder","which":"{which}"}}"#)), Ok(Command::OpenFolder(w)) if w == which));
+        }
+    }
     #[test]
     fn commands_parse_and_unknown_is_rejected() {
         assert!(matches!(Command::parse(r#"{"cmd":"open","url":"https://example.com"}"#), Ok(Command::Open(_))));
@@ -359,7 +428,7 @@ mod tests {
         assert!(matches!(Command::parse(r#"{"cmd":"pick_folders","add":true}"#), Ok(Command::PickFolders { add: true })));
         assert!(matches!(Command::parse(r#"{"cmd":"remove_folder","index":2}"#), Ok(Command::RemoveFolder(2))));
         assert!(matches!(Command::parse(r#"{"cmd":"open_folder","which":"logs"}"#), Ok(Command::OpenFolder(w)) if w == "logs"));
-        assert!(Command::parse(r#"{"cmd":"open_folder","which":"C:\\Windows"}"#).is_err(), "only the two folders");
+        assert!(Command::parse(r#"{"cmd":"open_folder","which":"C:\\Windows"}"#).is_err(), "only the five folders");
         assert!(matches!(Command::parse(r#"{"cmd":"clear","what":"audio"}"#), Ok(Command::Clear(w)) if w == "audio"));
         assert!(Command::parse(r#"{"cmd":"clear","what":"settings"}"#).is_err(), "saves are never a pile to clear");
         assert!(matches!(Command::parse(r#"{"cmd":"set","key":"keep_awake","value":false}"#), Ok(Command::Set(k, v)) if k == "keep_awake" && v == false));

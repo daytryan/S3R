@@ -46,6 +46,7 @@ impl StateRegistry {
                     | PhysicalStateId::Teleporting
                     | PhysicalStateId::LandingOnDeck
                     | PhysicalStateId::Skitching
+                    | PhysicalStateId::FollowPath
             );
         StateCapability {
             id,
@@ -91,7 +92,8 @@ impl StateRegistry {
                         | PhysicalStateId::WipeoutGround
                         | PhysicalStateId::Teleporting
                         | PhysicalStateId::LandingOnDeck
-                        | PhysicalStateId::Skitching,
+                        | PhysicalStateId::Skitching
+                        | PhysicalStateId::FollowPath,
                     PhysicalStateId::PhysicsGround
                         | PhysicalStateId::PhysicsAir
                         | PhysicalStateId::PhysicsAirSecondary
@@ -109,6 +111,7 @@ impl StateRegistry {
                         | PhysicalStateId::Teleporting
                         | PhysicalStateId::LandingOnDeck
                         | PhysicalStateId::Skitching
+                        | PhysicalStateId::FollowPath
                 )
         )
     }
@@ -140,7 +143,7 @@ mod tests {
     /// turns that into a fatal error. Pinning the set here makes adding or removing one a
     /// reviewed edit instead of a crash somebody hits in a playtest.
     ///
-    /// * `FollowPath` (105) -- scripted/living-world movement.
+    /// None since FollowPath (105) was ported (P10r-105, 11-08).
     #[test]
     fn the_unported_states_are_exactly_the_documented_one() {
         let registry = StateRegistry::new();
@@ -150,7 +153,7 @@ mod tests {
             .collect();
         assert_eq!(
             unported,
-            vec![PhysicalStateId::FollowPath],
+            Vec::<PhysicalStateId>::new(),
             "unported state set changed; update this list and docs/engine-defects.md"
         );
     }

@@ -483,3 +483,65 @@ def cast_export(disc, assets, work, keys=None, rigs=None):
         files[f"cast/{key}.glb"] = path
         joints[key], sizes[key] = len(names), len(data)
     return files, {"models": len(files), "joints": joints, "bytes": sizes, "total_bytes": sum(sizes.values())}
+
+
+# ---------------------------------------------------------------- lighting rows (cast/lighting.json)
+CAST_ASSETS = "private/skate3-career/cast"      # where the installed export's cast/ is (skate3_career::follow_run CAST_FOLDER)
+
+
+def cast_lighting(disc, assets, work, keys=None):
+    """(files, rows): retail_character.rs's rows for every model of `keys` (default all of CAST) that the character shaders light, the way
+    customiser_lighting.prepare lights the native roster's pros (User preview 11-08 P2: the career's leaders kept the glTF's PBR material,
+    lit by the flat ambient only): per slot "Retail_<slot>" the LOD 0 rx2's character shader rows from the vault (material_data), its
+    specular map's R as `specular` and an alpha map's R as `opacity` (coverage on the second UV set), PNGs in `work`/cast. A model whose rx2
+    names no single character shader (the pedestrians' ped shaders) gets no rows and keeps its glTF material. `files` maps
+    cast/lighting.json and cast/<png> to Paths in `work`; `rows` is {key: {"Retail_<slot>": row}}. Retail textures: --out only."""
+    from tools.asset_pipeline import customiser_lighting, native_roster
+    from tools.asset_pipeline.environment import Collections
+    from tools.extract_default_skater import import_rx2_parser
+    from tools.owned_game.big import BigArchive
+    utt = TOOLS / "vendor/utt"
+    if str(utt) not in sys.path:
+        sys.path.insert(0, str(utt))
+    import mdl_parser
+    rx2 = import_rx2_parser(utt)
+    vault = Collections(json.loads((Path(assets) / STOCK / "skater-collections.json").read_text(encoding="utf-8")))
+    out = Path(work) / "cast"
+    out.mkdir(parents=True, exist_ok=True)
+    files, rows, archives = {}, {}, {}
+
+    def mask(resources, key, slot, channel, tid):
+        name = f"{key}_{slot}_{channel}.png"
+        (texture,) = rx2.parse_rx2(resources.read(f"data/content/marquee/texture/{tid}.rx2")).textures
+        texture.to_pil().convert("RGB").getchannel("R").save(out / name)
+        files[f"cast/{name}"] = out / name
+        return f"{CAST_ASSETS}/{name}"
+
+    for key in (list(CAST) if keys is None else keys):
+        member = CAST[key]
+        if member.package not in archives:
+            archives[member.package] = BigArchive(Path(disc) / f"data/content/{member.package}.big")
+        resources = (living_resources() if member.package == "livingworld" else native_roster.Resources)(archives[member.package])
+        root = resources.recipe(member.recipe)
+        definitions = {m.attrib["id"]: m for m in root.findall("mat")}
+        materials = {}
+        try:
+            for comp in root.findall("comp"):
+                slot = comp.attrib["n"]
+                lod = next(x for x in comp.find("mod").findall("lod") if x.get("idx") == "0")
+                raw = resources.read(f"data/content/marquee/model/{member.recipe}/{slot}/{lod.attrib['arenaid']}.rx2")
+                textures = {s.attrib["chn"]: s.attrib["id"] for s in definitions[lod.find("matinst/matvar").attrib["id"]].findall("sp")}
+                data = customiser_lighting.material_data(raw, vault, mdl_parser)
+                if "specular" in textures:
+                    data["specular"] = mask(resources, key, slot, "specular", textures["specular"])
+                if "alpha" in textures:
+                    data["opacity"] = mask(resources, key, slot, "alpha", textures["alpha"])
+                materials["Retail_" + slot] = data
+        except (ValueError, KeyError) as error:
+            if member.package != "livingworld":
+                raise CastFailed(key, f"lighting: {type(error).__name__}: {error}") from error
+            continue
+        rows[key] = materials
+    (out / "lighting.json").write_text(json.dumps(rows, sort_keys=True), encoding="utf-8")
+    files["cast/lighting.json"] = out / "lighting.json"
+    return files, rows

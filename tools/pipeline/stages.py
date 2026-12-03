@@ -191,28 +191,21 @@ STAGES = [
 ]
 
 
-# --- Part 2 (Task 9): mod maps, the Skate 1 map, backdrops, wardrobe, world look, HUDs, Locations.
-MOD_STREAM = 'PS3_GAME/USRDIR/data/content/world/stream'
-# (map, --pres, --sim, --lightmap-downscale, add_teleports source under the stream folder, spawn locator).
-# Recovered from the hand runs: 15fe1e83 l.900/1004/1917 (Maloof), l.1557 (teleport sources) and l.1948 (the loop over
-# Center/Factory/Parkade/School, then New San Van with downscale 2 and spawn A_StartWaterFront_SeaWall). Checked against the
-# user's install (maps.json, teleports.json sources, each .skate's spawn): all six agree.
-MOD_MAPS = (
-    ('New_San_Vanelona', 'DIST_NewSanVan',     None,           2, 'DIST_NewSanVan/DIST_NewSanVan_Sim.loc', 'A_StartWaterFront_SeaWall'),
-    ('Skate_2_Maloof',   'DIST_Maloof_Proxy',  'DIST_Maloof',  1, '-', None),  # no authored locators: one destination at the spawn
-    ('Skate_2_Center',   'DIST_Center_Proxy',  'DIST_Center',  1, 'DIST_Center/DIST_Center_Sim.loc', 'freeskate_online_DLC_communitycenter'),
-    ('Skate_2_Factory',  'DIST_Factory_Proxy', 'DIST_Factory', 1, 'DIST_Factory/DIST_Factory_Sim.loc', 'freeskate_online_DLC_dyrdek'),
-    ('Skate_2_Parkade',  'DIST_Parkade_Proxy', 'DIST_Parkade', 1, 'DIST_Parkade/DIST_Parkade_Sim.loc', 'freeskate_online_DLC_parkade'),
-    ('Skate_2_School',   'DIST_School_Proxy',  'DIST_School',  1, 'DIST_School/DIST_School_Sim.loc', 'freeskate_online_DLC_School'),
-)
-# The Skate1Map mod is one plain BIG (checked 10-03). Only two folders are needed: the district stream, and the
-# global_locators folder whose .loc files hold the 19 named destinations (teleports.json's source is that folder's name).
-SKATE1MAP_EDAT = 'CUSTOMM000000000/custom_00000000.big.edat'
-SKATE1_STREAM = 'data/content/world/stream/DIST_SanVanelona'
-SKATE1_LOCATORS = 'data/content/global_locators/DLC_BAM/DIST_SanVanelona'
-SKATE1_SPAWN = 'freeskate_sanvanelona_zen_plaza_locator'  # the installed map's spawn is this locator + 1 m (checked)
+# --- Part 2 (Task 9): the Skate 2 and Skate 1 maps, backdrops, wardrobe, world look, HUDs, Locations.
+# No RPCS3 mod (user 11-04): its four online parks (Community Center, Rob's Warehouse, Parkade, School) were dropped;
+# all but Rob's Warehouse are Skate 1 spots the Skate 1 map has.
+# Skate 1's world locators: its 19 Teleport Spots are this file's Z_ zone locators (add_teleports.ALIASES).
+SKATE1_LOCATORS = 'data/content/world/stream/BAM.loc'
+SKATE1_SPAWN = 'freeskate_sanvanelona_zen_plaza_locator'  # Z_Zen; the installed map's spawn is this locator + 1 m (checked)
 # The Skate 2 Maloof pack's BIG (locations_port.py reads its photo and description). Checked by unpacking the package.
 S2_MALOOF_BIG = 'maloof_money_cup_xbox2.big'
+# New San Vanelona from the Skate 2 disc (user 11-04: no mod), convert_s2.py: worldbam.big's BAM district with the two
+# mission streams the mod's copy of the city carried (11-04: the only meshes it had that BAM lacks): GVR, the waterfront
+# contest set its contests and 1-Ups start on, and TrainingFacilityExteriorNew_10, the renovated Training Facility.
+# BAM_Sim.loc is the mod's DIST_NewSanVan_Sim.loc byte for byte; the map's spawn is A_StartWaterFront_SeaWall + 1 m.
+S2_CITY = ('data/content/worldbam.big', 'BAM', 'data/content/missions.big', ('GVR', 'TrainingFacilityExteriorNew_10'))
+S2_CITY_SPAWN = 'A_StartWaterFront_SeaWall'
+S2_MALOOF_DISTRICT = 'DLC_MaloofMoneyCup'  # the pack's park; no authored locators: one destination at the spawn
 # The 39 retail Skate 3 location photos in fedynamic.big on the disc: 09a3adc2 l.169.
 LOCATION_PHOTO_DIR = 'data/fe/source/images/locations/'
 LOCATION_PHOTOS = (
@@ -227,14 +220,12 @@ LOCATION_PHOTOS = (
 CHECK_GB = {'New_San_Vanelona': 5.5, 'Skate_1_San_Vanelona': 4.5}
 
 
-def convert_mod_map(ctx, stage, stream, name, pres, sim, downscale):
-    args = ['--repo', ROOT, '--pres', stream/pres, '--name', name, '--install', ctx.install,
+def convert_map(ctx, stage, script, name, downscale, *source):
+    args = ['--repo', ROOT, *source, '--name', name, '--install', ctx.install,
             '--game-exe', ctx.game_exe, '--work', ctx.work/'convert', '--lightmap-downscale', downscale]
-    if sim:
-        args += ['--sim', stream/sim]
-    ctx.script(stage, 'pipeline/converter/convert_ps3.py', *args)
+    ctx.script(stage, script, *args)
     with ctx.reserve(stage, CHECK_GB[name]) if name in CHECK_GB else contextlib.nullcontext():
-        ctx.script(stage, 'pipeline/converter/convert_ps3.py', *args, '--check')  # the game never runs beside the converter
+        ctx.script(stage, script, *args, '--check')  # the game never runs beside the converter
     catalog_map(ctx, name)  # add_teleports then refreshes its sha
 
 
@@ -242,35 +233,28 @@ def add_teleports(ctx, stage, name, source, spawn):
     ctx.script(stage, 'pipeline/converter/add_teleports.py', ctx.base, name, source, *([spawn] if spawn else []))
 
 
-def convert_mod_maps(ctx, stage, maps):
-    stream = ctx.item('mod-newsanvan')/MOD_STREAM
-    for name, pres, sim, downscale, loc, spawn in maps:
-        convert_mod_map(ctx, stage, stream, name, pres, sim, downscale)
-        add_teleports(ctx, stage, name, loc if loc == '-' else stream/loc, spawn)
+def convert_s2_map(ctx, stage, name, downscale, big, district, *extra):
+    convert_map(ctx, stage, 'pipeline/converter/convert_s2.py', name, downscale, '--big', big, '--district', district, *extra)
 
 
-def mod_maps(ctx):  # New San Vanelona, the long one
-    convert_mod_maps(ctx, 'mod-maps', MOD_MAPS[:1])
+def mod_maps(ctx):  # New San Vanelona, the long one (the stage id is from its mod days; its label says the map)
+    disc = ctx.disc('s2-disc')
+    big, district, missions, names = S2_CITY
+    locators = ctx.work/'locators'/'New_San_Vanelona.loc'  # outside convert's work folder, which the check removes
+    convert_s2_map(ctx, 'mod-maps', 'New_San_Vanelona', 2, disc/big, district, '--missions', disc/missions,
+                   *(a for m in names for a in ('--mission', m)), '--locators', locators)
+    add_teleports(ctx, 'mod-maps', 'New_San_Vanelona', locators, S2_CITY_SPAWN)
 
 
-def skate2_parks(ctx):  # the five Skate 2 parks, beside it
-    convert_mod_maps(ctx, 'skate2-parks', MOD_MAPS[1:])
+def skate2_parks(ctx):  # the Skate 2 park beside it: Maloof from its Skate 2 pack
+    convert_s2_map(ctx, 'skate2-parks', 'Skate_2_Maloof', 1, ctx.package('s2-dlc-maloof')/S2_MALOOF_BIG, S2_MALOOF_DISTRICT)
+    add_teleports(ctx, 'skate2-parks', 'Skate_2_Maloof', '-', None)
 
 
-def skate1_map(ctx):
-    from tools.owned_game.big import BigArchive
-    extracted = ctx.work/'skate1map'
-    shutil.rmtree(extracted, ignore_errors=True)
-    try:
-        archive = BigArchive(ctx.item('mod-skate1map')/SKATE1MAP_EDAT)
-        wanted = (SKATE1_STREAM + '/', SKATE1_LOCATORS + '/')
-        archive.extract_entries([e for e in archive.entries if e.path.startswith(wanted)], extracted)
-        # --pres is <stream>/<district>, as for the mod maps: SKATE1_STREAM already ends in the district folder
-        convert_mod_map(ctx, 'skate1-map', (extracted/SKATE1_STREAM).parent, 'Skate_1_San_Vanelona', 'DIST_SanVanelona',
-                        None, 2)
-        add_teleports(ctx, 'skate1-map', 'Skate_1_San_Vanelona', extracted/SKATE1_LOCATORS, SKATE1_SPAWN)
-    finally:
-        shutil.rmtree(extracted, ignore_errors=True)  # ~3.3 GB of loose stream files
+def skate1_map(ctx):  # Skate 1's own world stream, read in place on the extracted disc (user 11-03: no mod)
+    disc = ctx.disc('s1-disc')
+    convert_map(ctx, 'skate1-map', 'pipeline/converter/convert_s1.py', 'Skate_1_San_Vanelona', 2, '--disc', disc)
+    add_teleports(ctx, 'skate1-map', 'Skate_1_San_Vanelona', disc/SKATE1_LOCATORS, SKATE1_SPAWN)
 
 
 def s3_dlc_folder(ctx):
@@ -340,15 +324,17 @@ OLD_MAPS = ('New_San_Vanelona', 'Skate_2_Center', 'Skate_2_Factory', 'Skate_2_Ma
             'Skate_1_San_Vanelona')  # the converted Skate 1 / Skate 2 maps; old_skies.py writes one sky for each
 MAP_FILES = lambda names: tuple(f'maps/{n}.{ext}' for n in names for ext in ('skate', 'irradiance'))
 TELEPORT_ROOTS = ('maps.json', 'assets/private/teleports.json')  # every map stage edits these: runner.SHARED
-MAP_ORDER = (*(name for *_, name in S3_DLC_MAPS), *(m[0] for m in MOD_MAPS), 'Skate_1_San_Vanelona')
+SKATE2_PARKS = ('Skate_2_Maloof',)
+MAP_ORDER = (*(name for *_, name in S3_DLC_MAPS), 'New_San_Vanelona', *SKATE2_PARKS, 'Skate_1_San_Vanelona')
+SKATE2_CONVERTER = (*CONVERTER, 'asset_pipeline/teleports.py', 'pipeline/skate2port/s2big.py', 'pipeline/skate2port/old_room.py')
 
 STAGES += [
     # The three map stages run side by side (their only common files are TELEPORT_ROOTS, edited under a lock).
-    Stage('mod-maps', 3, ('mod-newsanvan',), ('skate3-base',),
-          (*MAP_FILES(m[0] for m in MOD_MAPS[:1]), *TELEPORT_ROOTS), (*CONVERTER, 'asset_pipeline/teleports.py'), mod_maps),
-    Stage('skate2-parks', 3, ('mod-newsanvan',), ('skate3-base',),
-          (*MAP_FILES(m[0] for m in MOD_MAPS[1:]), *TELEPORT_ROOTS), (*CONVERTER, 'asset_pipeline/teleports.py'), skate2_parks),
-    Stage('skate1-map', 4, ('mod-skate1map',), ('skate3-base',),
+    Stage('mod-maps', 3, ('s2-disc',), ('skate3-base',),
+          (*MAP_FILES(['New_San_Vanelona']), *TELEPORT_ROOTS), SKATE2_CONVERTER, mod_maps),
+    Stage('skate2-parks', 3, ('s2-dlc-maloof',), ('skate3-base',),
+          (*MAP_FILES(SKATE2_PARKS), *TELEPORT_ROOTS), SKATE2_CONVERTER, skate2_parks),
+    Stage('skate1-map', 4, ('s1-disc',), ('skate3-base',),
           (*MAP_FILES(['Skate_1_San_Vanelona']), *TELEPORT_ROOTS), (*CONVERTER, 'asset_pipeline/teleports.py'), skate1_map),
     # The Skate 2 Edit Skater room: Skate 2's own DIST_petes, placed where Skate 3's room stands (brief 10-31).
     Stage('backdrops', 3, ('s2-disc',), ('skate3-base',), ('assets/private/native-backdrops/CreateSkater_Skate2.skate',),
@@ -389,7 +375,8 @@ STAGES += [
           lambda ctx: ctx.script('old-cas', 'pipeline/skate2port/old_cas.py', ROOT, ctx.disc('s2-disc'), assets(ctx))),
     # No argument runs both games: the optional s2|s1 only restricts which maps are rewritten.
     Stage('old-grading', 6, ('s2-disc', 's1-disc'), ('skate3-base',), ('assets/private/colour-grading',),
-          ('pipeline/skate2port/old_grading.py', *OLD_GAMES, *VAULT, *PARSERS), simple('old-grading', 'old_grading.py', 's2-disc', 's1-disc')),
+          ('pipeline/skate2port/old_grading.py', 'pipeline/skate2port/world_painter.py', *OLD_GAMES, *VAULT, *PARSERS),
+          simple('old-grading', 'old_grading.py', 's2-disc', 's1-disc')),
     # The full run (no --minimap): trick display, district card, phone list and minimap.
     Stage('hud-skate2', 6, ('s2-disc',), ('skate3-base',), ('assets/private/hud-skate2',),
           ('pipeline/skate2port/old_hud.py', *OLD_GAMES, 'prepare_hud.py', 'vendor/skate3_ui/**/*.py', 'vendor/skate3_ui/*_native.rs', *VAULT),
@@ -671,7 +658,8 @@ STAGES += [
           (S2_PORT + 'old_tutorial*.py', S2_PORT + 'tutorial_recovery.md', S2_PORT + 'old_indicators.py', *SCREEN_EXPORT, *S2_DATA, *CUSTOMISER, *DERIVED),
           skate2_tutorial),
     Stage('skate1-challenges', 4, ('s1-disc', 's2-disc'), ('hud-skate1', 'tables'), ('assets/private/challenges-skate1',),
-          (S2_PORT + 'old_challenges.py', S2_PORT + 'old_scenes1.py', S2_PORT + 'old_tutorial.py',
+          (S2_PORT + 'old_challenges.py', S2_PORT + 's1_teleporters.py', 'pipeline/converter/s1_streams.py',
+           'vendor/university/tools/vanilla_map_extraction/tools/skate3_streams.py', S2_PORT + 'old_scenes1.py', S2_PORT + 'old_tutorial.py',
            S2_PORT + 'old_challenges_cast.py', S2_PORT + 'old_ai1.py', S2_PORT + 'old_indicator1.py', 'skate3_ai_paths.py',
            *OLD_GAMES, *VAULT,
            *CUSTOMISER, 'asset_pipeline/character_glb.py',
@@ -757,35 +745,6 @@ STAGES += [
           ('prepare_boot.py', 'prepare_core_menu.py', 'prepare_create_skater.py', 'prepare_hud.py', 'prepare_online_ui.py', 'vendor/skate3_ui/**/*.py', 'vendor/skate3_ui/*_native.rs',
            'extract_default_skater.py', 'owned_game/*.py', 'asset_pipeline/fast_refpack.py'),
           boot),
-]
-
-
-# PlayStation pads' button glyphs (crates/skate-game/src/apt_scene.rs PS_GLYPHS): the PS3 set in the New San Van mod's
-# miscboot.big (40x30 PNGs, installed as-is: the game decodes PNG). Start and Select stand in for Options and Create.
-PAD_GLYPHS_BIG = 'PS3_GAME/USRDIR/data/big/miscboot.big'
-PAD_GLYPHS_DIR = 'data/webkit/Content/images/Buttons/PS3/'
-
-
-def pad_glyphs(ctx):
-    from tools.owned_game.big import BigArchive
-    out = assets(ctx)/'private/pad-glyphs'
-    shutil.rmtree(out, ignore_errors=True)
-    out.mkdir(parents=True)
-    archive = BigArchive(ctx.item('mod-newsanvan')/PAD_GLYPHS_BIG)
-    names = set()
-    for entry in archive.entries:
-        if entry.path.startswith(PAD_GLYPHS_DIR) and entry.path.endswith('.png'):
-            name = entry.path[len(PAD_GLYPHS_DIR):-4].removeprefix('button_')
-            (out/f'{name}.png').write_bytes(archive.read(entry))
-            names.add(name)
-    missing = {'A', 'B', 'X', 'Y', 'Start', 'Back', 'L_Bumper', 'R_Bumper', 'L_Trigger', 'R_Trigger'} - names
-    if missing:
-        raise ValueError(f'miscboot.big lacks the PS3 button glyphs {sorted(missing)}')
-
-
-STAGES += [
-    Stage('pad-glyphs', 3, ('mod-newsanvan',), ('skate3-base',), ('assets/private/pad-glyphs',), ('owned_game/big.py',),
-          pad_glyphs),
 ]
 
 

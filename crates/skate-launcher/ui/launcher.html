@@ -6,7 +6,7 @@
   --grip: #131417; --deck: #1b1d21; --deck-2: #22252a; --deck-3: #2a2d33; --rail: #0e0f12;
   --line: #2c2f36; --line-2: #3b3f47; --chalk: #ecebe5; --dust: #a3a6ad; --dust-2: #7d818a;
   --coping: #f4c234; --coping-hi: #f8d15a; --coping-ink: #1b1505; --coping-dark: #c99a1c;
-  --ok: #7ccf8b; --warn: #ef9a5e; --bad: #ee6666;
+  --ok: #7ccf8b; --warn: #ef9a5e; --bad: #f07272;
   --metal-hi: #d9dbe0; --metal-lo: #5d6169; --ply: #c8955a; --grip-face: #34373e; --shadow: #000;
   --display: "Big Shoulders Display", Bahnschrift, "Arial Narrow", Impact, sans-serif;
   --body: "Barlow", "Segoe UI", system-ui, sans-serif;
@@ -22,6 +22,15 @@ button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
 :focus-visible { outline: 2px solid var(--coping); outline-offset: 2px; }
+/* selected text (paths, error details) and the caret in the launcher's own colours, not Windows blue */
+::selection { background: rgba(244, 194, 52, .32); color: var(--chalk); }
+input { caret-color: var(--coping); }
+/* scrollbars: a slim pill clear of the panels' rounded corners, no arrow buttons (WebView2 is Chromium) */
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-track { background: none; margin: 8px; }
+::-webkit-scrollbar-thumb { border: 4px solid transparent; border-radius: 6px; background: color-mix(in srgb, var(--dust-2) 65%, transparent) padding-box; }
+::-webkit-scrollbar-thumb:hover { background-color: var(--dust-2); }
+::-webkit-scrollbar-button, ::-webkit-scrollbar-corner { display: none; }
 h1, h2, h3 { margin: 0; text-wrap: balance; }
 h1:focus { outline: none; }
 p { margin: 0; }
@@ -71,7 +80,7 @@ p { margin: 0; }
 
 /* ---------- PLAY: the whole pane is the deck ---------- */
 .play { inset: 0; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 364px); grid-template-rows: minmax(0, 1fr) auto;
-  column-gap: 32px; padding: 60px 40px 74px 48px; background: radial-gradient(900px 520px at 18% -10%, rgba(255, 255, 255, .045), transparent 70%), var(--grip-tex), var(--grip); }
+  column-gap: 32px; padding: 60px 40px 74px 48px; background: radial-gradient(820px 560px at 16% 84%, rgba(255, 255, 255, .075), transparent 72%), var(--grip-tex), var(--grip); }
 .lane { position: absolute; left: 0; bottom: 0; width: 100%; height: 170px; z-index: 0; pointer-events: none; }
 /* the player's skater: a 480x360 clip whose ground row (86% down) sits on the coping's top edge, 36px up; heroPlace() sets its x */
 .hero-clip { position: absolute; z-index: 1; left: 0; bottom: calc(36px - 220px * .14); height: 220px; aspect-ratio: 4 / 3; pointer-events: none; }
@@ -86,8 +95,9 @@ p { margin: 0; }
 .status { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; min-height: 22px; }
 .mk { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
 .mk svg { width: 16px; height: 16px; }
-.mk.ok { color: var(--ok); } .mk.warn { color: var(--warn); } .mk.bad { color: var(--bad); } .mk.new, .mk.run { color: var(--coping); }
-.sub { color: var(--dust); font-size: 14px; font-variant-numeric: tabular-nums; min-height: 21px; }
+.mk.ok, .mk.live { color: var(--ok); } .mk.warn { color: var(--warn); } .mk.bad { color: var(--bad); } .mk.new, .mk.run { color: var(--coping); }
+.sub { color: var(--dust); font-size: 14px; font-variant-numeric: tabular-nums; min-height: 21px; text-wrap: pretty; }
+.sub + .sub { margin-top: -7px; }   /* the playtime line reads as one block with the line above it */
 .row-go { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .cluster { position: relative; display: flex; gap: 2px; }
 .go { position: relative; height: 60px; min-width: 236px; padding: 0 28px; border: 0; border-radius: 8px 0 0 8px; background: var(--coping); color: var(--coping-ink);
@@ -108,7 +118,10 @@ p { margin: 0; }
 
 /* gear menu: secondary actions in one place, opened from the gear, never a separate page */
 .menu { position: absolute; left: 0; bottom: calc(100% + 10px); width: 318px; z-index: 8; background: var(--deck-2); border: 1px solid var(--line-2); border-radius: 10px; padding: 6px;
-  box-shadow: 0 18px 40px rgba(0, 0, 0, .5); transform-origin: 20% 100%; animation: pop .16s var(--out); }
+  box-shadow: 0 18px 40px rgba(0, 0, 0, .5); transform-origin: 20% 100%; animation: pop .16s var(--out); overflow-y: auto; }
+/* short of room above the gear (the smallest window): the items lose their second lines, then the menu scrolls (fitMenu) */
+.menu.tight .mi { padding: 7px 10px; }
+.menu.tight .mi span { display: none; }
 @keyframes pop { from { opacity: 0; transform: translateY(6px) scale(.97); } }
 .mi { width: 100%; border: 0; background: none; border-radius: 7px; padding: 9px 10px; display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 1px 12px; text-align: left; align-items: center; transition: background-color .12s; }
 .mi:hover:not(:disabled), .mi:focus-visible { background: var(--deck-3); }
@@ -127,7 +140,7 @@ p { margin: 0; }
 .prog-top b { font: 600 24px/1 var(--body); font-variant-numeric: tabular-nums; min-width: 2.4em; }
 .prog-top .ghost { margin-left: auto; flex: none; }
 .prog-top span { font-weight: 600; font-size: 16px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bar { height: 6px; border-radius: 3px; background: var(--deck-3); overflow: hidden; }
+.bar { height: 6px; border-radius: 3px; background: var(--line-2); overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--coping); border-radius: 3px; transform: scaleX(0); transform-origin: left; transition: transform .4s linear; }
 .prog-meta { display: flex; justify-content: space-between; gap: 12px; color: var(--dust); font-size: 13.5px; line-height: 18px; font-variant-numeric: tabular-nums; }
 .prog-meta span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -146,12 +159,27 @@ p { margin: 0; }
 
 /* the context panel, top right: news when all is well, the build plan while building, what is missing, what went wrong */
 .side { grid-column: 2; grid-row: 1 / 3; align-self: start; position: relative; z-index: 2; max-height: calc(100% - 48px); overflow: auto; background: rgba(27, 29, 33, .94);
-  border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; display: grid; gap: 14px; }
+  border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px 6px; display: grid; gap: 14px; }
 .side:empty { display: none; }
+/* more to scroll: the bottom edge fades into the panel instead of cutting a line (sidePeek). The fade is the grid's
+   last row, so the gap above it is the rest of the bottom padding: 6 + 14 = the 20px the top has. */
+.side::after { content: ""; position: sticky; bottom: -6px; height: 48px; margin: -62px -22px -6px; pointer-events: none;
+  background: linear-gradient(rgba(27, 29, 33, 0), rgba(27, 29, 33, .97) 70%); opacity: 0; transition: opacity .2s; }
+.side.more::after { opacity: 1; }
 .side h2 { font: 600 16px/1.3 var(--body); text-wrap: pretty; }
 .side .head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .side ul { margin: 0; padding-left: 18px; display: grid; gap: 8px; font-size: 14px; }
-.side ul li::marker { color: var(--coping); }
+/* the coping colour is for the one thing to press and for what is current, so list bullets stay grey */
+.side ul li::marker { color: var(--dust-2); }
+/* a long release's notes: one row per section with its count, opened to read (noteList) */
+.folds { display: grid; }
+.fold + .fold { border-top: 1px solid var(--line); }
+.fold > summary { display: flex; align-items: center; gap: 12px; padding: 9px 0; cursor: pointer; list-style: none; font: 600 12.5px/1.3 var(--body); letter-spacing: .06em; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold .n { margin-left: auto; font-weight: 500; letter-spacing: 0; color: var(--dust); font-variant-numeric: tabular-nums; transition: color .15s; }
+.fold > summary:hover .n { color: var(--chalk); }
+.fold > summary:hover::after { border-color: var(--chalk); }
+.fold > ul { padding-bottom: 12px; }
 .side .ver-notes { display: grid; gap: 6px; }
 .side .ver-notes h3 { font: 600 13px/1.3 var(--body); color: var(--dust); }
 .side h4.sec { margin: 6px 0 0; font: 600 12px/1.3 var(--body); letter-spacing: .06em; color: var(--dust); }
@@ -166,13 +194,13 @@ p { margin: 0; }
 .steps { list-style: none; margin: 0; padding: 0 !important; display: grid; gap: 0 !important; }
 .steps li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 4px 10px; align-items: center; padding: 7px 0; border-top: 1px solid var(--line); font-size: 13.5px; color: var(--dust); }
 .steps li:first-child { border-top: 0; }
-.steps .ic { width: 18px; height: 18px; display: grid; place-items: center; }
+.steps .ic { width: 18px; height: 18px; display: grid; place-items: center; font: 500 12.5px/1 var(--body); font-variant-numeric: tabular-nums; }
 .steps .ic svg { width: 16px; height: 16px; }
 .steps li.done { color: var(--chalk); } .steps li.done .ic { color: var(--ok); }
 .steps li.now { color: var(--chalk); font-weight: 600; } .steps li.now .ic, .steps li.now .pc { color: var(--coping); }
 .steps li.fail { color: var(--chalk); font-weight: 600; } .steps li.fail .ic { color: var(--bad); }
 .steps .pc { font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.steps .mini { grid-column: 2 / -1; height: 3px; border-radius: 2px; background: var(--deck-3); overflow: hidden; }
+.steps .mini { grid-column: 2 / -1; height: 3px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
 .steps .mini i { display: block; height: 100%; background: var(--coping); transform-origin: left; transform: scaleX(0); transition: transform .4s linear; }
 .misslist { list-style: none; margin: 0; padding: 0 !important; display: grid; gap: 0 !important; }
 .misslist li { display: grid; gap: 1px; padding: 9px 0; border-top: 1px solid var(--line); }
@@ -186,18 +214,18 @@ p { margin: 0; }
 /* a warning that sits above whatever the panel shows (bad install location, this PC may not run it, an update that can't install) */
 .alert { display: grid; gap: 6px; padding: 12px 14px; border-radius: 9px; background: rgba(239, 154, 94, .09); border: 1px solid rgba(239, 154, 94, .35); font-size: 13.5px; }
 .alert b { color: var(--warn); font-weight: 600; }
-.alert.bad { background: rgba(238, 102, 102, .08); border-color: rgba(238, 102, 102, .35); }
+.alert.bad { background: rgba(240, 114, 114, .08); border-color: rgba(240, 114, 114, .35); }
 .alert.bad b { color: var(--bad); }
 .tip { display: grid; gap: 6px; padding: 12px 14px; border-radius: 9px; background: var(--deck-2); font-size: 13.5px; }
 .tip > span { color: var(--dust); }
 
 /* ---------- inner pages ---------- */
 .inner { padding: 16px 48px 40px; display: grid; gap: 22px; align-content: start; max-width: 1040px; }
-.ph { display: grid; gap: 6px; max-width: 70ch; }
+.ph { display: grid; gap: 6px; max-width: 58ch; }   /* Barlow is narrow: 58ch is about 80 letters a line */
 .ph h1 { font: 600 24px/1.2 var(--body); }
 .ph p { color: var(--dust); font-size: 14.5px; }
 .panel { border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; display: grid; gap: 12px; background: var(--deck); }
-.panel > h2 { font: 600 15px/1.3 var(--body); }
+.panel > h2 { font: 600 17px/1.3 var(--body); }
 .chips { display: flex; flex-wrap: wrap; gap: 8px; }
 .chip { display: inline-flex; align-items: center; gap: 8px; padding: 6px 6px 6px 12px; border-radius: 8px; background: var(--deck-3); font: 400 13px/1.2 var(--mono); min-width: 0; overflow-wrap: anywhere; }
 .chip button { border: 0; background: none; width: 22px; height: 22px; flex: none; border-radius: 5px; color: var(--dust); display: grid; place-items: center; }
@@ -218,8 +246,9 @@ p { margin: 0; }
 .group { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--deck); }
 .group > summary { display: flex; align-items: center; gap: 14px; padding: 12px 16px; background: var(--deck-2); cursor: pointer; list-style: none; }
 .group > summary::-webkit-details-marker { display: none; }
-.group > summary::after { content: ""; flex: none; width: 7px; height: 7px; border: solid var(--dust); border-width: 0 2px 2px 0; rotate: 45deg; translate: 0 -2px; transition: rotate .15s; }
-.group[open] > summary::after { rotate: -135deg; translate: 0 2px; }
+/* one mark for everything that opens: file groups, Help answers, a release's sections */
+.group > summary::after, .faq summary::after, .fold > summary::after { content: ""; flex: none; width: 7px; height: 7px; border: solid var(--dust); border-width: 0 2px 2px 0; rotate: 45deg; translate: 0 -2px; transition: rotate .15s; }
+.group[open] > summary::after, .faq details[open] summary::after, .fold[open] > summary::after { rotate: -135deg; translate: 0 2px; }
 .group summary > div { display: grid; gap: 1px; min-width: 0; }
 .group h3 { font-size: 15px; font-weight: 600; }
 .group .kind { font-size: 13px; color: var(--dust); }
@@ -232,10 +261,10 @@ p { margin: 0; }
 .row code { font: 400 12px/1.3 var(--mono); color: var(--dust); overflow-wrap: anywhere; }
 .row .link { font-size: 12.5px; }
 .tag { font: 600 12px/1 var(--body); padding: 5px 8px; border-radius: 5px; min-width: 84px; text-align: center; color: var(--ok); background: rgba(124, 207, 139, .1); transition: color .25s; }
-.tag.miss { color: var(--bad); background: rgba(238, 102, 102, .12); }
+.tag.miss { color: var(--bad); background: rgba(240, 114, 114, .12); }
 .tag.wait { color: var(--dust); background: var(--deck-3); }
 .groups.scanning .tag { color: var(--coping); background: rgba(244, 194, 52, .1); }
-.row .hint { grid-column: 1 / -1; font-size: 13px; background: rgba(238, 102, 102, .07); border-radius: 6px; padding: 8px 10px; }
+.row .hint { grid-column: 1 / -1; font-size: 13px; background: rgba(240, 114, 114, .07); border-radius: 6px; padding: 8px 10px; }
 .where { padding: 10px 16px 12px; border-top: 1px solid var(--line); font-size: 13px; color: var(--dust); }
 .where b { color: var(--chalk); font-weight: 600; }
 
@@ -248,10 +277,14 @@ p { margin: 0; }
 .srow .size { font: 500 13px/1 var(--mono); color: var(--dust); font-variant-numeric: tabular-nums; min-width: 64px; text-align: right; }
 .srow code { font: 400 12.5px/1.3 var(--mono); color: var(--dust); overflow-wrap: anywhere; }
 .srow input[type=password] { flex: 1 1 220px; min-width: 0; background: var(--grip); border: 1px solid var(--line-2); border-radius: 8px; padding: 9px 12px; font: 400 13px/1.2 var(--mono); }
-.srow select { background: var(--deck-2); border: 1px solid var(--line-2); border-radius: 8px; padding: 8px 10px; }
+.srow select { background: var(--deck-2); border: 1px solid var(--line-2); border-radius: 8px; padding: 8px 10px; max-width: 100%; font-size: 14px; }
+.srow select:disabled, .seg button:disabled { opacity: .45; cursor: default; }
 .seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 9px; padding: 3px; gap: 2px; }
 .seg button { border: 0; background: none; border-radius: 6px; padding: 6px 12px; font-weight: 600; font-size: 13px; color: var(--dust); transition: background-color .16s, color .16s; }
 .seg button[aria-checked="true"] { background: var(--deck-3); color: var(--chalk); }
+/* the chosen option carries the coping colour, like the rail's current page: a straight bar clear of the rounded corners */
+.seg button { position: relative; }
+.seg button[aria-checked="true"]::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 3px; height: 2px; border-radius: 1px; background: var(--coping); }
 .switch { appearance: none; width: 40px; height: 22px; border-radius: 11px; background: var(--line-2); position: relative; cursor: pointer; flex: none; margin: 0; transition: background-color .2s; }
 .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--chalk); transition: transform .25s var(--out), background-color .2s; }
 .switch:checked { background: var(--coping); }
@@ -261,10 +294,8 @@ p { margin: 0; }
 
 .faq { display: grid; gap: 8px; max-width: 760px; }
 .faq details { border: 1px solid var(--line); border-radius: 10px; background: var(--deck); }
-.faq summary { cursor: pointer; padding: 13px 16px; font-weight: 600; list-style: none; display: flex; justify-content: space-between; gap: 12px; }
+.faq summary { cursor: pointer; padding: 13px 16px; font-weight: 600; list-style: none; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .faq summary::-webkit-details-marker { display: none; }
-.faq summary::after { content: "+"; color: var(--dust); font-weight: 500; }
-.faq details[open] summary::after { content: "–"; }
 .faq p { padding: 0 16px 14px; color: var(--dust); font-size: 14px; max-width: 68ch; }
 
 .toast { position: fixed; z-index: 9; right: 24px; bottom: 60px; background: var(--chalk); color: var(--grip); font-weight: 600; font-size: 14px; padding: 10px 16px; border-radius: 8px; max-width: min(420px, calc(100% - 48px));
@@ -334,6 +365,7 @@ p { margin: 0; }
           <div class="prog-meta"><span id="pg-step"></span><span id="pg-left"></span></div>
         </div>
         <p class="sub" id="sub"></p>
+        <p class="sub" id="old-note" hidden></p>
         <p class="sub" id="playtime" hidden></p>
       </div>
       <p class="legal">Unofficial fan project, not made or endorsed by Electronic Arts. You need your own copies of the games.</p>
@@ -363,6 +395,13 @@ p { margin: 0; }
                 <button type="button" role="radio" data-act="set" data-key="on_game_start" data-value="minimize">Minimize</button>
                 <button type="button" role="radio" data-act="set" data-key="on_game_start" data-value="close">Close</button>
               </div></div>
+            <div class="srow"><div class="what"><b id="l-display">Display</b><span id="display-t"></span></div>
+              <div class="btnrow"><select id="s-monitor" aria-label="Screen"></select>
+                <div class="seg" role="radiogroup" aria-labelledby="l-display" id="seg-display">
+                  <button type="button" role="radio" data-act="display" data-value="Windowed">Windowed</button>
+                  <button type="button" role="radio" data-act="display" data-value="Borderless">Borderless</button>
+                  <button type="button" role="radio" data-act="display" data-value="Fullscreen">Fullscreen</button>
+                </div></div></div>
             <div class="srow"><div class="what"><label for="s-tray">Minimize to the tray</label><span>Minimized, the launcher waits in the system tray by the clock instead of on the taskbar. Click its icon to open it again, right-click it to quit.</span></div><input class="switch" type="checkbox" role="switch" id="s-tray" data-key="minimize_to_tray"></div>
             <div class="srow"><div class="what"><label for="s-auto">Install updates automatically</label><span>A new version installs when the launcher opens, then rebuilds what it changed.</span></div><input class="switch" type="checkbox" role="switch" id="s-auto"></div>
             <div class="srow"><div class="what"><b>Your saves</b><span>Your skater, settings and progress. Back them up before moving to a new PC.</span></div>
@@ -380,6 +419,8 @@ p { margin: 0; }
             <h2>Storage</h2>
             <div class="srow"><div class="what"><b>Game folder</b><code id="game-dir"></code><span id="disk-t"></span></div>
               <div class="btnrow"><button type="button" class="ghost" data-act="open-game">Open</button><button type="button" class="ghost" data-act="move-game">Move</button></div></div>
+            <div class="srow"><div class="what"><b>Mods, music and replays</b><span>Put mod .zip files in Mods and your own music in Music, then turn mods on in the game under Escape, Mods. Replays are saved in Documents.</span></div>
+              <div class="btnrow"><button type="button" class="ghost" data-act="open-folder" data-which="mods">Mods</button><button type="button" class="ghost" data-act="open-folder" data-which="music">Music</button><button type="button" class="ghost" data-act="open-folder" data-which="replays">Replays</button></div></div>
             <div id="piles"></div>
             <div class="srow"><div class="what"><b>Check and repair</b><span>Checks every game file and rebuilds only what is wrong. Your game files are needed only if something is.</span></div><button type="button" class="ghost" data-act="verify">Check and repair</button></div>
             <div class="srow"><div class="what"><b>Rebuild everything</b><span id="rebuild-t">Starts over from your game files.</span></div><button type="button" class="ghost" data-act="rebuild" data-confirm="Rebuild everything?">Rebuild</button></div>
@@ -403,7 +444,7 @@ p { margin: 0; }
       <div class="inner">
         <header class="ph"><h1 tabindex="-1">Help</h1><p>The questions people ask most.</p></header>
         <div class="faq">
-          <details open><summary>What do I need?</summary><p>Your own copies of Skate 3 with Title Update 3 and its 9 add-on packs, Skate 2 with its 3 add-on packs, Skate 1, and two PS3 mods: New San Van and Skate1Map. 18 items in all. The Game files page lists each one, and each has a "How do I get this?" guide.</p></details>
+          <details open><summary>What do I need?</summary><p>Your own copies of Skate 3 with Title Update 3 and its 9 add-on packs, Skate 2 with its 3 add-on packs, and Skate 1. 16 items in all. The Game files page lists each one, and each has a "How do I get this?" guide.</p></details>
           <details><summary>Where are the add-on packs and the title update?</summary><p>On the Xbox 360 they were downloaded to, in the hard drive's Content folder: under 454108E6 for Skate 3 and 4541087F for Skate 2. Copy those folders to your PC and add them on the Game files page.</p></details>
           <details><summary>How long does the build take?</summary><p>Usually 30 to 60 minutes, and only once. The launcher shows its estimate for your PC before you start, and you can keep using your PC. Most updates rebuild a few steps; the launcher says how long before you install one.</p></details>
           <details><summary>How much space do I need?</summary><p>The launcher shows the space the build needs next to the free space on that drive before it starts, and stops early if there is not enough. Settings, Storage shows what the game uses and lets you clear leftovers.</p></details>
@@ -462,7 +503,7 @@ p { margin: 0; }
     root.style.setProperty('--grip-tex', `url(${c.toDataURL()})`);
   } catch (e) {}
 
-  // The 18 required items, copied from ITEMS in tools/pipeline/sources.py (a test in main.rs fails if the lists differ).
+  // The 16 required items, copied from ITEMS in tools/pipeline/sources.py (a test in main.rs fails if the lists differ).
   const groups = [
     { n: '01', name: 'Skate 3', kind: 'Xbox 360 disc image', where: 'An .iso of your own Skate 3 disc, the USA/Europe release. The launcher checks that it is exactly that release.', items: [
       { id: 's3-disc', label: 'Skate 3 (USA, Europe)' }] },
@@ -486,10 +527,6 @@ p { margin: 0; }
       { id: 's2-dlc-throwback', label: 'Throwback Pack' }] },
     { n: '06', name: 'Skate 1', kind: 'Xbox 360 disc image', where: 'An .iso of your own skate. disc, the European release.', items: [
       { id: 's1-disc', label: 'Skate. (Europe)' }] },
-    { n: '07', name: 'New San Van mod', kind: 'PS3 mod, RPCS3 version', where: "The mod's folder as it came, for the US PS3 release of Skate 3 (BLUS30464). Keep the files inside it where they are.", items: [
-      { id: 'mod-newsanvan', label: 'RPCS3 New San Van mod' }] },
-    { n: '08', name: 'Skate1Map mod', kind: 'PS3 mod, RPCS3 version', where: "The mod's folder as it came. Keep the files inside it where they are.", items: [
-      { id: 'mod-skate1map', label: 'Skate1Map mod' }] },
   ];
   const all = groups.flatMap(g => g.items.map(it => Object.assign(it, { group: g.name })));
 
@@ -497,7 +534,7 @@ p { margin: 0; }
     ['Check game files', 'Confirms every disc, update and pack is the right one.'],
     ['Unpack Skate 3', 'Reads the disc and applies Title Update 3.'],
     ['Add Skate 3 DLC', 'All nine packs, including the extra maps.'],
-    ['Port Skate 2 maps', 'New San Van and the Skate 2 maps (RPCS3 mod).'],
+    ['Port Skate 2 maps', 'New San Van from the Skate 2 disc, Maloof from its pack.'],
     ['Port Skate 1 content', 'The Skate 1 map, clothing, skies and challenges.'],
     ['Build wardrobe', 'Clothing, graphics and logos from all three games.'],
     ['Build world', 'Lighting, weather and colour grading.'],
@@ -507,14 +544,21 @@ p { margin: 0; }
   // version's ui/changelog.md, which main.rs puts in the page, read the way update.rs notes_from reads release text
   const NOTES = ((document.getElementById('changelog') || {}).textContent || '').split('\n').map(l => l.trim()).filter(Boolean)
     .map(l => l.startsWith('#') ? '# ' + l.replace(/^#+\s*/, '') : l.replace(/^[-*•]\s*/, ''));
-  // a release's notes: '# X' starts a section, every other line is a bullet under it
+  // a release's notes: '# X' starts a section, every other line is a bullet under it. A long release (this one has over
+  // a hundred lines) folds each section to a row with its count, so the panel lists what changed instead of a wall.
   function noteList(notes) {
-    let h = '', open = false;
+    const secs = [];
     for (const t of notes || []) {
-      if (t.startsWith('# ')) { h += `${open ? '</ul>' : ''}<h4 class="sec">${esc(t.slice(2))}</h4><ul>`; open = true; }
-      else { if (!open) { h += '<ul>'; open = true; } h += `<li>${esc(t)}</li>`; }
+      if (t.startsWith('# ')) secs.push({ name: t.slice(2), items: [] });
+      else { if (!secs.length) secs.push({ name: '', items: [] }); secs[secs.length - 1].items.push(t); }
     }
-    return open ? h + '</ul>' : h;
+    const fold = (notes || []).length > 14 && secs.length > 1;
+    const h = secs.map(s => {
+      const ul = `<ul>${s.items.map(t => `<li>${esc(t)}</li>`).join('')}</ul>`;
+      return fold && s.name ? `<details class="fold"><summary><span>${esc(s.name)}</span><span class="n">${s.items.length}</span></summary>${ul}</details>`
+        : `${s.name ? `<h4 class="sec">${esc(s.name)}</h4>` : ''}${ul}`;
+    }).join('');
+    return fold ? `<div class="folds">${h}</div>` : h;
   }
   const REPO = 'https://github.com/daytryan/S3R';
   const RELEASES = REPO + '/releases', ISSUES = REPO + '/issues', GUIDE = REPO + '/blob/main/docs/source-files-guide.md';
@@ -546,7 +590,8 @@ p { margin: 0; }
   function estText(e) {
     if (!e) return '';
     const t = range(e), d = e.need > 0 ? `needs ${bytes(e.need)}${e.free >= 0 ? `, ${bytes(e.free)} free on ${e.drive || 'the game drive'}` : ''}` : '';
-    return [t, d].filter(Boolean).join(' · ');
+    const s = [t, d].filter(Boolean).join(' · ');
+    return s && s[0].toUpperCase() + s.slice(1);   // "Needs 44.7 GB" when no time estimate leads the line
   }
 
   // ---------- icons ----------
@@ -561,7 +606,6 @@ p { margin: 0; }
     warn: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l7 12.5H1z" fill="currentColor"/><path d="M8 6v3.5M8 11.6v.1" stroke="#1b1505" stroke-width="1.8" stroke-linecap="round"/></svg>',
     new: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6" fill="currentColor"/><path d="M8 4.8v4.4M5.8 7.2L8 9.4l2.2-2.2" stroke="#1b1505" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     run: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="6" opacity=".35"/><path d="M8 2a6 6 0 0 1 6 6"/></svg>',
-    dot: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="8" cy="8" r="5" opacity=".5"/></svg>',
     x: '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1 1l8 8M9 1L1 9" stroke="currentColor" stroke-width="1.6"/></svg>',
     upd: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>',
     shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/><path d="M8.5 12l2.5 2.5 4.5-5" stroke-linecap="round"/></svg>',
@@ -598,22 +642,25 @@ p { margin: 0; }
     if (L.dataset.k !== key) { L.dataset.k = key; L.innerHTML = html; localize(L); bump(L, 'swap'); }
     off ? G.setAttribute('aria-disabled', 'true') : G.removeAttribute('aria-disabled');
   }
-  function setStatus(kind, text) { const mk = $('status-mk'); if (mk.dataset.k !== kind) { mk.dataset.k = kind; mk.className = 'mk ' + kind; mk.innerHTML = I[kind] || ''; } setText($('status-t'), text); }
-  function setSide(key, html) { const s = $('side'); if (s.dataset.k === key) return false; s.dataset.k = key; s.innerHTML = html; localize(s); if (html) bump(s, 'swap'); return true; }
+  function setStatus(kind, text) { const mk = $('status-mk'); if (mk.dataset.k !== kind) { mk.dataset.k = kind; mk.className = 'mk ' + kind; mk.innerHTML = I[kind === 'live' ? 'play' : kind] || ''; } setText($('status-t'), text); }
+  function setSide(key, html) { const s = $('side'); if (s.dataset.k === key) return false; s.dataset.k = key; s.innerHTML = html; localize(s); if (html) bump(s, 'swap'); sidePeek(); return true; }
+  const sidePeek = () => { const s = $('side'); s.classList.toggle('more', s.scrollTop + s.clientHeight < s.scrollHeight - 4); };
+  $('side').addEventListener('scroll', sidePeek); window.addEventListener('resize', sidePeek);
+  $('side').addEventListener('toggle', sidePeek, true);   // a section opened or closed (toggle does not bubble)
 
   // ---------- the side panel ----------
   function stepsHtml(m) {
     return `<ol class="steps">${steps.map(([t, d], i) => {
       const f = fillOf(i), fail = m === 'stopped' && i === failedAt;
       const cls = fail ? 'fail' : f >= 1 ? 'done' : m === 'building' && f > 0 ? 'now' : '';
-      return `<li class="${cls}" data-i="${i}" title="${esc(d)}"><span class="ic">${fail ? I.bad : f >= 1 ? I.ok : cls === 'now' ? I.run : I.dot}</span><span>${esc(t)}</span><span class="pc"></span>${m === 'building' ? '<span class="mini"><i></i></span>' : ''}</li>`;
+      return `<li class="${cls}" data-i="${i}" title="${esc(d)}"><span class="ic">${fail ? I.bad : f >= 1 ? I.ok : cls === 'now' ? I.run : i + 1}</span><span>${esc(t)}</span><span class="pc"></span>${m === 'building' ? '<span class="mini"><i></i></span>' : ''}</li>`;
     }).join('')}</ol>`;
   }
   function liveSteps() {
     document.querySelectorAll('#side .steps li').forEach(li => {
       const i = +li.dataset.i, f = fillOf(i), now = f > 0 && f < 1;
       const cls = f >= 1 ? 'done' : now ? 'now' : '';
-      if (li.className !== cls) { li.className = cls; li.querySelector('.ic').innerHTML = f >= 1 ? I.ok : now ? I.run : I.dot; }
+      if (li.className !== cls) { li.className = cls; li.querySelector('.ic').innerHTML = f >= 1 ? I.ok : now ? I.run : i + 1; }
       li.querySelector('.pc').textContent = now ? `${Math.round(f * 100)}%` : '';
       const mini = li.querySelector('.mini');
       if (mini) { mini.hidden = !now; mini.firstChild.style.transform = `scaleX(${f})`; }
@@ -661,7 +708,7 @@ p { margin: 0; }
       return setSide('err' + err.n + err.building, `${a}<div class="errbox" role="alert"><h2>${esc(title)}</h2><p>${esc(lead)}</p>
         ${err.building ? `<p class="fine">Finished steps are kept. Try again carries on from step ${(failedAt ?? 0) + 1}.</p>` : ''}
         ${lines.length > 1 || err.building ? `<details><summary>Details</summary><pre>${esc(err.text)}</pre></details>` : ''}
-        <div class="btnrow">${err.building ? '<button type="button" class="primary-sm" data-act="retry">' + I.resume + 'Try again</button>' : ''}
+        <div class="btnrow">${err.building ? '<button type="button" class="ghost" data-act="retry">Try again</button>' : ''}
           <button type="button" class="ghost sm" data-act="copy-report">Copy report</button>
           ${err.building || err.log ? '<button type="button" class="ghost sm" data-act="open-logs">Open logs folder</button>' : ''}
           <button type="button" class="ghost sm" data-act="issue">Report on GitHub</button>
@@ -673,7 +720,7 @@ p { margin: 0; }
       const li = (i, b, s) => `<li class="${i < at ? 'done' : i === at ? 'now' : ''}"><b>${b}</b><span>${s}</span></li>`;
       return setSide(m + a, `${a}<h2>Before you can play</h2><ol class="howto">
         ${li(0, 'Install the game', 'Downloads the program, no game content: that comes from your own copies.')}
-        ${li(1, 'Choose your game files', 'The folders with your Skate 1, 2 and 3 discs, add-on packs and mods. The launcher names anything missing.')}
+        ${li(1, 'Choose your game files', 'The folders with your Skate 1, 2 and 3 discs and add-on packs. The launcher names anything missing.')}
         ${li(2, 'Build the game, once', 'Usually 30 to 60 minutes. You can keep using your PC.')}</ol>
         <p class="fine">Your files are only read. Nothing is uploaded or changed.</p>
         <button type="button" class="link" data-act="view" data-view="help">What do I need?</button>`);
@@ -693,7 +740,7 @@ p { margin: 0; }
     if (m === 'update' || m === 'updating') {
       const cost = upd && (upd.size || upd.rebuild) ? `<p class="fine">${esc(costText())}</p>` : '';
       const blocked = upd && upd.blocked && m === 'update' ? `<div class="alert"><b>Can't install yet</b><span>${esc(upd.blocked)}</span></div>` : '';
-      return setSide('u' + (upd && upd.build) + cost + blocked + a, `${a}${blocked}${notesHtml()}${cost}<button type="button" class="link" data-act="releases">All releases</button>`);
+      return setSide('u' + (upd && upd.build) + cost + blocked + a, `${a}${blocked}${notesHtml()}<button type="button" class="link" data-act="releases">All releases</button>`);
     }
     const offer = cfg.shortcut === false && m === 'play' ? '<button type="button" class="link" data-act="shortcut">Add a desktop shortcut</button>' : '';
     setSide('p' + (upd && (upd.installed + '/' + (upd.notes || []).length)) + offer + a, `${a}${notesHtml()}<div class="btnrow"><button type="button" class="link" data-act="releases">All releases</button>${offer}</div>`);
@@ -739,9 +786,11 @@ p { margin: 0; }
     $('row-go').hidden = progressing; $('prog').hidden = !progressing;
     if (!progressing) disarm($('stop'));
     const sub = $('sub'), e = estText(est), shortOn = short(est);
-    $('play-old').hidden = true;
+    // not when only the launcher has an update: the installed game is the newest then
+    $('play-old').hidden = true; $('old-note').hidden = m !== 'update' || !!upd && String(upd.installed) === String(upd.build);
     if (m === 'loading') { setStatus('run', 'Checking your files'); setGo('Checking…', 'loading', true); setText(sub, 'This takes a moment.'); }
-    else if (m === 'running') { setStatus('run', gameExt ? 'S3R is running (started outside the launcher)' : 'S3R is running'); setGo('Running', 'running', true);
+    // a steady play mark while the game runs: the ring means "wait", and playing is not waiting
+    else if (m === 'running') { setStatus('live', gameExt ? 'S3R is running (started outside the launcher)' : 'S3R is running'); setGo('Running', 'running', true);
       setText(sub, 'Building and repairs wait until the game closes.'); }
     else if (m === 'launching') { setStatus('run', 'Starting the game'); setGo('Starting', 'launching', true); setText(sub, ''); }
     else if (m === 'install') { setStatus('warn', 'The game is not installed yet'); setGo(I.down + 'Install', 'install' + updating);
@@ -761,6 +810,9 @@ p { margin: 0; }
       setGo(I.down + 'Update', 'update', !!(upd && upd.blocked)); setText(sub, costText() || 'Press Update to install it.');
       // U1: a pending update never locks Play; the installed version still runs
       $('play-old').hidden = false; $('play-old').textContent = tx(upd && upd.installed ? `Play version ${upd.installed}` : 'Play this version');
+      // both players need the same version online (the game refuses a lobby on another one), so say what waiting costs
+      setText($('old-note'), upd && upd.installed ? `Until you update, you can only play online with others still on version ${upd.installed}.`
+        : 'Until you update, you can only play online with others who have not updated.');
     }
     else { setStatus('ok', `${upd && upd.installed ? `Version ${upd.installed}` : 'Installed'} · Up to date`); setGo(I.play + 'Play', 'play');
       setText(sub, checkedAt ? `Checked for updates ${ago()}.` : ''); }
@@ -878,6 +930,9 @@ p { margin: 0; }
       b.disabled = !!stop || loading; b.title = stop;
     });
     document.querySelector('#view-settings [data-act="safe"]').disabled = gameOn || launching || !(state === 'play' || state === 'update' && !first);
+    // mods and music are folders in the game folder, so they wait for the install (app.rs refuses them too)
+    const noGame = state === 'update' && first;
+    document.querySelectorAll('[data-which="mods"],[data-which="music"]').forEach(b => { b.disabled = noGame; b.title = noGame ? tx('Install the game first.') : ''; });
     setText($('rebuild-t'), `Starts over from your game files.${est && est.max ? ` ${range(est)}.` : ''}`);
     document.querySelectorAll('#seg-start button').forEach(b => b.setAttribute('aria-checked', b.dataset.value === cfg.on_game_start));
     $('s-awake').checked = !!cfg.keep_awake; $('s-low').checked = !!cfg.low_priority; $('s-few').checked = !!cfg.fewer_resources;
@@ -887,6 +942,29 @@ p { margin: 0; }
     $('lang-row').hidden = langs.length < 2;
     $('about-v').textContent = tx(upd && upd.installed ? String(upd.installed) : 'not installed');
   }
+
+  // Settings > Display: how the game opens and on which screen. The choice is the game's own (display.rs reads and
+  // writes its graphics.json), so it shows what the game's menu shows. Locked until the game has run once (it picks its
+  // first settings for this PC itself) and while it runs (it saves the file itself).
+  let disp = null;
+  function renderDisplay() {
+    const d = disp || { ready: false, mode: '', monitor: null, monitors: [] };
+    const off = !d.ready || d.locked || gameOn;
+    // nothing saved: no mode is shown as chosen, the game starts with its own first-run choice
+    document.querySelectorAll('#seg-display button').forEach(b => { b.setAttribute('aria-checked', d.ready && b.dataset.value === d.mode); b.disabled = off; });
+    const pick = $('s-monitor'), unplugged = d.monitor && !d.monitors.some(m => m.name === d.monitor);
+    const number = unplugged && (d.monitor.match(/\d+$/) || [])[0];
+    pick.innerHTML = `<option value="">${tx('Automatic')}</option>`
+      + d.monitors.map(m => `<option value="${esc(m.name)}">${esc(m.label)}${m.primary ? ' · ' + tx('main') : ''}</option>`).join('')
+      + (unplugged ? `<option value="${esc(d.monitor)}">${esc(number ? `Display ${number}` : d.monitor)} (${tx('not connected')})</option>` : '');
+    pick.value = d.monitor || ''; pick.disabled = off;
+    // the game saves its settings when one changes: its first start does that itself, a start after "Reset graphics
+    // settings" or safe mode does not
+    setText($('display-t'), !disp ? '' : !d.ready ? "Start the game once first. If this stays locked, change any setting in the game's menu: that saves its settings."
+      : d.locked || gameOn ? 'Close the game to change this.' : "How the game opens: in a window, or filling a screen. The same setting as in the game's own menu.");
+  }
+  $('s-monitor').addEventListener('change', e => send({ cmd: 'set_display', monitor: e.target.value || null }));
+  renderDisplay();
 
   // ---------- gear menu (F18: arrow keys, Escape, focus returns to the gear) ----------
   const menu = $('menu'), gear = $('gear');
@@ -908,9 +986,18 @@ p { margin: 0; }
     if (at >= 0) { const b = menu.querySelectorAll('.mi')[at]; (b && !b.disabled ? b : gear).focus(); }
   }
   function openMenu() {
-    menu.dataset.h = ''; fillMenu(); menu.hidden = false; gear.setAttribute('aria-expanded', 'true');
+    menu.dataset.h = ''; fillMenu(); menu.hidden = false; gear.setAttribute('aria-expanded', 'true'); fitMenu();
     const f = menu.querySelector('.mi:not(:disabled)'); f && f.focus();
   }
+  // The menu opens upward: it fits the room above the gear, below the title strip (40 px + a margin), by dropping its
+  // second lines, then by scrolling. Again on resize while it is open.
+  function fitMenu() {
+    const room = gear.getBoundingClientRect().top - 52;
+    menu.classList.remove('tight'); menu.style.maxHeight = '';
+    if (menu.offsetHeight > room) menu.classList.add('tight');
+    if (menu.offsetHeight > room) menu.style.maxHeight = room + 'px';
+  }
+  window.addEventListener('resize', () => { if (!menu.hidden) fitMenu(); });
   function closeMenu(focusGear) {
     if (menu.hidden) return;
     menu.querySelectorAll('.armed').forEach(disarm);
@@ -939,7 +1026,7 @@ p { margin: 0; }
       if (on && p.hidden) { p.hidden = false; if (!quiet) { bump(p, 'enter'); const h = p.querySelector('h1'); h && h.focus({ preventScroll: true }); } }
       else if (!on) p.hidden = true;
     });
-    if (v === 'settings') send({ cmd: 'storage' });
+    if (v === 'settings') { send({ cmd: 'storage' }); send({ cmd: 'display' }); }
     if (v === 'play') size(); else kick();   // kick also holds the hero's clip while Play is out of sight
   }
 
@@ -1262,12 +1349,14 @@ p { margin: 0; }
     else if (m.type === 'game_running') {
       gameOn = !!m.on; gameExt = !!m.external; launching = false; clearTimeout(launchT);
       if (gameOn) closeMenu();
-      render();
+      render(); renderDisplay();
+      if (!gameOn && view === 'settings') send({ cmd: 'display' });   // the game may have saved another choice
     }
     else if (m.type === 'verify') {
       toast(m.message || (m.ok ? `All ${m.files} game files are OK.` : `${m.bad} of ${m.files} files need repair. Rebuilding them.`), !m.ok);
     }
     else if (m.type === 'storage') { sizes = m; clearing = false; renderSettings(); }
+    else if (m.type === 'display') { disp = m; renderDisplay(); }
     else if (m.type === 'location') { loc = m.problem ? m : null; render(); }
     else if (m.type === 'pc') { pc = m; render(); }
     else if (m.type === 'toast') { toast(m.text); }
@@ -1335,6 +1424,8 @@ p { margin: 0; }
     dismiss() { err = null; render(); },
     'open-game'() { closeMenu(); send({ cmd: 'open_folder', which: 'game' }); },
     'open-logs'() { send({ cmd: 'open_folder', which: 'logs' }); },
+    'open-folder'(b) { send({ cmd: 'open_folder', which: b.dataset.which }); },
+    display(b) { send({ cmd: 'set_display', mode: b.dataset.value }); },
     'copy-times'() { closeMenu(); send({ cmd: 'copy_times' }); },
     'copy-report'() { send({ cmd: 'copy_report' }); },
     bundle() { closeMenu(); send({ cmd: 'support_bundle' }); },
@@ -1366,10 +1457,19 @@ p { margin: 0; }
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-act]');
     if (!b || b.disabled || !ACT[b.dataset.act]) return;
+    // a mouse click (detail: its count; 0 from the keyboard) leaves no focus on the main button: it would stay there while
+    // the label turns from Play into Update, and a later Enter would press that
+    if (e.detail && b.id === 'go') b.blur();
     if (b.getAttribute('aria-disabled') === 'true' && b.dataset.act === 'go') return;
     if (armed(b)) ACT[b.dataset.act](b);
   });
   navBtns.forEach(b => b.addEventListener('click', () => show(b.dataset.view)));
+  // Enter starts the game and nothing else: a stray Enter never starts a build, an update or an install. Only with
+  // nothing focused, since a focused button takes Enter itself.
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.repeat || e.ctrlKey || e.altKey || e.metaKey || document.activeElement !== document.body) return;
+    if (view === 'play' && menu.hidden && mode() === 'play') { e.preventDefault(); play(); }
+  });
 
   render();
   send({ cmd: 'ready' });

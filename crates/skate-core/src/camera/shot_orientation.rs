@@ -9,7 +9,9 @@ pub(super) fn interpolate_orientation(from: [f32; 4], to: [f32; 4], fraction: f3
 
 /// FrameComposer82E01740 uses the same interpolation without sine-easing its
 /// input. Native negates the first quaternion when the dot product is negative.
-pub(super) fn slerp(from: [f32; 4], to: [f32; 4], weight: f32) -> [f32; 4] {
+/// The AI path sample's board and skater slerps (0x824548A0, 0x82454B28) are the
+/// same code.
+pub fn slerp(from: [f32; 4], to: [f32; 4], weight: f32) -> [f32; 4] {
     let dot = crate::physics::native_arithmetic::dot4(from, to);
     let signed_from = if 0.0 > dot { from.map(|v| -v) } else { from };
     let absolute_dot = if 0.0 > dot { -dot } else { dot };

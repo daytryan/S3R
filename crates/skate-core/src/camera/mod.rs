@@ -36,7 +36,7 @@ mod shake_curve;
 mod shake_update;
 mod shot;
 mod shot_manager;
-mod shot_orientation;
+pub mod shot_orientation;
 mod slow_motion;
 mod subject;
 mod subject_pose;

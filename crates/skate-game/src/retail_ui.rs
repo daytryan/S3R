@@ -80,6 +80,75 @@ pub(crate) struct RetailUi {
     movie: Option<crate::challenge::movie::Movie>,
     stop_video: bool,
     video_done: bool,
+    /// Extras > Enter Cheat Code: the code being typed (the keyboard is up).
+    cheat: Option<crate::text_entry::TextEntry>,
+}
+
+/// Extras' rows the player can pick: all but the shoe and pre-sell codes, Xbox LIVE redemptions (flow messages
+/// 134..136).
+fn extra_enabled(row: u64) -> bool {
+    !(1..GREYED).contains(&row)
+}
+
+/// Extras > Enter Cheat Code (row 0): the keyboard 0x82655BA4 opens (0x826397D8), titled with the row's own text
+/// (Extras_GetOptionTitle(0), 0x82655B20-0x82655B74), at most 0x200 characters (its 8th argument, 0x82655B8C).
+/// Not retail (story mode stage 1): the boot's on-screen keyboard (text_entry, boot::keyboard_panel) stands in for the
+/// Xbox Guide keyboard.
+const CHEAT_ROW: u64 = 0;
+const CHEAT_MAX: usize = 0x200;
+
+/// Enter Cheat Code's FE 46 request (text_entry::Request, the one place the keyboard opens and draws: Q-KEYBOARD).
+fn cheat_request() -> crate::text_entry::Request {
+    crate::text_entry::Request { title: EXTRAS[CHEAT_ROW as usize].to_owned(), default: String::new(), limit: CHEAT_MAX }
+}
+
+fn open_cheat(ui: &mut RetailUi) {
+    ui.cheat = Some(cheat_request().open());
+}
+
+/// One frame of the cheat keyboard, as create_skater's search keyboard reads it: what the PC keyboard typed, Backspace,
+/// Enter (Done) / Escape (cancel), and the pad on the grid. The code on Done; the keyboard closes on Done or cancel.
+fn type_cheat(ui: &mut RetailUi, typed: &str, keys: &ButtonInput<KeyCode>, nav: u16) -> Option<String> {
+    use crate::{boot_flow::Key as Pad, text_entry::Typed};
+    let entry = ui.cheat.as_mut()?;
+    entry.type_text(typed);
+    if keys.just_pressed(KeyCode::Backspace) {
+        entry.backspace();
+    }
+    let mut answer = keys.just_pressed(KeyCode::Enter).then_some(Typed::Done).or(keys.just_pressed(KeyCode::Escape).then_some(Typed::Cancel));
+    for (bit, key) in [(1, Pad::Up), (2, Pad::Down), (4, Pad::Left), (8, Pad::Right), (0x10, Pad::Start), (0x1000, Pad::A), (0x2000, Pad::B), (0x4000, Pad::X), (0x8000, Pad::Y)] {
+        if nav & bit != 0 {
+            answer = answer.or(entry.input(key));
+        }
+    }
+    let done = answer? == Typed::Done;
+    ui.cheat.take().filter(|_| done).map(|e| e.text)
+}
+
+/// The keyboard's Done: the code's check (0x82656080, cheats::enter) in the game mode now. A grant is saved at once
+/// (freeplay2 Q3) while the career runs a state; with the career off its saves stay untouched (spec 6.0).
+fn check_cheat(
+    text: &str,
+    mode: crate::skate3_career::mode::GameMode,
+    cheats: &mut crate::skate3_career::cheats::Cheats,
+    store: &mut crate::skate3_career::unlocks::Store,
+    settings: Option<&Path>,
+) -> crate::skate3_career::cheats::Popup {
+    crate::skate3_career::cheats::enter(text, mode, cheats, store, |s| {
+        if let Some(settings) = settings
+            && let Err(e) = s.write(settings)
+        {
+            warn!("Skate 3 unlocks save: {e}");
+        }
+    })
+}
+
+/// A cheat popup's body on sk8popup, which has no title (Task 19): the title folded into the text, each localized
+/// through the movie's own language table, a literal ("#...") as written.
+fn fold(popup_movie: &Json, popup: crate::skate3_career::cheats::Popup) -> String {
+    let text = |id: &str| id.strip_prefix('#').map_or_else(|| popup_movie["language"][id].as_str().unwrap_or(id).to_owned(), str::to_owned);
+    let lines: Vec<String> = [popup.title, popup.text].into_iter().map(text).filter(|t| !t.is_empty()).collect();
+    format!("#{}", lines.join("  ").replace('^', " "))
 }
 
 /// Outro fallback if a screen never reports OutroComplete.
@@ -218,10 +287,20 @@ fn stamp(secs: u64) -> String {
 /// Extras > Start a New Career's Yes: copies [`NEW_CAREER_FILES`] that exist into `backups/<stamp>/`, removes the last
 /// three and writes `career.json` with `intro_done: false`; `character.json` and the settings stay.
 fn start_new_career(settings: &Path, stamp: &str) -> std::io::Result<std::path::PathBuf> {
+    // Review 11-07: saves still queued on the save thread land first, so none brings a removed file back.
+    crate::saves::flush();
     let backup = settings.join("backups").join(stamp);
     std::fs::create_dir_all(&backup)?;
     for name in NEW_CAREER_FILES.iter().filter(|n| settings.join(n).exists()) {
         std::fs::copy(settings.join(name), backup.join(name))?;
+    }
+    // Review 11-07: a damaged career save set aside (`.bad-<unix>`) goes to the backup too, so the new career is on; a
+    // damaged unlock store's as well (review 11-08).
+    for entry in std::fs::read_dir(settings)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("skate3-career.json.bad-") || name.starts_with("unlocks.json.bad-") {
+            std::fs::rename(entry.path(), backup.join(&name))?;
+        }
     }
     for name in &NEW_CAREER_FILES[1..] {
         match std::fs::remove_file(settings.join(name)) {
@@ -237,15 +316,17 @@ fn start_new_career(settings: &Path, stamp: &str) -> std::io::Result<std::path::
 
 /// A question on retail's sk8popup over this layer.
 fn ask(ui: &mut RetailUi, root: &Path, description: &str, options: &[&str], cancelable: bool) -> Result<(), String> {
+    ask_with(ui, &popup_movie(root)?, description, options, cancelable)
+}
+fn popup_movie(root: &Path) -> Result<Json, String> {
     let path = root.join(FOLDER).join("runtime/sk8popup.json");
-    let json = serde_json::from_slice(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?)
-        .map_err(|e| e.to_string())?;
-    (ui.popup, ui.popup_time) = (Some(popup_runtime::Runtime::load(&json, description, options, cancelable)?), 0.);
+    serde_json::from_slice(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| e.to_string())
+}
+fn ask_with(ui: &mut RetailUi, json: &Json, description: &str, options: &[&str], cancelable: bool) -> Result<(), String> {
+    (ui.popup, ui.popup_time) = (Some(popup_runtime::Runtime::load(json, description, options, cancelable)?), 0.);
     Ok(())
 }
-/// ponytail: the first four rows are greyed. Retail's Enter Cheat Code opens the Xbox keyboard (0x826397D8) and
-/// checks the code against its cheats (hoverboards, mini skaters, zombie mode, Isaac Clarke, 3D, street sweeper),
-/// none of which is ported; the shoe and pre-sell codes are Xbox LIVE redemptions (flow messages 134..136).
+/// Rows 1-3 are greyed: the shoe and pre-sell codes are Xbox LIVE redemptions (flow messages 134..136).
 const GREYED: u64 = 4;
 /// extras' SetState(10) rebuilds the list from the Extras_ natives.
 const EXTRAS_LIST: i64 = 10;
@@ -282,7 +363,7 @@ fn refresh_extras(screen: &mut Screen, ui: &RetailUi) -> Result<(), String> {
     let greyed = !ui.in_videos;
     screen.bindings.native = Some(Box::new(move |key, args| {
         let row = args.get(1).and_then(Json::as_u64).unwrap_or(0);
-        (key == "Game.OnMenuGetItemEnabled").then(|| json!(!(greyed && row < GREYED)))
+        (key == "Game.OnMenuGetItemEnabled").then(|| json!(!greyed || extra_enabled(row)))
     }));
     screen.call("SetState", &[json!(EXTRAS_LIST)]).map(drop)
 }
@@ -535,9 +616,20 @@ fn interact(
     mut sounds: MessageWriter<FrontEndSoundRequest>,
     real: Res<Time<Real>>,
     mut career: Option<ResMut<crate::skate3_career::glue::Career>>,
+    mut typing: MessageReader<bevy::input::keyboard::KeyboardInput>,
+    (mode, mut cheats): (Option<Res<crate::skate3_career::mode::GameMode>>, Option<ResMut<crate::skate3_career::cheats::Cheats>>),
 ) {
     let ui = &mut *ui;
     ui.closed_this_frame = false;
+    // What the PC keyboard typed this frame (read every frame, so nothing typed before the cheat keyboard opens arrives
+    // late), as create_skater reads it.
+    let control = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let typed: String = (typing.read())
+        .filter(|e| e.state == bevy::input::ButtonState::Pressed && !control)
+        .filter_map(|e| e.text.as_deref())
+        .flat_map(str::chars)
+        .filter(|c| !c.is_control())
+        .collect();
     let Some(mut screens) = screens else {
         ui.request = None;
         return;
@@ -567,8 +659,9 @@ fn interact(
         return;
     }
     let Some(screen) = layer.get("panel") else {
-        (ui.open, ui.modal, layer.modal, ui.closed_this_frame, ui.popup) = (None, false, false, true, None);
+        (ui.open, ui.modal, layer.modal, ui.closed_this_frame, ui.popup, ui.cheat) = (None, false, false, true, None, None);
         layer.extra.remove("z-popup");
+        layer.extra.remove("z-keyboard");
         return;
     };
     if let Some(closing) = ui.closing.as_mut() {
@@ -590,6 +683,24 @@ fn interact(
         if panel == Panel::Credits && screen.take_calls().iter().any(|(call, _)| call == "FECredits.ExitCredits") {
             ui.closing = Some(0.);
             return screen.play("outro");
+        }
+        // Enter Cheat Code's keyboard has the keys while it is up; its Done shows the code's popup (0x82656080).
+        if panel == Panel::Extras && ui.cheat.is_some() && ui.popup.is_none() {
+            if let Some(code) = type_cheat(ui, &typed, &keys, nav.pressed) {
+                let mode = mode.as_deref().copied().unwrap_or_default();
+                let mut spare = (crate::skate3_career::cheats::Cheats::default(), crate::skate3_career::unlocks::Store::default());
+                let (cheats, store, settings) = match (career.as_deref_mut(), cheats.as_deref_mut()) {
+                    (Some(c), Some(ch)) => {
+                        let settings = c.state.is_some().then(|| c.settings.clone());
+                        (ch, &mut c.store, settings)
+                    }
+                    _ => (&mut spare.0, &mut spare.1, None),
+                };
+                let popup = check_cheat(&code, mode, cheats, store, settings.as_deref());
+                let movie = popup_movie(&config.asset_root)?;
+                ask_with(ui, &movie, &fold(&movie, popup), &[popup.button()], false)?;
+            }
+            return Ok(());
         }
         for key in pressed.into_iter().filter(|(down, _)| *down).map(|(_, key)| key) {
             if let Some(popup) = ui.popup.as_mut() {
@@ -684,6 +795,7 @@ fn interact(
                             ask(ui, &config.asset_root, NEW_CAREER_ASK, &["ID_COMMON_YES", "ID_COMMON_NO"], true)?;
                             ui.new_career = Some(false);
                         }
+                        (false, Some(CHEAT_ROW)) => open_cheat(ui),
                         _ => {}
                     }
                 }
@@ -741,11 +853,26 @@ fn interact(
         }
         None => drop(layer.extra.remove("z-popup")),
     }
+    // The cheat keyboard over Extras, in the movie's font and button glyphs (as create_skater draws its search one).
+    let keyboard = ui.cheat.as_ref().zip(layer.get("panel")).and_then(|(entry, screen)| {
+        let text = &screen.bindings.movie.text_assets;
+        let font = text.font_named("Futura Std Medium").and_then(|id| text.fonts.get(&id))?;
+        let images = &screen.bindings.movie.images;
+        let buttons: serde_json::Map<String, Json> = (["A", "B", "X", "Y", "Start"].iter())
+            .filter_map(|b| images.get(&format!("button:{b}")).map(|t| ((*b).to_owned(), json!({"rgba": t.rgba, "width": t.width, "height": t.height}))))
+            .collect();
+        Some(cheat_request().draws(entry, font, |id| text.localize(id), &Json::Object(buttons)))
+    });
+    match keyboard {
+        Some(draws) => drop(layer.extra.insert("z-keyboard", draws)),
+        None => drop(layer.extra.remove("z-keyboard")),
+    }
     if let Err(error) = result {
         error!("Retail screen stopped: {error}");
         layer.close("panel");
-        (ui.open, ui.closing, ui.closed_this_frame, ui.popup) = (None, None, true, None);
+        (ui.open, ui.closing, ui.closed_this_frame, ui.popup, ui.cheat) = (None, None, true, None, None);
         layer.extra.remove("z-popup");
+        layer.extra.remove("z-keyboard");
     } else if let Some(next) = next {
         switch(layer, ui, next, &config);
     }
@@ -775,6 +902,61 @@ mod tests {
         // 2026-10-22 03:04:05 UTC.
         assert_eq!(stamp(1_792_638_245), "2026-10-22-030405");
         assert_eq!(stamp(951_782_400), "2000-02-29-000000");
+    }
+
+    /// Q-KEYBOARD: Enter Cheat Code's FE 46 request as 0x82655B20-0x82655B8C makes it: the row's own title, no default,
+    /// 0x200 characters; the keyboard opens from it.
+    #[test]
+    fn the_cheat_keyboard_opens_from_its_fe_46_request() {
+        let request = cheat_request();
+        assert_eq!((request.title.as_str(), request.default.as_str(), request.limit), ("ID_EXTRA_CHEAT_CODE", "", 0x200));
+        let mut ui = RetailUi::default();
+        open_cheat(&mut ui);
+        assert_eq!(ui.cheat, Some(request.open()));
+    }
+
+    /// Review 11-07 (Task 38; freeplay 8.1): Extras > Enter Cheat Code (row 0) is live; the shoe and pre-sell code
+    /// rows stay greyed (Xbox LIVE redemptions, flow messages 134-136).
+    #[test]
+    fn enter_cheat_code_is_live_and_the_redemption_rows_stay_greyed() {
+        assert!(extra_enabled(0), "Enter Cheat Code");
+        assert!((1..=3).all(|row| !extra_enabled(row)), "the shoe and pre-sell codes");
+        assert!((4..EXTRAS.len() as u64).all(extra_enabled));
+    }
+
+    /// Review 11-07 (Task 38): Enter Cheat Code opens the keyboard (0x82655BA4, titled with the row's
+    /// ID_EXTRA_CHEAT_CODE); Done checks the typed code (0x82656080, cheats::enter), saves its grant at once (freeplay2
+    /// Q3) and shows the result's popup, its title folded into the body (sk8popup has no title); Escape cancels.
+    #[test]
+    fn a_typed_cheat_code_is_checked_shown_and_saved() {
+        use crate::skate3_career::{cheats::{Cheats, FAILED, Popup}, mode::GameMode, unlocks::{CHARACTERS, Store}};
+        let dir = std::env::temp_dir().join(format!("s3cheat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ui = RetailUi::default();
+        open_cheat(&mut ui);
+        assert!(ui.cheat.is_some(), "the keyboard opens");
+        let mut keys = ButtonInput::<KeyCode>::default();
+        assert_eq!(type_cheat(&mut ui, "deadspace", &keys, 0), None, "typing");
+        keys.press(KeyCode::Enter);
+        assert_eq!(type_cheat(&mut ui, "too", &keys, 0).as_deref(), Some("deadspacetoo"), "Enter is Done");
+        assert!(ui.cheat.is_none(), "the keyboard closes");
+
+        let (mut cheats, mut store) = (Cheats::default(), Store::default());
+        let popup = check_cheat("deadspacetoo", GameMode::SinglePlayer, &mut cheats, &mut store, Some(&dir));
+        assert_eq!(popup.text, "#Isaac Clarke Unlocked");
+        assert!(Store::load(&dir).unwrap().earned_retail(CHARACTERS, "z_legend"), "the grant is saved at once");
+        assert_eq!(check_cheat("zombie ", GameMode::SinglePlayer, &mut cheats, &mut store, None), FAILED);
+        let movie = json!({"language": {"ID_VALIDATE_CODE_TITLE": "Checking", "ID_UNLOCK_CODE_FAILED": "Wrong code"}});
+        assert_eq!(fold(&movie, FAILED), "#Checking  Wrong code");
+        assert_eq!(fold(&movie, Popup { title: "#Valid Code", text: "#Isaac Clarke Unlocked" }), "#Valid Code  Isaac Clarke Unlocked");
+
+        open_cheat(&mut ui);
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::Escape);
+        assert_eq!(type_cheat(&mut ui, "", &keys, 0), None);
+        assert!(ui.cheat.is_none(), "Escape cancels");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -812,6 +994,24 @@ mod tests {
         let career = crate::boot::load_career(&dir);
         assert!(!career.intro_done && career.team_name.as_deref() == Some("Crew"));
         assert_eq!(std::fs::read_to_string(dir.join("character.json")).unwrap(), "character.json", "the skater stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review 11-07: Start a New Career also moves a damaged career save set aside (`.bad-<unix>`) to the backup, so it
+    /// does not keep the new career off.
+    #[test]
+    fn start_a_new_career_moves_a_damaged_save_aside() {
+        let dir = std::env::temp_dir().join(format!("s3newcareer-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("career.json"), r#"{"intro_done": true, "team_name": "Crew", "tutorial": true}"#).unwrap();
+        std::fs::write(dir.join("skate3-career.json.bad-1"), "{").unwrap();
+        std::fs::write(dir.join("unlocks.json.bad-1"), "{").unwrap();
+        let backup = start_new_career(&dir, "2026-11-07-000000").unwrap();
+        for bad in ["skate3-career.json.bad-1", "unlocks.json.bad-1"] {
+            assert!(backup.join(bad).exists(), "{bad} backed up");
+            assert!(!dir.join(bad).exists(), "{bad} moved");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
     use std::path::PathBuf;
@@ -916,7 +1116,7 @@ mod tests {
         assert_eq!(words("Copyright (C) 2009\r\nApple  Inc."), ["Copyright", " ", "(C)", " ", "2009", "\r", "\n", "Apple", " ", " ", "Inc."]);
     }
 
-    /// Extras: its seven rows (the code rows greyed), the Videos list, the credits roll and the licence window.
+    /// Extras: its rows (the redemption code rows greyed), the Videos list, the credits roll and the licence window.
     #[test]
     fn extras_lists_rolls_credits_and_shows_the_licences() {
         let Some(root) = root() else { return };
@@ -935,15 +1135,19 @@ mod tests {
         for want in ["Extras", "Enter Cheat Code", "Enter Pre-Sell Code", "Credits", "Licenses", "Videos"] {
             assert!(shown.iter().any(|t| t == want), "{want} missing from {shown:?}");
         }
-        // The highlight opens on Credits, past the greyed code rows; Down goes to Licenses, then Videos, which opens the list.
+        // Down passes over the greyed code rows (Enter Cheat Code is live) to Credits, Licenses, then Videos, which opens
+        // the list.
         let mut row = None;
-        for _ in 0..2 {
+        for _ in 0..4 {
             screen.take_calls();
             screen.input(Key::Down).unwrap();
             if let Some((_, args)) = screen.take_calls().into_iter().find(|(c, _)| c == "Game.OnMenuHilight") {
                 row = args[1].as_u64();
             }
-            assert!(row.is_none_or(|r| r >= GREYED), "highlighted greyed row {row:?}");
+            assert!(row.is_none_or(extra_enabled), "highlighted greyed row {row:?}");
+            if row == Some(VIDEOS_ROW) {
+                break;
+            }
         }
         assert_eq!(row, Some(VIDEOS_ROW));
         screen.take_calls();

@@ -60,7 +60,20 @@ pub(crate) struct OnlineRoster {
     answered: Option<(Vec<(u64, crate::creator::Nonce)>, u64)>,
     /// Per actor: its answer records' seqs and Steam ID when last checked, when (ms), and whether they proved it.
     creator_checks: BTreeMap<u64, (([u32; 4], u64), u64, bool)>,
+    /// Audit 11-24 (S-T3): per [`proven_key`], the name shown and when it was taken (ms).
+    names: BTreeMap<u64, (String, u64)>,
+    /// When the earliest held name is due (ms): the member list is built again then, records changed or not.
+    recheck_at: Option<u64>,
+    /// Audit 11-24 (N-2): when the host's "full" (REJECT 3) was first seen (ms).
+    full_since: Option<u64>,
 }
+
+/// A member's new name is taken at most this often (ms); the old one shows meanwhile. A knob: one renaming every frame
+/// filled text_fallback's glyph cache (2048, never cleared) and rebuilt every open Player List each frame.
+const NAME_EVERY_MS: u64 = 10_000;
+/// "Full" ends a join only once it has held this long (ms): a slot frees LINK_TIMEOUT_MS (5 s) after a member goes
+/// silent, and the join keeps knocking (HELLO every 500 ms) meanwhile.
+const FULL_HOLD_MS: u64 = 6_000;
 
 /// A moved private session stays public this long (ms): Steam lists no friends-only lobby, and the guests find the
 /// host's new one by browsing (online_session::FOLLOW_FOR after their own map is up). User 10-29: it was 45 s, so a
@@ -119,10 +132,11 @@ pub(crate) fn line(event: &RosterEvent, under_way: bool) -> Option<(&'static str
 
 /// The retail lines for a session that has ended under us, or `None` while it lives (the caller
 /// leaves it). Kicked; refused (3: full); or, in a Direct session, the host gone (a Steam lobby
-/// elects a new host instead, and the tracker logs that).
-pub(crate) fn end_lines(session: &Session, steam: bool) -> Option<&'static [&'static str]> {
+/// elects a new host instead, and the tracker logs that). `full_for`: ms the host's "full" (REJECT 3) has held.
+pub(crate) fn end_lines(session: &Session, steam: bool, full_for: u64) -> Option<&'static [&'static str]> {
     Some(match session.rejected {
         _ if session.kicked => &["ID_ONLINE_KICKED_BY_GAME_HOST"],
+        Some(3) if full_for < FULL_HOLD_MS => return None,
         Some(3) => &["ID_JOIN_ONLINE_GAME_FAILED_POPUP_MESSAGE"],
         Some(_) => &["ID_ONLINE_PLAYNOW_ERROR_STARTING"],
         None if session.host_lost && !steam => &["ID_ONLINE_EVENT_HOSTLEFT", "ID_ONLINE_GAME_LEFT"],
@@ -205,6 +219,45 @@ fn members_key(session: &Session, steam: bool, own: Option<u64>) -> u64 {
     h.finish()
 }
 
+/// Audit 10-28 #14: this frame's member list (decoded and filtered again only when [`members_key`] changes, else last
+/// frame's, taken out of `tracked` to be put back), and whether it was built anew. `now`: the roster's clock (ms).
+fn member_list(tracked: &mut OnlineRoster, session: &Session, steam: bool, own: Option<u64>, now: u64) -> (Vec<roster::Member>, bool) {
+    let built = members_key(session, steam, own);
+    if tracked.members_key == Some(built) && tracked.recheck_at.is_none_or(|at| now < at) {
+        return (std::mem::take(&mut tracked.members), false);
+    }
+    let mut members = verified(roster::members(session), session, steam, own);
+    // Audit 11-24 (S-T3, S-T4): a member's changed name is taken at most every NAME_EVERY_MS (by its link). While one
+    // is held the list is built again when its wait is over (`recheck_at`), not every frame (audit 10-28 #14).
+    let mut recheck: Option<u64> = None;
+    for m in members.iter_mut().filter(|m| m.actor != session.local) {
+        let key = proven_key(session, m.actor);
+        match tracked.names.get(&key).cloned() {
+            Some((shown, _)) if shown == m.name => {}
+            Some((shown, at)) if now < at + NAME_EVERY_MS => {
+                m.name = shown;
+                recheck = Some(recheck.map_or(at + NAME_EVERY_MS, |r| r.min(at + NAME_EVERY_MS)));
+            }
+            _ => {
+                // Bounded: a modified host's made-up players (audit 11-09: a new one a frame).
+                if tracked.names.len() >= 512 {
+                    tracked.names.clear();
+                }
+                tracked.names.insert(key, (m.name.clone(), now));
+            }
+        }
+    }
+    tracked.members_key = Some(built);
+    tracked.recheck_at = recheck;
+    (members, true)
+}
+
+/// Who a member's limits (proposals, Switch Team asks, renames) count against: its link's endpoint (a Steam session's
+/// Steam ID), which a new actor id doesn't change; its actor id where there is no link.
+pub(crate) fn proven_key(session: &Session, actor: u64) -> u64 {
+    session.endpoint(actor).unwrap_or(actor)
+}
+
 /// C3: the Steam ID Steam vouches for, never the self-reported `@player` one: a Steam session's link endpoint (ours
 /// from Presence), none in a Direct session (no friend badge or profile there).
 pub(crate) fn verified(mut members: Vec<roster::Member>, session: &Session, steam: bool, own: Option<u64>) -> Vec<roster::Member> {
@@ -266,12 +319,16 @@ pub(crate) fn track(
 ) {
     let now = (time.elapsed_secs_f64() * 1000.) as u64;
     let roster = &mut *roster;
+    // Audit 11-24 (I2, O-1): a lobby refusing a Quick Match is no failure: its search goes on (or ends in No Match).
+    let quick = online.quick_searching();
     // A Steam join (friend, invite, browser row) that never became a session.
     if std::mem::take(&mut net.join_failed) {
-        roster.lines.push(("ID_ONLINE_PLAYNOW_ERROR_STARTING", String::new()));
         // Not retail (public release review 10-22): the retail line alone never says why (version, full, Steam).
         let why = std::mem::take(&mut net.join_error);
-        if !why.is_empty() {
+        if !quick {
+            roster.lines.push(("ID_ONLINE_PLAYNOW_ERROR_STARTING", String::new()));
+        }
+        if !why.is_empty() && !quick {
             // The relay's own status lines start "ERROR " (multiplayer::relay_down); players read the reason.
             roster.lines.push(("{0:s}", why.trim_start_matches("ERROR ").to_owned()));
         }
@@ -291,11 +348,22 @@ pub(crate) fn track(
         if roster.connect.take().is_some() {
             presence.order(Order::SetConnect(None));
         }
+        roster.names.clear();
+        roster.full_since = None;
         return;
     };
-    if let Some(ids) = end_lines(session, net.is_steam()) {
+    let full_for = match session.rejected {
+        Some(3) => now.saturating_sub(*roster.full_since.get_or_insert(now)),
+        _ => {
+            roster.full_since = None;
+            0
+        }
+    };
+    if let Some(ids) = end_lines(session, net.is_steam(), full_for) {
         net.leave();
-        roster.lines.extend(ids.iter().map(|&id| (id, String::new())));
+        if !quick {
+            roster.lines.extend(ids.iter().map(|&id| (id, String::new())));
+        }
         return;
     }
     let key = (session.session, session.local);
@@ -303,14 +371,7 @@ pub(crate) fn track(
     let connected = session.connected();
     let own = presence.me.as_ref().map(|(id, _)| *id);
     // Audit 10-28 #14: decoded and filtered again only when the players change, else last frame's list (put back below).
-    let built = members_key(session, net.is_steam(), own);
-    let fresh = roster.members_key != Some(built);
-    let members = if fresh {
-        roster.members_key = Some(built);
-        verified(roster::members(session), session, net.is_steam(), own)
-    } else {
-        std::mem::take(&mut roster.members)
-    };
+    let (members, fresh) = member_list(roster, session, net.is_steam(), own, now);
     let version = session
         .host_actor()
         .and_then(|h| Some((h, session.actors.get(&h)?.application.get(roster::SESSION_KEY)?.seq)));
@@ -395,7 +456,9 @@ pub(crate) fn track(
     // Everyone met (not only "joined" lines: members present when we joined count too).
     let mut changed = false;
     for m in members.iter().filter(|m| m.actor != key.1) {
-        if roster.met.insert(m.actor) {
+        // Audit 11-09: 512 a session (ten full lobbies' worth): a modified host's made-up players, a new one a frame,
+        // were a file write a frame and pushed the real ones off the list.
+        if roster.met.len() < 512 && roster.met.insert(m.actor) {
             changed |= roster.recent.add(&m.name, m.steam);
         }
     }
@@ -486,39 +549,126 @@ mod tests {
             }
         };
         let (mut host, mut client) = (Session::new(7, info(10), None), Session::new(7, info(20), Some(1)));
-        assert_eq!(end_lines(&client, false), None, "joining");
+        assert_eq!(end_lines(&client, false, 0), None, "joining");
         let mut now = 0;
         pump(&mut host, &mut client, &mut now);
         assert!(client.connected());
-        assert_eq!(end_lines(&client, false), None, "connected");
+        assert_eq!(end_lines(&client, false, 0), None, "connected");
         // The host quits: GOODBYE.
         for p in host.goodbye() {
             client.receive(1, &p.data, now);
         }
-        assert_eq!(end_lines(&client, false), Some(&["ID_ONLINE_EVENT_HOSTLEFT", "ID_ONLINE_GAME_LEFT"][..]));
-        assert_eq!(end_lines(&client, true), None, "Steam elects a new host");
+        assert_eq!(end_lines(&client, false, 0), Some(&["ID_ONLINE_EVENT_HOSTLEFT", "ID_ONLINE_GAME_LEFT"][..]));
+        assert_eq!(end_lines(&client, true, 0), None, "Steam elects a new host");
         // The host goes silent instead.
         let (mut host, mut client) = (Session::new(7, info(10), None), Session::new(7, info(21), Some(1)));
         let mut now = 0;
         pump(&mut host, &mut client, &mut now);
         client.service(now + skate_net::lobby::LINK_TIMEOUT_MS + 1_000);
-        assert_eq!(end_lines(&client, false), Some(&["ID_ONLINE_EVENT_HOSTLEFT", "ID_ONLINE_GAME_LEFT"][..]));
+        assert_eq!(end_lines(&client, false, 0), Some(&["ID_ONLINE_EVENT_HOSTLEFT", "ID_ONLINE_GAME_LEFT"][..]));
         // A host that never answered may still be starting: keep waiting.
         let mut lonely = Session::new(7, info(22), Some(1));
         lonely.service(skate_net::lobby::LINK_TIMEOUT_MS + 1_000);
-        assert_eq!(end_lines(&lonely, false), None);
-        // The lobby is full (REJECT 3), in Direct and Steam alike.
+        assert_eq!(end_lines(&lonely, false, 0), None);
+        // The lobby is full (REJECT 3) and stays full, in Direct and Steam alike.
         let mut full = Session::new(7, info(23), Some(1));
         let mut reject = skate_net::packed::header(7, 10, REJECT, 0);
         reject.push(3);
         full.receive(1, &reject, 0);
-        assert_eq!(end_lines(&full, true), Some(&["ID_JOIN_ONLINE_GAME_FAILED_POPUP_MESSAGE"][..]));
+        assert_eq!(end_lines(&full, true, 6_000), Some(&["ID_JOIN_ONLINE_GAME_FAILED_POPUP_MESSAGE"][..]));
         // Kicked wins over everything else.
         let mut kicked = Session::new(7, info(24), Some(1));
         let mut reject = skate_net::packed::header(7, 10, REJECT, 0);
         reject.push(skate_net::lobby::REJECT_KICKED);
         kicked.receive(1, &reject, 0);
-        assert_eq!(end_lines(&kicked, true), Some(&["ID_ONLINE_KICKED_BY_GAME_HOST"][..]));
+        assert_eq!(end_lines(&kicked, true, 0), Some(&["ID_ONLINE_KICKED_BY_GAME_HOST"][..]));
+    }
+    /// Audit 11-24 (N-2): a joiner was turned away from a full lobby at its first "full" (REJECT 3), though a slot frees
+    /// within 5 s of a member's silence (skate-net LINK_TIMEOUT_MS) and the join keeps knocking (HELLO every 500 ms).
+    /// "Full" ends the join only once it has held about 6 s; other refusals and a kick end it at once.
+    #[test]
+    fn a_full_lobby_is_given_up_only_once_its_refusal_holds() {
+        use skate_net::lobby::{Info, REJECT, Session};
+        let refused = |code: u8| {
+            let mut s = Session::new(7, Info { id: 23, map: 1, rig: 2, physics: 3, appearance: 4 }, Some(1));
+            let mut reject = skate_net::packed::header(7, 10, REJECT, 0);
+            reject.push(code);
+            s.receive(1, &reject, 0);
+            s
+        };
+        let full = refused(3);
+        assert_eq!(end_lines(&full, true, 0), None, "a slot may free: the join keeps knocking");
+        assert_eq!(end_lines(&full, true, 5_000), None);
+        assert_eq!(end_lines(&full, true, 6_000), Some(&["ID_JOIN_ONLINE_GAME_FAILED_POPUP_MESSAGE"][..]));
+        assert_eq!(end_lines(&refused(1), true, 0), Some(&["ID_ONLINE_PLAYNOW_ERROR_STARTING"][..]), "a map mismatch: at once");
+        assert_eq!(end_lines(&refused(skate_net::lobby::REJECT_KICKED), true, 0), Some(&["ID_ONLINE_KICKED_BY_GAME_HOST"][..]));
+    }
+    /// One 50 ms frame of a host (endpoint 1) and its guest (actor 20, endpoint 2): the guest's `@player` (renamed to
+    /// `name` when given) crosses and the host builds its member list as `track` does. The guest's name as shown.
+    fn renamed(host: &mut Session, guest: &mut Session, at_host: &mut OnlineRoster, now: &mut u64, name: Option<&str>) -> String {
+        *now += 50;
+        if let Some(name) = name {
+            guest.publish_application(roster::PLAYER_KEY, Player { name: name.into(), steam: 0 }.encode(), *now);
+        }
+        for p in host.service(*now) {
+            guest.receive(1, &p.data, *now);
+        }
+        for p in guest.service(*now) {
+            host.receive(2, &p.data, *now);
+        }
+        let (members, _) = member_list(at_host, host, true, Some(5), *now);
+        at_host.members = members;
+        at_host.members.iter().find(|m| m.actor == 20).map_or_else(String::new, |m| m.name.clone())
+    }
+    /// Audit 11-24 (S-T3, S-T4): a member's name was taken anew each time its `@player` changed: one renaming every
+    /// frame filled the shared fallback glyph cache (text_fallback: 2048, never cleared, so other scripts drew as boxes
+    /// until a restart) and rebuilt everyone's open Player List every frame. A member's new name is taken at most once
+    /// in about 10 s, the old one shown meanwhile; an honest rename still shows within that.
+    #[test]
+    fn a_member_renaming_every_frame_changes_its_shown_name_at_most_every_ten_seconds() {
+        use skate_net::lobby::Info;
+        let info = |id| Info { id, map: 1, rig: 2, physics: 3, appearance: 4 };
+        let (mut host, mut guest) = (Session::new(7, info(10), None), Session::new(7, info(20), Some(1)));
+        let (mut at_host, mut now) = (OnlineRoster::default(), 0);
+        let mut shown = renamed(&mut host, &mut guest, &mut at_host, &mut now, Some("Ann"));
+        while now < 1_000 {
+            shown = renamed(&mut host, &mut guest, &mut at_host, &mut now, None);
+        }
+        assert_eq!(shown, "Ann", "a joiner's name shows at once");
+        renamed(&mut host, &mut guest, &mut at_host, &mut now, Some("Bea"));
+        while now < 2_000 {
+            renamed(&mut host, &mut guest, &mut at_host, &mut now, None);
+        }
+        renamed(&mut host, &mut guest, &mut at_host, &mut now, Some("Cid"));
+        while now < 3_000 {
+            shown = renamed(&mut host, &mut guest, &mut at_host, &mut now, None);
+        }
+        assert_ne!(shown, "Cid", "a second rename within 10 s is held");
+        let (members, fresh) = member_list(&mut at_host, &host, true, Some(5), now);
+        at_host.members = members;
+        assert!(!fresh, "held, records unchanged: not built again every frame (audit 10-28 #14)");
+        while now < 13_000 {
+            shown = renamed(&mut host, &mut guest, &mut at_host, &mut now, None);
+        }
+        assert_eq!(shown, "Cid", "an honest rename shows within about 10 s");
+        // A new name every frame for 30 s: the name shown changes a few times, not 600.
+        let seen: BTreeSet<String> = (0..600).map(|n| renamed(&mut host, &mut guest, &mut at_host, &mut now, Some(format!("g{n}").as_str()))).collect();
+        assert!(seen.len() <= 5, "{} names shown in 30 s", seen.len());
+    }
+    /// Audit 11-24 (S-M7, S-T3): a member's limits counted per actor id, which a member can change; they count against
+    /// its link's endpoint (its Steam ID in a Steam session), which it can't.
+    #[test]
+    fn a_members_limits_count_against_its_link_not_its_actor_id() {
+        use skate_net::lobby::Info;
+        let info = |id| Info { id, map: 1, rig: 2, physics: 3, appearance: 4 };
+        let (mut host, mut guest) = (Session::new(7, info(10), None), Session::new(7, info(20), Some(1)));
+        let (mut at_host, mut now) = (OnlineRoster::default(), 0);
+        while now < 1_000 {
+            renamed(&mut host, &mut guest, &mut at_host, &mut now, Some("Ann"));
+        }
+        assert_eq!(host.endpoint(20), Some(2), "linked");
+        assert_eq!(proven_key(&host, 20), 2);
+        assert_eq!(proven_key(&host, 99), 99, "no link: its actor id");
     }
     /// C3: a stranger claiming a friend's Steam ID in `@player` gets their real link's ID (Steam) or none (Direct).
     #[test]

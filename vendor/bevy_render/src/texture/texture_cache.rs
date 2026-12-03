@@ -13,6 +13,8 @@ struct CachedTextureMeta {
     default_view: TextureView,
     taken: bool,
     frames_since_last_use: usize,
+    /// ENGINE PATCH (S3R 12-02): it was cached when [`KEEP_UNUSED`] was set, and does not age until that clears.
+    kept: bool,
 }
 
 /// A cached GPU [`Texture`] with corresponding [`TextureView`].
@@ -25,11 +27,19 @@ pub struct CachedTexture {
     pub default_view: TextureView,
 }
 
+/// ENGINE PATCH (S3R 12-02): while set, the textures that were cached when it was set do not age, so they are not
+/// dropped. The game sets it while its world camera is off but coming back (a paused Start menu, a loading screen).
+/// Dropped after 3 frames and made again on resume, the camera's targets (240 MB at 1440p, 4x MSAA) landed in shared
+/// memory on a full 4 GB card. Textures made while it is set age as usual (a window dragged through many sizes).
+pub static KEEP_UNUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// This resource caches textures that are created repeatedly in the rendering process and
 /// are only required for one frame.
 #[derive(Resource, Default)]
 pub struct TextureCache {
     textures: HashMap<TextureDescriptor<'static>, Vec<CachedTextureMeta>>,
+    /// ENGINE PATCH (S3R 12-02): [`KEEP_UNUSED`] at the last update.
+    keeping: bool,
 }
 
 impl TextureCache {
@@ -60,6 +70,7 @@ impl TextureCache {
                     default_view: default_view.clone(),
                     frames_since_last_use: 0,
                     taken: true,
+                    kept: false,
                 });
                 CachedTexture {
                     texture,
@@ -74,6 +85,7 @@ impl TextureCache {
                     default_view: default_view.clone(),
                     taken: true,
                     frames_since_last_use: 0,
+                    kept: false,
                 }]);
                 CachedTexture {
                     texture,
@@ -90,9 +102,15 @@ impl TextureCache {
 
     /// Updates the cache and only retains recently used textures.
     pub fn update(&mut self) {
+        let keep = KEEP_UNUSED.load(core::sync::atomic::Ordering::Relaxed);
+        let begin = keep && !self.keeping;
+        self.keeping = keep;
         self.textures.retain(|_, textures| {
             for texture in textures.iter_mut() {
-                texture.frames_since_last_use += 1;
+                texture.kept = keep && (begin || texture.kept);
+                if !texture.kept {
+                    texture.frames_since_last_use += 1;
+                }
                 texture.taken = false;
             }
 

@@ -15,28 +15,155 @@ use crate::player::{self, GraphReleaseHost};
 use crate::stream::StreamFill;
 use crate::{Error, Guest, Result};
 
+/// Bytes a [`PcmSource`] reads little-endian samples from where they lie: a bed's decode in the PCM cache, mapped.
+pub type SampleBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// `path` mapped read-only, for [`PcmSource::from_le_bytes`]: a decode in the PCM cache read where it lies (skate-data,
+/// which reads it, forbids unsafe code).
+pub fn map_file(path: &std::path::Path) -> std::io::Result<SampleBytes> {
+    let file = std::fs::File::open(path)?;
+    // SAFETY: the PCM cache's files are written whole under a temporary name and renamed into place, never written in
+    // place; this process only reads the mapping, Windows refuses to truncate a mapped file, and a rename over it
+    // leaves this mapping on the old file's bytes (catalog a_write_over_a_mapped_decode_leaves_no_temporary).
+    let map = unsafe { memmap2::Mmap::map(&file) }?;
+    warm(path);
+    Ok(Arc::new(map))
+}
+
+/// Reads `path` through once on a background thread, so its mapped pages sit in the system file cache before the audio
+/// worker first plays them: a first play then costs a page-table update, not a disk read (a cold hard drive could miss
+/// the output queue's 85 ms). The cache is the system's, not this process's memory.
+fn warm(path: &std::path::Path) {
+    use std::io::Read;
+    static WARMER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<std::path::PathBuf>>> = std::sync::OnceLock::new();
+    let warmer = WARMER.get_or_init(|| {
+        let (send, paths) = std::sync::mpsc::channel::<std::path::PathBuf>();
+        let reader = move || {
+            let mut buffer = vec![0u8; 1 << 20];
+            for path in paths {
+                if let Ok(mut file) = std::fs::File::open(path) {
+                    while file.read(&mut buffer).is_ok_and(|n| n > 0) {}
+                }
+            }
+        };
+        std::thread::Builder::new().name("pcm-cache-warm".into()).spawn(reader).ok().map(|_| send)
+    });
+    if let Some(warmer) = warmer {
+        let _ = warmer.send(path.to_owned());
+    }
+}
+
 /// An immutable interleaved PCM sample. `samples` contains complete frames only.
 #[derive(Clone, Debug)]
 pub struct PcmSource {
-    samples: Arc<[i16]>,
+    samples: Samples,
     channels: u8,
     loop_range: Option<(usize, usize)>,
+}
+
+/// Interleaved samples: in memory, or read from bytes as they play (a bed's decode mapped from the PCM cache, as retail
+/// streams its beds from the disc: 37-80 MB each not copied into memory), each scaled by `boost` as it is read.
+#[derive(Clone)]
+enum Samples {
+    Owned(Arc<[i16]>),
+    Bytes { bytes: SampleBytes, start: usize, len: usize, boost: Option<f32> },
+}
+
+impl Samples {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(samples) => samples.len(),
+            Self::Bytes { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> Option<i16> {
+        match self {
+            Self::Owned(samples) => samples.get(index).copied(),
+            Self::Bytes { bytes, start, len, boost } => {
+                if index >= *len {
+                    return None;
+                }
+                let at = start + 2 * index;
+                let pair = AsRef::<[u8]>::as_ref(&**bytes).get(at..at + 2)?;
+                let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                Some(boost.map_or(sample, |boost| scale(sample, boost)))
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for Samples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned(samples) => samples.fmt(f),
+            Self::Bytes { start, len, boost, .. } => write!(f, "{len} samples from byte {start}, boost {boost:?}"),
+        }
+    }
+}
+
+/// `sample` scaled by `boost`, rounded and saturated: a Skate 1/2 bed raised to its loudest painter row.
+fn scale(sample: i16, boost: f32) -> i16 {
+    (f32::from(sample) * boost).round().clamp(-32768., 32767.) as i16
 }
 
 impl PcmSource {
     /// Build a finite PCM source. Trailing values that do not complete a frame are rejected.
     pub fn new(samples: Arc<[i16]>, channels: u8) -> Result<Self> {
+        Self::framed(Samples::Owned(samples), channels)
+    }
+
+    /// A source over `bytes[range]`: little-endian interleaved frames read where they lie as they play (a bed's decode
+    /// mapped from the PCM cache) instead of copied into memory.
+    pub fn from_le_bytes(bytes: SampleBytes, range: std::ops::Range<usize>, channels: u8) -> Result<Self> {
+        if range.start > range.end || range.end > AsRef::<[u8]>::as_ref(&*bytes).len() {
+            return Err(Error::new(0, "PCM byte range is outside its bytes"));
+        }
+        if range.len() % 2 != 0 {
+            return Err(Error::new(0, "PCM byte range ends inside a sample"));
+        }
+        Self::framed(Samples::Bytes { bytes, start: range.start, len: range.len() / 2, boost: None }, channels)
+    }
+
+    fn framed(samples: Samples, channels: u8) -> Result<Self> {
         if channels == 0 {
             return Err(Error::new(0, "PCM source has zero channels"));
         }
         if samples.len() % usize::from(channels) != 0 {
             return Err(Error::new(0, "PCM source does not end on a frame boundary"));
         }
-        Ok(Self {
-            samples,
-            channels,
-            loop_range: None,
-        })
+        Ok(Self { samples, channels, loop_range: None })
+    }
+
+    /// Every sample scaled by `boost`, rounded and saturated (a Skate 1/2 bed raised to its loudest painter row), the
+    /// loop kept: a source over bytes scales each sample as it reads it, one in memory is copied scaled.
+    pub fn boosted(&self, boost: f32) -> Self {
+        let samples = match &self.samples {
+            Samples::Bytes { bytes, start, len, boost: None } => {
+                Samples::Bytes { bytes: bytes.clone(), start: *start, len: *len, boost: Some(boost) }
+            }
+            // One exact-size copy, as the old beds made it (a sized iterator: no second buffer for a 37-80 MB bed).
+            Samples::Owned(samples) => Samples::Owned(samples.iter().map(|&s| scale(s, boost)).collect()),
+            samples => Samples::Owned((0..samples.len()).filter_map(|i| samples.get(i)).map(|s| scale(s, boost)).collect()),
+        };
+        Self { samples, channels: self.channels, loop_range: self.loop_range }
+    }
+
+    /// Frames `frame..` of this source, without its loop: where a play with a start time begins (`grain::host::seek`).
+    /// In memory they are copied, as the seek did; over bytes the tail reads the same bytes from further in.
+    pub fn tail(&self, frame: usize) -> Result<Self> {
+        if frame > self.frames() {
+            return Err(Error::new(0, "PCM tail starts past the source frames"));
+        }
+        let skip = frame * usize::from(self.channels);
+        let samples = match &self.samples {
+            Samples::Owned(samples) => Samples::Owned(Arc::from(&samples[skip..])),
+            Samples::Bytes { bytes, start, len, boost } => {
+                Samples::Bytes { bytes: bytes.clone(), start: start + 2 * skip, len: len - skip, boost: *boost }
+            }
+        };
+        Self::framed(samples, self.channels)
     }
 
     /// Give this source a looping frame interval `[start, end)`.
@@ -48,14 +175,20 @@ impl PcmSource {
         Ok(self)
     }
 
-    /// The interleaved samples.
-    pub fn samples(&self) -> &Arc<[i16]> {
-        &self.samples
+    /// The interleaved samples, when they are in memory (`None` for a source over bytes).
+    pub fn samples(&self) -> Option<&Arc<[i16]>> {
+        match &self.samples {
+            Samples::Owned(samples) => Some(samples),
+            Samples::Bytes { .. } => None,
+        }
     }
 
     /// Whether another holder (a second clone of this source, or of its samples) still has these samples.
     pub fn is_shared(&self) -> bool {
-        Arc::strong_count(&self.samples) > 1
+        match &self.samples {
+            Samples::Owned(samples) => Arc::strong_count(samples) > 1,
+            Samples::Bytes { bytes, .. } => Arc::strong_count(bytes) > 1,
+        }
     }
 
     pub fn channels(&self) -> u8 {
@@ -83,7 +216,6 @@ impl PcmSource {
                     .checked_mul(usize::from(self.channels))?
                     .checked_add(channel)?,
             )
-            .copied()
             .map(sample_to_float)
     }
 }
@@ -318,7 +450,11 @@ impl StreamFill for PcmStreams {
                 }
             }
             for channel in 0..usize::from(channels) {
-                let sample = cursor.source.samples[cursor.frame * usize::from(channels) + channel];
+                let sample = cursor
+                    .source
+                    .samples
+                    .get(cursor.frame * usize::from(channels) + channel)
+                    .ok_or_else(|| Error::new(stream, "PCM cursor is past its samples"))?;
                 let at = data.wrapping_add(((channel * stride + produced) * 4) as u32);
                 g.set_u32(at, sample_to_float(sample).to_bits())?;
             }
@@ -447,6 +583,88 @@ mod tests {
             .map(|i| (g.f32(DATA + 4 * i).unwrap() * 32767.0).round() as i16)
             .collect();
         assert_eq!(values, [100, 200, 300, 200, 300]);
+    }
+
+    /// The planar words `fill` writes for `frames` frames of `source` (stride 8: at most 8).
+    fn filled(source: PcmSource, frames: u64) -> Vec<u32> {
+        let channels = source.channels();
+        let mut g = guest(channels, 1);
+        let mut streams = PcmStreams::default();
+        streams.attach(STREAM, source);
+        assert_eq!(streams.fill(&mut g, STREAM, DESC, frames).unwrap(), frames);
+        (0..u32::from(channels))
+            .flat_map(|c| (0..frames as u32).map(move |i| DATA + (c * 8 + i) * 4))
+            .map(|at| g.u32(at).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_source_over_little_endian_bytes_plays_what_its_owned_copy_does() {
+        // A cache file's samples follow its bank bytes, so they can start at an odd offset.
+        let samples = [i16::MIN, -1, 0, 1, 12345, i16::MAX, -20000, 300];
+        let mut bytes = vec![0xAA];
+        bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        bytes.push(0xBB);
+        let bytes = Arc::new(bytes);
+        let mapped = PcmSource::from_le_bytes(bytes.clone(), 1..17, 2).unwrap().with_loop(1, 4).unwrap();
+        assert_eq!(Arc::strong_count(&bytes), 2, "held, not copied");
+        let owned = PcmSource::new(Arc::from(samples), 2).unwrap().with_loop(1, 4).unwrap();
+        assert_eq!((mapped.frames(), mapped.loop_range()), (owned.frames(), owned.loop_range()));
+        for frame in 0..5 {
+            for channel in 0..3 {
+                assert_eq!(mapped.sample(frame, channel), owned.sample(frame, channel), "{frame} {channel}");
+            }
+        }
+        assert_eq!(filled(mapped, 7), filled(owned, 7));
+    }
+
+    #[test]
+    fn a_byte_range_outside_its_bytes_or_off_a_frame_is_refused() {
+        let bytes = Arc::new(vec![0u8; 9]);
+        assert!(PcmSource::from_le_bytes(bytes.clone(), 0..10, 1).is_err(), "past the end");
+        assert!(PcmSource::from_le_bytes(bytes.clone(), 0..3, 1).is_err(), "half a sample");
+        assert!(PcmSource::from_le_bytes(bytes.clone(), 0..6, 2).is_err(), "three samples in stereo");
+        assert!(PcmSource::from_le_bytes(bytes, 1..9, 2).is_ok());
+    }
+
+    #[test]
+    fn a_boosted_source_plays_the_scaled_copy_the_old_beds_made() {
+        // A Skate 1/2 bed, scaled, rounded and saturated as title.rs `boosted` copied it before 11-07.
+        let samples = [i16::MIN, -30000, -3, -2, -1, 0, 1, 2, 3, 20000, 30000, i16::MAX];
+        let boost = 1.37f32;
+        let scaled: Vec<i16> =
+            samples.iter().map(|s| (f32::from(*s) * boost).round().clamp(-32768., 32767.) as i16).collect();
+        let expected = PcmSource::new(Arc::from(scaled), 2).unwrap().with_loop(2, 6).unwrap();
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mapped = PcmSource::from_le_bytes(Arc::new(bytes), 0..24, 2).unwrap().with_loop(2, 6).unwrap();
+        let owned = PcmSource::new(Arc::from(samples), 2).unwrap().with_loop(2, 6).unwrap();
+        for source in [mapped.boosted(boost), owned.boosted(boost)] {
+            assert_eq!(source.loop_range(), Some((2, 6)));
+            assert_eq!(filled(source, 7), filled(expected.clone(), 7));
+        }
+        assert!(mapped.boosted(boost).samples().is_none(), "a source over bytes scales as it reads");
+    }
+
+    #[test]
+    fn a_tail_plays_its_source_from_a_frame_on_without_the_loop() {
+        // grain::host::seek starts a play inside its stream; it copied the samples from there on (owned source).
+        let samples = [i16::MIN, -1, 0, 1, 12345, i16::MAX, -20000, 300];
+        let mut bytes = vec![0xAA];
+        bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+        let mapped = PcmSource::from_le_bytes(Arc::new(bytes), 1..17, 2).unwrap().with_loop(1, 4).unwrap();
+        let owned = PcmSource::new(Arc::from(samples), 2).unwrap().with_loop(1, 4).unwrap();
+        for frame in 0..4 {
+            let left = 4 - frame as u64;
+            let copied = PcmSource::new(Arc::from(&samples[frame * 2..]), 2).unwrap();
+            for tail in [mapped.tail(frame).unwrap(), owned.tail(frame).unwrap()] {
+                assert_eq!((tail.frames(), tail.loop_range()), (copied.frames(), None), "{frame}");
+                assert_eq!(filled(tail, left), filled(copied.clone(), left), "{frame}");
+            }
+            let boosted = filled(owned.boosted(1.37).tail(frame).unwrap(), left);
+            assert_eq!(filled(mapped.boosted(1.37).tail(frame).unwrap(), left), boosted, "{frame} boosted");
+        }
+        assert!(mapped.tail(2).unwrap().samples().is_none(), "the tail reads the same bytes");
+        assert!(owned.tail(4).is_ok_and(|t| t.frames() == 0) && owned.tail(5).is_err() && mapped.tail(5).is_err());
     }
 
     #[test]

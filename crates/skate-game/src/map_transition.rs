@@ -96,6 +96,8 @@ pub(crate) enum Requester {
     MapLibrary,
     Career,
     Startup,
+    /// Not an arrival (spec 6.0): the load an online pick or the replay editor makes.
+    Other,
 }
 #[derive(Resource, Default)]
 pub(crate) struct MapTransition {
@@ -109,6 +111,24 @@ pub(crate) struct MapTransition {
 /// of before the window opens (config::Config::from_env decides).
 #[derive(Resource)]
 pub(crate) struct StartupMap(pub PathBuf);
+
+type MapRead = Result<(skate_data::skate_map::SkateMap, u64), String>;
+/// Boot speed 11-04: the startup map's read and decode, started by main() while the engine sets up (it began ~2.9 s
+/// in before); the first loader takes it when it asks for that path.
+static PREFETCH: std::sync::Mutex<Option<(PathBuf, std::thread::JoinHandle<MapRead>)>> = std::sync::Mutex::new(None);
+pub(crate) fn prefetch(path: PathBuf) {
+    let reading = path.clone();
+    if let Ok(job) = std::thread::Builder::new().name("map-prefetch".into()).spawn(move || crate::config::load_map(&reading)) {
+        if let Ok(mut slot) = PREFETCH.lock() {
+            *slot = Some((path, job));
+        }
+    }
+}
+/// The prefetched read of `path`. Any other one is let go: its thread drops the map when it ends.
+fn prefetched(path: &std::path::Path) -> Option<MapRead> {
+    let (from, job) = PREFETCH.lock().ok()?.take()?;
+    (from == path).then(|| job.join().unwrap_or_else(|_| Err("Map read failed unexpectedly".into())))
+}
 /// When main() started, for SKATE_STARTUP_TIMING.
 pub(crate) static LAUNCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 fn startup_ms() -> u128 {
@@ -123,6 +143,18 @@ fn request_startup(map: Option<Res<StartupMap>>, mut transition: ResMut<MapTrans
     time.pause();
 }
 impl MapTransition {
+    /// STAGE1-E2E: the requested load, taken as landed (the transition idle again, its requester kept for the
+    /// arrival); the harness publishes the world change itself.
+    #[cfg(test)]
+    pub(crate) fn take_request(&mut self) -> Option<crate::map_library::Entry> {
+        match std::mem::take(&mut self.phase) {
+            Phase::Requested(entry) => Some(entry),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
     pub fn busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
     }
@@ -234,7 +266,7 @@ fn start(world: &World, entry: Entry, spot: Option<[[f32; 4]; 4]>) -> Result<Pha
         info!("MAP_TRANSITION_LOADER_STARTED");
         let started = Instant::now();
         let (map, map_fingerprint) = match selected.path.as_deref() {
-            Some(path) => info_span!("read_map").in_scope(|| crate::config::load_map(path))
+            Some(path) => info_span!("read_map").in_scope(|| prefetched(path).unwrap_or_else(|| crate::config::load_map(path)))
                 .map(|(map, fingerprint)| (Some(map), fingerprint))?,
             None => (None, crate::config::map_fingerprint(None)?),
         };

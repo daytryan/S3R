@@ -339,7 +339,7 @@ pub(crate) mod tests {
         if let Ok(data) = crate::team_select::Data::load(&root) {
             let photo = data.team.thumbnails.get("team_profile_background_0").cloned();
             let settings = std::env::temp_dir().join(format!("skate3-boot-render-{}", std::process::id()));
-            let t = crate::team_select::load_team(&data, &settings);
+            let t = crate::team_select::load_team(&data, &settings, false);
             let friends: crate::team_select::Friends = std::sync::Arc::new(std::sync::Mutex::new(crate::team_select::NoFriends));
             team.bindings.team = crate::team_select::Manager::new(data, t, settings.clone(), friends).natives();
             if let Some(photo) = photo {

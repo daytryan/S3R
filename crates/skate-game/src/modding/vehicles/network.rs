@@ -124,8 +124,16 @@ pub(crate) fn receive(
         .owned
         .get(&owned)
         .is_some_and(|i| i.definition_path != state.definition);
+    // Audit 11-24: a spawn reads and parses the car's files on this thread; records toggled (or keys rotated) made
+    // every player do it 20 times a second. Kept per player and mod, not per key, so a new key each time doesn't get
+    // round it.
+    let wait = respawn_key(world, owner);
+    let v = world.resource::<Vehicles>();
+    if (replace || !v.owned.contains_key(&owned)) && v.respawn.get(&wait).is_some_and(|t| t.elapsed() < RESPAWN) {
+        return Err("Remote vehicle respawned too soon".into());
+    }
     if replace {
-        remove(world, owner, key);
+        gone(world, owner, key);
     }
     if !world.resource::<Vehicles>().owned.contains_key(&owned) {
         super::command(world, root, owner, spawn)?;
@@ -163,6 +171,25 @@ pub(crate) fn remove(world: &mut World, owner: &str, key: &str) {
         owner,
         Command::VehicleRemove { key: key.into() },
     );
+}
+const RESPAWN: std::time::Duration = std::time::Duration::from_secs(5);
+/// A remote car its owner took away: removed, and its player (in that mod) spawns none for [`RESPAWN`].
+pub(crate) fn gone(world: &mut World, owner: &str, key: &str) {
+    remove(world, owner, key);
+    let wait = respawn_key(world, owner);
+    let mut v = world.resource_mut::<Vehicles>();
+    v.respawn.retain(|_, t| t.elapsed() < RESPAWN);
+    v.respawn.insert(wait, std::time::Instant::now());
+}
+/// Whom the respawn wait holds: "<link id>:<mod>" for owner "@<actor>:<mod>", so a new actor id doesn't shed it.
+fn respawn_key(world: &World, owner: &str) -> String {
+    let Some((actor, module)) = owner.strip_prefix('@').and_then(|o| o.split_once(':')) else {
+        return owner.into();
+    };
+    let actor = actor.parse::<u64>().unwrap_or(0);
+    let session = world.get_resource::<crate::multiplayer::Multiplayer>().and_then(|m| m.session());
+    let proven = session.map_or(actor, |s| crate::online_roster::proven_key(s, actor));
+    format!("{proven}:{module}")
 }
 pub(super) fn advance(v: &mut Vehicles, dt: f32) {
     for (&id, target) in &mut v.remote {
@@ -327,7 +354,7 @@ pub(super) fn skater_proxies(world: &World, v: &mut Vehicles) {
             });
             let proxy = &mut v.simulation.world.bodies[handle];
             proxy.set_translation(Vector::from_array(body.pose.p), true);
-            proxy.set_linvel(Vector::from_array(body.velocity), true);
+            proxy.set_linvel(Vector::from_array(proxy_velocity(body.velocity)), true);
         }
     }
     let removed: Vec<_> = v
@@ -341,6 +368,11 @@ pub(super) fn skater_proxies(world: &World, v: &mut Vehicles) {
             v.simulation.world.remove_body(body);
         }
     }
+}
+/// The velocity a skater's collision sphere in the vehicle world moves at.
+fn proxy_velocity(velocity: [f32; 3]) -> [f32; 3] {
+    // Audit 11-24: the skater physics' limit for remote bodies; a modified build sent 250 m/s to ram our car.
+    Vec3::from_array(velocity).clamp_length_max(crate::physics::network::PROXY_SPEED).to_array()
 }
 
 pub(super) fn occupied(v: &Vehicles, id: u64) -> bool {
@@ -367,4 +399,98 @@ pub(super) fn motion(v: &Vehicles, id: u64) -> Option<interpolation::Motion> {
         m.lean = target.state.lean;
     }
     Some(m)
+}
+
+#[cfg(test)]
+pub(crate) fn car_for_test(occupied: bool) -> Car {
+    Car {
+        definition: "vehicle.json".into(),
+        position: [0.; 3],
+        rotation: [0., 0., 0., 1.],
+        velocity: [0.; 3],
+        angular: [0.; 3],
+        controls: Controls::default(),
+        occupied,
+        rider: None,
+        wheels: vec![],
+        lean: 0.,
+    }
+}
+/// A spawned stock kart under `owner` ("@<peer>:<mod>" for another player's, with its network state; else ours, in its
+/// seat if `occupied`).
+#[cfg(test)]
+pub(super) fn vehicle_for_test(v: &mut Vehicles, owner: &str, key: &str, occupied: bool) -> u64 {
+    let definition = serde_json::from_str(include_str!("../../../../../sdk/examples/mario-kart/vehicle.json")).unwrap();
+    let id = v.simulation.spawn(definition, [0.; 3], 0.).unwrap();
+    v.owned.insert(
+        (owner.into(), key.into()),
+        Instance {
+            id,
+            entity: Entity::PLACEHOLDER,
+            scene: Handle::default(),
+            clips: Default::default(),
+            last_control: 0.,
+            definition_path: "vehicle.json".into(),
+        },
+    );
+    if owner.starts_with('@') {
+        v.simulation.set_occupied(id, occupied);
+        v.remote.insert(id, Target { state: car_for_test(occupied), age: 0. });
+    } else if occupied {
+        v.driver = Some(Driver {
+            owner: owner.into(),
+            key: key.into(),
+            phase: "driving",
+            time: 0.,
+            return_position: [0.; 3],
+            return_heading: 0.,
+        });
+    }
+    id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A remote car removed and sent again at once (records toggled, or under a new key) is refused for a few seconds
+    /// before any of its files are read; another player's first car still spawns at once (it reaches the file read).
+    #[test]
+    fn a_remote_vehicle_sent_again_right_after_removal_is_refused() {
+        let mut world = World::new();
+        world.init_resource::<Vehicles>();
+        vehicle_for_test(&mut world.resource_mut::<Vehicles>(), "@7:kart", "kart", false);
+        gone(&mut world, "@7:kart", "kart");
+        assert!(world.resource::<Vehicles>().owned.is_empty());
+        let missing = std::path::Path::new("no-such-mod-folder");
+        let again = receive(&mut world, missing, "@7:kart", "kart", car_for_test(false));
+        assert_eq!(again.unwrap_err(), "Remote vehicle respawned too soon");
+        let rotated = receive(&mut world, missing, "@7:kart", "other", car_for_test(false));
+        assert_eq!(rotated.unwrap_err(), "Remote vehicle respawned too soon");
+        let first = receive(&mut world, missing, "@8:kart", "kart", car_for_test(false));
+        assert_ne!(first.unwrap_err(), "Remote vehicle respawned too soon");
+    }
+
+    /// A car we dropped because its player was hidden or blocked (not taken away by its owner) comes back at once when
+    /// the player is shown again: it reaches the file read rather than the respawn wait.
+    #[test]
+    fn a_car_dropped_while_its_player_was_hidden_comes_back_at_once() {
+        let mut world = World::new();
+        world.init_resource::<Vehicles>();
+        vehicle_for_test(&mut world.resource_mut::<Vehicles>(), "@7:kart", "kart", false);
+        remove(&mut world, "@7:kart", "kart");
+        assert!(world.resource::<Vehicles>().owned.is_empty());
+        let back = receive(&mut world, std::path::Path::new("no-such-mod-folder"), "@7:kart", "kart", car_for_test(false));
+        assert_ne!(back.unwrap_err(), "Remote vehicle respawned too soon");
+    }
+
+    /// Another player's skater meets our car no faster than the skater physics lets a remote body move (60 m/s), in
+    /// the direction it was going; an honest speed is untouched.
+    #[test]
+    fn a_remote_skaters_collision_sphere_is_held_to_the_proxy_speed() {
+        let fast = proxy_velocity([250., 0., 0.]);
+        assert!((Vec3::from_array(fast).length() - 60.).abs() < 1e-3, "{fast:?}");
+        assert!(fast[0] > 0.);
+        assert_eq!(proxy_velocity([12., -3., 4.]), [12., -3., 4.]);
+    }
 }

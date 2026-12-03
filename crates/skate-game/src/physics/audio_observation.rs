@@ -106,7 +106,7 @@ fn deck_scrape(ground: &BoardGroundState) -> f32 {
 /// Air byte438, ProcessOutput `sub_82DB6EC0` (loc_82DB7620..764C): State+16 in 200..300
 /// (signed) and no wheel contact (Collision+0, already written by `82C02A80` earlier in the same
 /// ProcessOutput).
-fn in_known_air(state: u32, wheel_count: u32) -> bool {
+pub(crate) fn in_known_air(state: u32, wheel_count: u32) -> bool {
     (200..300).contains(&(state as i32)) && wheel_count == 0
 }
 

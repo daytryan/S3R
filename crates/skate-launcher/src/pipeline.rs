@@ -195,7 +195,23 @@ pub fn taskbar_message(event: &Value) -> Option<Value> {
     })
 }
 fn taskbar(app: &Arc<App>, event: &Value) {
-    if let Some(m) = taskbar_message(event) { let _ = app.proxy.lock().unwrap().send_event(m); }
+    for m in [taskbar_message(event), notify_message(event)].into_iter().flatten() { let _ = app.proxy.lock().unwrap().send_event(m); }
+}
+
+/// The first line of `message` (an error's later lines are a traceback), then what to do about it.
+pub fn lead(message: &str, then: &str) -> String {
+    let first = message.lines().next().unwrap_or("").trim();
+    if first.is_empty() { then.to_owned() } else { format!("{first} {then}") }
+}
+
+/// User 11-12: what Windows is told when a build ends (main.rs shows it unless the launcher is the window in front).
+pub fn notify_message(event: &Value) -> Option<Value> {
+    let (title, text) = match event["type"].as_str()? {
+        "done" => ("Game built", "S3R is ready to play.".to_owned()),
+        "error" => ("Build stopped", lead(event["message"].as_str().unwrap_or(""), "Open the launcher to carry on.")),
+        _ => return None,
+    };
+    Some(json!({"notify": {"title": title, "text": text}}))
 }
 
 /// The page's form of a build error: `log` says whether there are logs to open (#12); the pipeline's log path stays
@@ -718,6 +734,18 @@ mod tests {
         assert_eq!(flags, NO_WINDOW, "Build in the background off: normal priority");
         let (env, flags) = run_setup(game, false, true, true);
         assert_eq!((env.len(), flags), (2, NO_WINDOW), "a check is never slowed or capped");
+    }
+
+    /// User 11-12: Windows says so when a build ends: built, or stopped, with the reason's first line only.
+    #[test]
+    fn a_build_that_ends_tells_windows() {
+        assert_eq!(notify_message(&json!({"type": "done"})),
+                   Some(json!({"notify": {"title": "Game built", "text": "S3R is ready to play."}})));
+        let stopped = notify_message(&json!({"type": "error", "message": "The Skate 2 disc could not be read.\nTraceback (most recent call last):\n  File x"})).unwrap();
+        assert_eq!(stopped["notify"]["title"], "Build stopped");
+        assert_eq!(stopped["notify"]["text"], "The Skate 2 disc could not be read. Open the launcher to carry on.");
+        assert_eq!(notify_message(&json!({"type": "error"})).unwrap()["notify"]["text"], "Open the launcher to carry on.");
+        assert_eq!(notify_message(&json!({"type": "progress", "percent": 50})), None);
     }
 
     #[test]

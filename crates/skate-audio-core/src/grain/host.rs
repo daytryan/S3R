@@ -50,7 +50,8 @@ pub struct GrainSource {
     pub data: u32,
     /// `data + H`, the EAAC stream: the play command's sample key.
     pub stream: u32,
-    pub samples: Arc<[i16]>,
+    /// The decoded stream (a bank's may be read from the PCM cache file, catalog::decode_title_bank).
+    pub pcm: PcmSource,
     pub channels: u8,
     pub rate: u32,
     /// Cross-check each start against the retail seek table (`detail`). Off for grain files the
@@ -111,7 +112,7 @@ impl GrainRuntime {
                 name: name.to_owned(),
                 data,
                 stream,
-                samples: pcm.source.samples().clone(),
+                pcm: pcm.source.clone(),
                 channels: pcm.source.channels(),
                 rate: pcm.sample_rate,
                 verify_seek: false,
@@ -206,16 +207,12 @@ impl GrainRuntime {
                     result = Some(landed);
                 }
             }
-            let channels = usize::from(source.channels);
-            let total = source.samples.len() / channels;
+            let total = source.pcm.frames();
             let start = frame as usize;
             if start >= total {
                 return Err(Error::new(detail, "grain start is past the decoded stream"));
             }
-            let tail = PcmSource::new(
-                Arc::from(&source.samples[start * channels..]),
-                source.channels,
-            )?;
+            let tail = source.pcm.tail(start)?;
             let remaining = (total - start) as u32;
             streams.attach(decoder, tail);
             g.set_u32(slot + play::SLOT_QUEUED, remaining)?;
@@ -345,11 +342,11 @@ impl Grains<'_> {
         }
         self.g.set_span(data, bytes)?;
         let stream = data + grain;
-        let source = PcmSource::new(samples.clone(), channels)?;
+        let source = PcmSource::new(samples, channels)?;
         self.sources.insert(
             stream,
             CachedPcm {
-                source,
+                source: source.clone(),
                 sample_rate: rate,
             },
         );
@@ -359,7 +356,7 @@ impl Grains<'_> {
                 name: name.to_owned(),
                 data,
                 stream,
-                samples,
+                pcm: source,
                 channels,
                 rate,
                 verify_seek: true,
@@ -385,11 +382,11 @@ impl Grains<'_> {
             return Ok(key);
         }
         let data = self.place(bytes)?;
-        let source = PcmSource::new(samples.clone(), channels)?;
+        let source = PcmSource::new(samples, channels)?;
         self.sources.insert(
             data,
             CachedPcm {
-                source,
+                source: source.clone(),
                 sample_rate: rate,
             },
         );
@@ -399,7 +396,7 @@ impl Grains<'_> {
                 name: name.to_owned(),
                 data,
                 stream: data,
-                samples,
+                pcm: source,
                 channels,
                 rate,
                 verify_seek: true,

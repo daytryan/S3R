@@ -838,6 +838,8 @@ struct Play {
     ending: Option<f64>,
     /// G7: the row's VisualIndicators as skate3_indicators::show items (none without the install's looks).
     markers: Vec<(String, skate3_modes::Matrix)>,
+    /// The session host's slot when this console began the match (`Match::host_slot` then).
+    began: Option<usize>,
 }
 
 /// G7: Own the Spot's looks (tools/skate3_online.py look_file).
@@ -991,6 +993,20 @@ fn pump(play: &mut Play, points: &ObjectiveDef, now: f64) {
 
 fn step(world: &mut World, game: &mut OtsGame, data: &ModeData) {
     let now = f64::from(crate::match_core::match_now(world));
+    // Taken every frame: left set with no game here, it ended the next one at once.
+    let end_asked = world.get_resource_mut::<EndSession>().is_some_and(|mut e| std::mem::take(&mut e.0));
+    // Audit 11-24: a host watching the match (not in it) has no slot, so no End of its own reaches the players' graphs:
+    // it ends the match with the session game's results, as the referee ends a run that is over.
+    if end_asked && game.play.is_none() {
+        let host = world.get_resource::<crate::multiplayer::Multiplayer>().is_some_and(|n| n.mod_identity().2);
+        let mode = world.get_resource::<crate::online_roster::OnlineRoster>().and_then(|r| r.state.game.as_ref().map(|g| g.mode.clone()));
+        if observer_can_end(world.resource::<Match>(), host, mode.as_deref())
+            && let Some(mut roster) = world.get_resource_mut::<crate::online_roster::OnlineRoster>()
+            && let Some(g) = roster.state.game.as_mut()
+        {
+            g.results = true;
+        }
+    }
     let Some(points) = game.points.clone() else { return };
     let (mode, phase, id, owned) = {
         let m = world.resource::<Match>();
@@ -1071,10 +1087,10 @@ fn step(world: &mut World, game: &mut OtsGame, data: &ModeData) {
     // SimulPlay: this console's scores out, the others' in; the host's end (net message 48: to the others, and here).
     if play.online {
         let mut out: Vec<Relay> = std::mem::take(&mut play.g.sp.sent);
-        let end = std::mem::take(&mut world.resource_mut::<EndSession>().0);
         let mut ended = false;
-        // Only the session's host has the pause item (core_menu: host_can_end), also a host promoted mid-session.
-        if end && play.ending.is_none() && !play.rt.left {
+        // Only the session's host has the pause item (core_menu: host_can_end), also a host promoted mid-session; with
+        // no host in the match, the lowest slot still playing.
+        if end_asked && play.ending.is_none() && !play.rt.left {
             out.push(Relay::End);
             ended = true;
         }
@@ -1082,9 +1098,9 @@ fn step(world: &mut World, game: &mut OtsGame, data: &ModeData) {
             let mut m = world.resource_mut::<Match>();
             m.outbox.extend(out.iter().map(|r| serde_json::to_string(r).expect("plain data")));
         }
-        let host_slot = world.resource::<Match>().host_slot;
         let received: Vec<(usize, Relay)> =
             world.resource_mut::<Match>().inbox.drain(..).filter_map(|(from, r)| Some((from, serde_json::from_str(&r).ok()?))).collect();
+        let (m, began) = (world.resource::<Match>(), play.began);
         for (from, r) in received {
             match r {
                 Relay::Score { score, level, pre, post, setup } if from != me => {
@@ -1092,7 +1108,7 @@ fn step(world: &mut World, game: &mut OtsGame, data: &ModeData) {
                     dispatch(play, &points, Msg::SimulScore { player: from, score, pre, post, setup }, now);
                 }
                 // Only the host ends the session (its pause item); a guest's End is a griefer's.
-                Relay::End if Some(from) == host_slot => ended = true,
+                Relay::End if takes_end(m, began, from) => ended = true,
                 _ => {}
             }
         }
@@ -1220,7 +1236,8 @@ fn begin(world: &mut World, data: &ModeData, id: &str, row: Row, high: i64, now:
     // G7: an export from before G7 has no looks: nothing is drawn.
     let markers =
         if data.root.join("indicators.json").is_file() { crate::skate3_indicators::looks(&row.visual_indicators) } else { Vec::new() };
-    Play { id: id.to_owned(), row, g, rt, group: None, owned_def, names, me, online, hud: HudDriver::default(), placed: 0, playing: None, ending: None, markers }
+    let began = m.host_slot;
+    Play { id: id.to_owned(), row, g, rt, group: None, owned_def, names, me, online, hud: HudDriver::default(), placed: 0, playing: None, ending: None, markers, began }
 }
 
 fn end(world: &mut World, game: &mut OtsGame) {
@@ -1243,8 +1260,27 @@ fn end(world: &mut World, game: &mut OtsGame) {
 }
 
 /// The host's pause item: in an Own the Spot SimulPlay session (core_menu's crossbar).
+/// Not retail (audit 11-24): with no host in the match (it watches, or is gone) the lowest slot still playing has it.
 pub(crate) fn host_can_end(m: &Match, host: bool) -> bool {
-    host && m.token != 0 && m.running(Mode::OwnTheSpot)
+    m.token != 0 && m.running(Mode::OwnTheSpot) && (host || m.host_slot.is_none() && lowest_playing(m) == Some(m.slot))
+}
+
+/// The lowest slot still in the match (a slot that left keeps a blank name).
+fn lowest_playing(m: &Match) -> Option<usize> {
+    m.players.iter().position(|n| !n.is_empty())
+}
+
+/// The pause item for a host watching the session's match (not in it): `session_mode` is the session game's mode.
+pub(crate) fn observer_can_end(m: &Match, host: bool, session_mode: Option<&str>) -> bool {
+    let ots = session_mode.and_then(|s| Mode::parse(s.split(':').next()?)) == Some(Mode::OwnTheSpot);
+    host && m.observer && m.token != 0 && ots
+}
+
+/// Whose End ends the session here: the host's (its pause item), with no host in the match the lowest slot still
+/// playing's (host_can_end), or (audit 11-24) the slot that was host when the match began here (`began`): a host that
+/// quits at once reaches some consoles only as a sent-on copy, after the host changed.
+fn takes_end(m: &Match, began: Option<usize>, from: usize) -> bool {
+    Some(from) == m.host_slot.or_else(|| lowest_playing(m)) || Some(from) == began
 }
 
 #[cfg(test)]
@@ -1624,5 +1660,34 @@ end
             let text = serde_json::to_string(&r).unwrap();
             assert_eq!(serde_json::from_str::<Relay>(&text).unwrap(), r, "{text}");
         }
+    }
+
+    /// Audit 11-24: with no host in the match (it watches, or is gone) the lowest slot still playing has End Own the Spot
+    /// Session and its End counts; with a host playing only the host's does, or the End of the slot that was host when
+    /// the match began (a host that quit at once reaches some consoles only as a sent-on copy, after the host changed).
+    /// A host watching the match has the item while the session's match is Own the Spot.
+    #[test]
+    fn the_session_can_be_ended_with_no_host_in_the_match() {
+        let m = |slot, host_slot, players: &[&str]| Match {
+            mode: Some(Mode::OwnTheSpot),
+            phase: Phase::Running { started: 0., ends: None },
+            token: 7,
+            slot,
+            host_slot,
+            players: players.iter().map(|p| p.to_string()).collect(),
+            ..default()
+        };
+        let no_host = m(1, None, &["", "b", "c"]);
+        assert!(host_can_end(&no_host, false), "slot 1, the lowest still playing, has the item");
+        assert!(!host_can_end(&m(2, None, &["", "b", "c"]), false), "slot 2 has not");
+        assert!(!host_can_end(&m(1, Some(2), &["a", "b", "c"]), false), "nor a guest with the host playing");
+        assert!(takes_end(&no_host, None, 1) && !takes_end(&no_host, None, 2), "the lowest slot's End counts, no other");
+        let hosted = m(1, Some(2), &["a", "b", "c"]);
+        assert!(takes_end(&hosted, Some(2), 2) && !takes_end(&hosted, Some(2), 0), "the host's End, not a guest's");
+        assert!(takes_end(&hosted, Some(0), 0), "the slot that was host when the match began");
+        let watching = Match { token: 7, observer: true, ..default() };
+        assert!(observer_can_end(&watching, true, Some("own_the_spot")), "the host watching Own the Spot");
+        assert!(!observer_can_end(&watching, false, Some("own_the_spot")), "not a guest watching");
+        assert!(!observer_can_end(&watching, true, Some("one_up")), "not another mode");
     }
 }

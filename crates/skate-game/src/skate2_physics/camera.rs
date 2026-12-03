@@ -42,6 +42,12 @@ pub(crate) fn frame(c: &Camera, previous: &CameraFrame) -> CameraFrame {
     }
 }
 
+/// The game's Field of View setting (`menu_offset`, radians) as the view adds it: none while the port's camera has the
+/// view (Skate 2 physics drives and no rider is watched, as `step` decides), owner 11-05: Skate 2's own field of view.
+pub(crate) fn fov_offset(menu_offset: f32, skate2: Option<&super::Skate2Physics>, watching: bool) -> f32 {
+    if skate2.is_some_and(super::Skate2Physics::drives_local) && !watching { 0.0 } else { menu_offset }
+}
+
 /// What `frame` follows when the engine's camera has no frame yet: `CameraFrame::new`'s values (it is private to
 /// `skate-core`), except a 60-degree field of view (`new` has 0) in case the port's first matrix has no y scale.
 pub(crate) fn neutral() -> CameraFrame {
@@ -97,6 +103,24 @@ mod tests {
             opacity: 0.5,
             blur: 0.25,
         }
+    }
+
+    /// Owner 11-05: with Skate 2 physics driving the camera, its own field of view, not the game's FOV slider.
+    #[test]
+    fn skate_2_camera_ignores_the_fov_setting() {
+        use crate::skate2_physics::Skate2Physics;
+        use crate::skate2_physics::sim::{HostState, Link, Refused};
+        let mut s2 = Skate2Physics::with(
+            Box::new(|_: &std::path::Path, _: &skate2_physics_protocol::Boot| Err(Refused::Busy)),
+            Box::new(std::time::Instant::now),
+        );
+        assert_eq!(fov_offset(0.2, None, false), 0.2, "no switch: the slider");
+        assert_eq!(fov_offset(0.2, Some(&s2), false), 0.2, "Skate 3 physics: the slider");
+        let (to_host, _) = std::sync::mpsc::channel();
+        let (_, from_host) = std::sync::mpsc::channel();
+        s2.state = HostState::Driving(Link::from_channels(to_host, from_host));
+        assert_eq!(fov_offset(0.2, Some(&s2), false), 0.0, "Skate 2's camera: its own field of view");
+        assert_eq!(fov_offset(0.2, Some(&s2), true), 0.2, "watching a rider: the engine's camera");
     }
 
     #[test]

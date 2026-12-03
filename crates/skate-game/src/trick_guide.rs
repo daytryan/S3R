@@ -291,12 +291,7 @@ impl TrickGuide {
         let index = *self.path.last().unwrap_or(&0);
         // 0x825AE968: [count of used slots, then each of the 4 slots' gesture art, button, connector].
         let mut gestures = vec![json!(current.guide.iter().filter(|s| s[0] != 0 || s[1] != 0).count())];
-        for [gesture, button, connector] in current.guide {
-            let gesture = if matches!(gesture, 58 | 59) { 0 } else { gesture };
-            gestures.push(json!(crate::hud_meters::GESTURES.get(gesture as usize).copied().unwrap_or("")));
-            gestures.push(json!(BUTTONS.get(button as usize).copied().unwrap_or("")));
-            gestures.push(json!(CONNECTORS.get(connector as usize).copied().unwrap_or("")));
-        }
+        gestures.extend(current.guide.into_iter().flat_map(slot_names));
         vec![
             ("Game.GetMenuItems".into(), json!(self.rows().iter().map(|e| e.name.clone()).collect::<Vec<_>>())),
             // 0x825AE8A8: [level, has submenu, description].
@@ -307,9 +302,72 @@ impl TrickGuide {
     }
 }
 
+/// A tTrickGuideInputSlot's gesture art (0x830273C8, 58 and 59 name none), button (0x82619FC0) and connector names.
+fn slot_names([gesture, button, connector]: [u32; 3]) -> [serde_json::Value; 3] {
+    let gesture = if matches!(gesture, 58 | 59) { 0 } else { gesture };
+    [
+        serde_json::json!(crate::hud_meters::GESTURES.get(gesture as usize).copied().unwrap_or("")),
+        serde_json::json!(BUTTONS.get(button as usize).copied().unwrap_or("")),
+        serde_json::json!(CONNECTORS.get(connector as usize).copied().unwrap_or("")),
+    ]
+}
+
+/// HUDComponents.GetTutorialGesturesButtons (0x82661238), the TutorialInstructionHUD's gesture row: the instruction's
+/// gesture name (element +0x8c, set by 0x82d29b60) keys a scorable record (class 6918469984A8C596) or, failing that, one
+/// of class C294E3D46E9A4CAC (0x82b69b08); its trick guide slots (03ACC9F200807B87) up to the first with neither gesture
+/// nor button give [count, then each slot's gesture art, button and connector]. No record: [0].
+pub(crate) fn tutorial_gestures(data: &Collections, gesture: &str) -> serde_json::Value {
+    const INSTRUCTION: &str = "Hash_C294E3D46E9A4CAC";
+    let key = numeric_id(gesture);
+    let has = |class: &str| data.entries().iter().any(|c| numeric_id(&c.class_name) == numeric_id(class) && numeric_id(&c.key) == key);
+    let Some(class) = [SCORABLE, INSTRUCTION].into_iter().find(|c| has(c)) else { return serde_json::json!([0]) };
+    let used: Vec<[u32; 3]> = guide(data, class, gesture).into_iter().take_while(|s| s[0] != 0 || s[1] != 0).collect();
+    let mut row = vec![serde_json::json!(used.len())];
+    row.extend(used.into_iter().flat_map(slot_names));
+    serde_json::Value::Array(row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn vault(records: serde_json::Value) -> Collections {
+        serde_json::from_value(serde_json::json!({"version": 1, "collections": records})).unwrap()
+    }
+    fn record(class: &str, key: &str, slots: &[&str]) -> serde_json::Value {
+        serde_json::json!({"class": class, "key": key, "parent": "", "source": "", "sha256": "", "fields": {
+            GUIDE: {"type": "Sk8::tTrickGuideInputSlot", "data": "00000000",
+                    "array": {"capacity": slots.len(), "element_size": 12, "alignment": 4, "items": slots}}}})
+    }
+
+    /// B3c (review 11-07 C3; 0x82661238): a callout's gesture name keys a scorable record, else one of class
+    /// C294E3D46E9A4CAC, and the row is its trick guide slots up to the first with neither gesture nor button: [count,
+    /// then each slot's gesture art (0x830273C8, 58 / 59 none), button (0x82619FC0) and connector (Plus / Arrow / Or)];
+    /// a name with no record answers [0].
+    #[test]
+    fn a_tutorial_gesture_answers_its_trick_guide_slots() {
+        let data = vault(serde_json::json!([
+            record(SCORABLE, &format!("Hash_{:016X}", skate_data::attrib_hash::hash("bs_5_o")), &["000000010000000000000000", "000000000000000000000000"]),
+            record("Hash_C294E3D46E9A4CAC", "tutorial_sessionset", &["000000000000000900000001", "000000000000001300000000"]),
+            record(SCORABLE, "gap", &["0000003A0000000300000000"]),
+        ]));
+        assert_eq!(tutorial_gestures(&data, "bs_5_o"), serde_json::json!([1, "grind_5_0_Grind", "", ""]));
+        assert_eq!(tutorial_gestures(&data, "tutorial_sessionset"), serde_json::json!([2, "", "L_Bumper", "Plus", "", "DPad_Down", ""]));
+        assert_eq!(tutorial_gestures(&data, "gap"), serde_json::json!([1, "", "A", ""]), "gesture 58 draws none");
+        assert_eq!(tutorial_gestures(&data, "no_such_trick"), serde_json::json!([0]));
+    }
+
+    /// The stock vault (SKATE3_ASSET_ROOT): the lessons' callouts draw their tricks' guide rows.
+    #[test]
+    #[ignore = "requires the installed stock vault (SKATE3_ASSET_ROOT)"]
+    fn the_lessons_callout_gestures_come_from_the_stock_vault() {
+        let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("set SKATE3_ASSET_ROOT"));
+        let data = Collections::load(&root).unwrap();
+        assert_eq!(tutorial_gestures(&data, "ollie"), serde_json::json!([1, "ollie", "", ""]));
+        assert_eq!(tutorial_gestures(&data, "bs_5_o"), serde_json::json!([1, "grind_5_0_Grind", "", ""]));
+        assert_eq!(tutorial_gestures(&data, "tutorial_sessionset"), serde_json::json!([2, "", "L_Bumper", "Plus", "", "DPad_Down", ""]));
+        assert_eq!(tutorial_gestures(&data, "tutorial_sessionuse"), serde_json::json!([2, "", "L_Bumper", "Plus", "", "DPad_Up", ""]));
+    }
 
     /// Bug 10-17 #30/#39: every button the guide names has art on both pads (a direction variant, `Stick_Left_L`,
     /// takes its pad's, as apt_scene::glyph resolves it), the stick clicks included.

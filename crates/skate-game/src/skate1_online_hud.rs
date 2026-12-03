@@ -1157,7 +1157,7 @@ impl Hud {
         // onlinehud: GetPlayersData(row 1-based, by rank): [position, name, split, -, player, voip, disconnected].
         for (row, &i) in order.iter().enumerate() {
             let name = run.names.get(i).cloned().unwrap_or_default();
-            let gone = name.is_empty() && i != me;
+            let gone = row_gone(run, i);
             common.push((format!("Mission.GetPlayersData({})", row + 1), json!([row + 1, name, split(i), "", i, crate::voice::voip_named(&name), gone])));
         }
         if let Some(board) = &self.board {
@@ -1237,6 +1237,11 @@ impl Hud {
         }
         out
     }
+}
+
+/// GetPlayersData's disconnected flag for player `i`: one who left the match. Audit 11-24: a leave never blanks its name.
+fn row_gone(run: &Run, i: usize) -> bool {
+    run.has_left(i)
 }
 
 /// S.K.A.T.E. letters as the provider writes them: none FLAWLESS, else "S.", "S.K.", ...
@@ -1621,6 +1626,22 @@ mod tests {
             hud.call(&mut screens, &mut run, &call).unwrap();
         }
         assert_eq!(hud.log, ["The Walrus started!", "The Walrus completed!", "Bob won!"]);
+    }
+
+    /// Audit 11-24: a player who leaves mid-match keeps its name in the rows (Run::names) and shows disconnected there;
+    /// the flag read the name, which a leave never blanks (Run::frame records it apart).
+    #[test]
+    #[ignore = "requires the installed Skate 1 online data (SKATE3_ASSET_ROOT)"]
+    fn a_player_who_leaves_mid_match_shows_disconnected_in_the_rows() {
+        let data = crate::skate1_online::tests::data();
+        let names: Vec<String> = ["Ann", "Bo", "Cy"].map(String::from).into();
+        let mut run = Run::new(&data, &data.rows["ol_deathrace_oldtown_spillway"], names.clone(), 0, 7).unwrap();
+        run.start(&data).unwrap();
+        let mut players = names;
+        players[1].clear();
+        run.frame(&data, 1. / 60., Vec::new(), Vec::new(), &players).unwrap();
+        assert_eq!(run.names[1], "Bo", "the row keeps the leaver's name");
+        assert_eq!([0, 1, 2].map(|i| row_gone(&run, i)), [false, true, false]);
     }
 
     #[test]

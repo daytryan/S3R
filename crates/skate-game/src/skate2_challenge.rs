@@ -2025,7 +2025,7 @@ impl Tutorial {
                 // round2 T5: a full skater where the lesson has its recordings (retail: a cSkater with an AIController).
                 let key = self.lesson.as_ref().filter(|l| data.ai_segments.contains_key::<str>(&l.name)).and_then(|l| rider_key(&data, &l.name, id));
                 if let (Some(key), Some(at), Some(mut riders)) = (&key, data.spawn_point(&locator, id), world.get_resource_mut::<Riders>()) {
-                    riders.spawn(key, at);
+                    riders.spawn(key, at, crate::physics::riders::AiGame::Skate2);
                 }
                 self.ai.insert(id, Ai { locator, key, ..default() });
                 self.pending.push_back(Delivery::Lesson("skatercreated", json!({"PlayerID": id})));

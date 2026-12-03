@@ -188,7 +188,7 @@ fn horizontal(v: Vec4) -> Vec4 {
 /// `sub_82453298`: the vector acos (argument and result in `v1`), straight-line polynomial with a
 /// `vrsqrtefp`-refined `sqrt(1 − |x|)`.
 #[target_feature(enable = "sse4.1")]
-unsafe fn acos(v1: __m128) -> __m128 {
+pub(crate) unsafe fn acos(v1: __m128) -> __m128 {
     unsafe {
         let v60 = vmx::vmulfp(v1, v1);
         let v61 = words([ACOS_ONE_PLUS; 4]);

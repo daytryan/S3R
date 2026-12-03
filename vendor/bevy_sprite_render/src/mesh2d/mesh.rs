@@ -128,12 +128,18 @@ pub fn check_views_need_specialization(
         &Msaa,
         Option<&Tonemapping>,
         Option<&DebandDither>,
+        // Skate 3 patch (vendor/README.md, APT-GAMMA).
+        Option<&bevy_render::view::GammaBlend>,
     )>,
     ticks: SystemChangeTick,
 ) {
-    for (view_entity, view, msaa, tonemapping, dither) in &views {
+    for (view_entity, view, msaa, tonemapping, dither, gamma) in &views {
         let mut view_key = Mesh2dPipelineKey::from_msaa_samples(msaa.samples())
             | Mesh2dPipelineKey::from_hdr(view.hdr);
+        // Skate 3 patch (vendor/README.md, APT-GAMMA).
+        if gamma == Some(&bevy_render::view::GammaBlend::Main) {
+            view_key |= Mesh2dPipelineKey::GAMMA;
+        }
 
         if !view.hdr {
             if let Some(tonemapping) = tonemapping {
@@ -429,6 +435,9 @@ bitflags::bitflags! {
         const DEBAND_DITHER                     = 1 << 2;
         const BLEND_ALPHA                       = 1 << 3;
         const MAY_DISCARD                       = 1 << 4;
+        // Skate 3 patch (vendor/README.md, APT-GAMMA): a GammaBlend::Main view's
+        // (the non-sRGB target, GAMMA_BLEND).
+        const GAMMA                            = 1 << 5;
         const MSAA_RESERVED_BITS                = Self::MSAA_MASK_BITS << Self::MSAA_SHIFT_BITS;
         const PRIMITIVE_TOPOLOGY_RESERVED_BITS  = Self::PRIMITIVE_TOPOLOGY_MASK_BITS << Self::PRIMITIVE_TOPOLOGY_SHIFT_BITS;
         const TONEMAP_METHOD_RESERVED_BITS      = Self::TONEMAP_METHOD_MASK_BITS << Self::TONEMAP_METHOD_SHIFT_BITS;
@@ -579,10 +588,17 @@ impl SpecializedMeshPipeline for Mesh2dPipeline {
 
         let vertex_buffer_layout = layout.0.get_layout(&vertex_attributes)?;
 
-        let format = match key.contains(Mesh2dPipelineKey::HDR) {
+        let mut format = match key.contains(Mesh2dPipelineKey::HDR) {
             true => ViewTarget::TEXTURE_FORMAT_HDR,
             false => TextureFormat::bevy_default(),
         };
+        // Skate 3 patch (vendor/README.md, APT-GAMMA): a GammaBlend::Main view's main texture
+        // is the non-sRGB format; a material whose colour is linear writes it sRGB-encoded
+        // (GAMMA_BLEND), so the pass blends in gamma.
+        if key.contains(Mesh2dPipelineKey::GAMMA) {
+            format = format.remove_srgb_suffix();
+            shader_defs.push("GAMMA_BLEND".into());
+        }
 
         let (depth_write_enabled, label, blend);
         if key.contains(Mesh2dPipelineKey::BLEND_ALPHA) {

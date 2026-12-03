@@ -1346,6 +1346,7 @@ impl Play {
                 _ => self.inbox.push((from, r)),
             }
         }
+        crate::match_core::bound(&mut self.inbox, "Contest events");
         for (from, r) in std::mem::take(&mut self.inbox) {
             let here = self.g.round;
             if r.round > here || (r.round == here && matches!(self.rt.state, St::SetupRound | St::Countdown)) {
@@ -1524,7 +1525,7 @@ fn team_results(data: &ModeData, g: &Contest, names: &[String], title: &str, onl
         },
         status: skate3_modes::team_int(data, if round { g.teams[k].total_score } else { 0 }),
         members: (g.team_standings[k].iter().enumerate())
-            .map(|(i, s)| [skate3_modes::team_int(data, i as i64 + 1), format!("#{}", names.get(s.c).map_or("", String::as_str)), cell(s.score), String::new()])
+            .map(|(i, s)| [skate3_modes::team_int(data, i as i64 + 1), crate::apt_text::literal(names.get(s.c).map_or("", String::as_str)), cell(s.score), String::new()])
             .collect(),
     };
     let team = g.comps.get(g.me).map_or(0, |c| c.team.saturating_sub(1)).min(1);
@@ -1696,6 +1697,7 @@ fn step(world: &mut World, game: &mut ContestGame, data: &ModeData) {
         m.score = play.g.comps.get(play.me).map_or(0, |c| c.total_score);
         m.finished = play.rt.left;
         (m.pause_disabled, m.trick_display_hidden) = (play.rt.pause_disabled, play.rt.hud.trick_hidden);
+        m.minimap = play.rt.hud.minimap;
         // The round sync points: ours out, passed once every console has reached them.
         m.round = play.rt.syncs;
         play.rt.release(&m.rounds);
@@ -2559,6 +2561,29 @@ end
         assert_eq!(world.resource::<crate::online_scoring::ScoringRules>().contest_round, 2);
         set_contest_round(&mut world, 0);
         assert_eq!(world.resource::<crate::online_scoring::ScoringRules>().contest_round, 0);
+    }
+
+    /// Review 11-08 N1 (online regression): a float round's score text is the number alone, as before B3c, in team
+    /// results, the board and the score column (all through [`distance`]): online the modes' formatter leaves
+    /// `{0:distance.1}` bare, metric or imperial, even where unit strings exist.
+    #[test]
+    fn a_float_rounds_score_text_is_the_bare_number_as_before() {
+        let strings = [("ID_COMMON_DISTANCE", "{0:distance.1}"), ("ID_COMMON_METRIC_DISTANCE", "m"), ("ID_COMMON_METRIC_NEW_FEET", "ft")];
+        let strings = strings.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let data = ModeData { root: std::path::PathBuf::new(), rows: std::collections::BTreeMap::new(), strings, intros: std::collections::HashMap::new() };
+        assert_eq!(distance(&data, 12.34), "12.3");
+        assert_eq!(distance(&data, -1.), "0.0", "at least 0");
+    }
+
+    /// Review 11-08 N1: the installed contest data (SKATE3_ASSET_ROOT/private/skate3-online/contest, whose strings.json
+    /// has ID_COMMON_DISTANCE "{0:distance.1}" and no unit strings) gives the old output, "12.3".
+    #[test]
+    #[ignore = "requires the installed Skate 3 contest data (SKATE3_ASSET_ROOT)"]
+    fn the_installed_contests_float_score_reads_as_before() {
+        let root = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("set SKATE3_ASSET_ROOT"));
+        let data = ModeData::load(&root.join("private/skate3-online/contest")).unwrap();
+        assert_eq!(data.text("ID_COMMON_DISTANCE"), "{0:distance.1}");
+        assert_eq!(distance(&data, 12.34), "12.3");
     }
 
     /// The tool's output (S3_CONTEST_DIR): the online rows load with their rounds, start slots, volumes and cameras.

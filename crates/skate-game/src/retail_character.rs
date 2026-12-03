@@ -227,6 +227,22 @@ struct OriginalCharacterMaterial {
     material: Handle<StandardMaterial>,
     layers: Option<RenderLayers>,
 }
+
+/// The casts' own rows, by the key their roots carry (skate2_cast::native_key): the Skate 2 tutorial's
+/// (skate2port/old_tutorial_cast.py) under `skate2-tutorial/<model>`, the Skate 3 career's (its export's
+/// cast/lighting.json, tools/skate3_career_cast.py cast_lighting) under `skate3-career/<model>`.
+fn cast_tables(asset_root: &std::path::Path) -> HashMap<String, HashMap<String, MaterialData>> {
+    let read = |path: std::path::PathBuf| -> HashMap<String, HashMap<String, MaterialData>> {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    };
+    [("skate2-tutorial", "private/skate2-tutorial"), ("skate3-career", "private/skate3-career")]
+        .into_iter()
+        .flat_map(|(key, folder)| {
+            read(asset_root.join(folder).join("cast/lighting.json")).into_iter().map(move |(model, rows)| (format!("{key}/{model}"), rows))
+        })
+        .collect()
+}
+
 fn load(
     mut commands: Commands,
     config: Res<crate::config::Config>,
@@ -285,13 +301,7 @@ fn load(
     .ok()
     .and_then(|b| serde_json::from_slice(&b).ok())
     .unwrap_or_default();
-    // The Skate 2 tutorial's cast: Skate 2's own models, so their own rows (skate2port/old_tutorial_cast.py).
-    let cast: HashMap<String, HashMap<String, MaterialData>> =
-        std::fs::read(config.asset_root.join("private/skate2-tutorial/cast/lighting.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-    data.native.extend(cast.into_iter().map(|(model, rows)| (format!("skate2-tutorial/{model}"), rows)));
+    data.native.extend(cast_tables(&config.asset_root));
     let name = map_path.file_stem().unwrap_or_default().to_string_lossy();
     let overlay = config
         .asset_root
@@ -448,11 +458,13 @@ fn bind(
             With<crate::multiplayer::appearance::PuppetCharacter>,
             // A native model standing on its own: the Skate 2 tutorial's cast (skate2_cast::place, user 10-29 bug 1).
             With<crate::custom_models::NativeModelRoot>,
+            With<crate::traffic::LitLikeSkater>,
         )>,
     >,
     parts: Query<(), With<crate::customiser_parts::PartRoot>>,
     native: Query<&crate::custom_models::NativeModelRoot>,
     imports: Query<(), With<crate::custom_models::CustomModelRoot>>,
+    cars: Query<(), With<crate::traffic::LitLikeSkater>>,
     (changed, moved, children, mut pending): (
         Query<
             Entity,
@@ -468,6 +480,8 @@ fn bind(
                 Added<crate::world::PlayerRoot>,
                 Added<crate::multiplayer::appearance::RemoteCharacter>,
                 Added<crate::multiplayer::appearance::PuppetCharacter>,
+                // Inserted once the car is painted (traffic::show), after its scene spawned.
+                Added<crate::traffic::LitLikeSkater>,
             )>,
         >,
         Query<&Children>,
@@ -518,7 +532,17 @@ fn bind(
         } else {
             Some(&lighting.data.materials)
         };
-        let Some(data) = table.and_then(|m| m.get(&name.0)) else {
+        // Skate 1's vehicle shaders (render.big vehiclematerial / vehiclelightmaterial) light a car with the character
+        // rig (character_defines.h: irradiance, key, fill and rim lights; user 11-04 "dark and improperly lit").
+        // INFERRED: the clothes' rows, as Skate 1's own constants are not recovered.
+        let car = parents.iter_ancestors(entity).any(|e| cars.contains(e));
+        let data = if car {
+            let cloth = lighting.data.materials.iter().filter(|(_, m)| m.shader == "character.cloth").min_by_key(|(k, _)| *k);
+            cloth.filter(|_| crate::traffic::SKATE1_CAR_MATERIALS.contains(&name.0.as_str())).map(|(_, m)| m)
+        } else {
+            table.and_then(|m| m.get(&name.0))
+        };
+        let Some(data) = data else {
             continue;
         };
         if data.params.len() != 9 {
@@ -559,17 +583,18 @@ fn bind(
         });
         // Audit 10-24: try_, as a remote skater's mesh can be despawned this frame (it left, or a newer look replaced it:
         // multiplayer::render::spawn, not ordered against this); a plain insert there panics the game.
-        commands
-            .entity(entity)
-            .remove::<MeshMaterial3d<StandardMaterial>>()
-            .try_insert((
-                OriginalCharacterMaterial {
-                    material: handle.0.clone(),
-                    layers: layers.cloned(),
-                },
-                MeshMaterial3d(material),
-                RenderLayers::from_layers(&[0, 28]),
-            ));
+        let mut entity = commands.entity(entity);
+        entity.remove::<MeshMaterial3d<StandardMaterial>>().try_insert((
+            OriginalCharacterMaterial {
+                material: handle.0.clone(),
+                layers: layers.cloned(),
+            },
+            MeshMaterial3d(material),
+        ));
+        // Layer 28 holds the player's own shadow pieces; a car keeps its layers.
+        if !car {
+            entity.try_insert(RenderLayers::from_layers(&[0, 28]));
+        }
     }
 }
 fn linear(server: &AssetServer, path: &str) -> Handle<Image> {
@@ -666,6 +691,27 @@ fn same_bits(a: &[Vec4], b: &[Vec4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// User preview 11-08 P2: the Skate 3 career's cast rows (tools/skate3_career_cast.py cast_lighting, in the export's
+    /// cast/lighting.json) load beside the Skate 2 tutorial's, under the keys skate2_cast gives their roots.
+    #[test]
+    fn the_career_casts_rows_load_beside_skate_twos() {
+        let root = std::env::temp_dir().join(format!("s3r-cast-tables-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let row = r#"{"Retail_Torso": {"shader": "character.cloth", "params": [], "specular": null}}"#;
+        for dir in ["private/skate2-tutorial/cast", "private/skate3-career/cast"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("private/skate2-tutorial/cast/lighting.json"), format!(r#"{{"slappy": {row}}}"#)).unwrap();
+        std::fs::write(root.join("private/skate3-career/cast/lighting.json"), format!(r#"{{"shingo": {row}}}"#)).unwrap();
+        let tables = cast_tables(&root);
+        let mut keys: Vec<_> = tables.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["skate2-tutorial/slappy", "skate3-career/shingo"]);
+        assert_eq!(tables["skate3-career/shingo"]["Retail_Torso"].shader, "character.cloth");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn customiser_hair_families_include_pro_skater_defaults() {
         for shader in [
@@ -833,6 +879,54 @@ mod tests {
                 .get::<MeshMaterial3d<StandardMaterial>>(cloth)
                 .is_some()
         );
+    }
+
+    /// User 11-04: "the skate 1 cars driving on the street look dark and improperly lit". Skate 1's vehicle shaders
+    /// light a car with the character rig, so a painted Skate 1 car takes the character shader with the clothes' rows.
+    /// A car still waiting for its paint, and any other car material, stay as they are.
+    #[test]
+    fn a_painted_skate1_car_is_lit_like_the_skater() {
+        use bevy::ecs::system::RunSystemOnce;
+        fn mesh(world: &mut World, parent: Entity, name: &str) -> Entity {
+            let m = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial::default());
+            world.spawn((ChildOf(parent), GltfMaterialName(name.into()), MeshMaterial3d(m))).id()
+        }
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()));
+        app.init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<CharacterMaterial>>()
+            .init_asset::<Image>();
+        let world = app.world_mut();
+        let cloth = MaterialData { shader: "character.cloth".into(), params: vec![[2., 3., 4., 5.]; 9], specular: None, opacity: None };
+        let skin = MaterialData { shader: "character.skin".into(), params: vec![[9.; 4]; 9], specular: None, opacity: None };
+        world.insert_resource(Lighting {
+            data: LightingData {
+                materials: HashMap::from([("Retail_Arm".into(), skin), ("Retail_Pants".into(), cloth)]),
+                default_sh: [[0.; 3]; 9],
+                native: HashMap::new(),
+            },
+            probes: default(),
+            light: Vec4::ONE,
+            sun: Vec3::ONE,
+            display_sh: None,
+        });
+        let painted = world.spawn(crate::traffic::LitLikeSkater).id();
+        let scene = world.spawn(ChildOf(painted)).id();
+        let (body, lamps, chassis) =
+            (mesh(world, scene, "vehicleMaterialClass"), mesh(world, scene, "vehicleLightMaterialClass"), mesh(world, scene, "vehicle_chassis"));
+        let unpainted = world.spawn(Name::new("Traffic car")).id();
+        let waiting = mesh(world, unpainted, "vehicleMaterialClass");
+        world.run_system_once(bind).unwrap();
+        for e in [body, lamps] {
+            let h = &world.get::<MeshMaterial3d<CharacterMaterial>>(e).expect("lit like the skater").0;
+            assert_eq!(world.resource::<Assets<CharacterMaterial>>().get(h).unwrap().params.rows[0], Vec4::new(2., 3., 4., 5.));
+            assert!(world.get::<MeshMaterial3d<StandardMaterial>>(e).is_none());
+            assert!(world.get::<RenderLayers>(e).is_none(), "a car is not a player shadow piece (layer 28)");
+        }
+        for e in [chassis, waiting] {
+            assert!(world.get::<MeshMaterial3d<CharacterMaterial>>(e).is_none());
+            assert!(world.get::<MeshMaterial3d<StandardMaterial>>(e).is_some());
+        }
     }
 
     #[test]

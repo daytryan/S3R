@@ -247,7 +247,8 @@ pub(super) struct Steam {
     lobby: Option<u64>,
     status: String,
     last_ping: Instant,
-    started: Instant,
+    /// When the relay last spoke (it reports every second), or we started it.
+    heard: Instant,
     metrics: String,
     congested: bool,
     events: Vec<Response>,
@@ -318,7 +319,7 @@ impl Steam {
             lobby: None,
             status: "Checking Steam; open Steam and sign in if needed".into(),
             last_ping: Instant::now(),
-            started: Instant::now(),
+            heard: Instant::now(),
             metrics: String::new(),
             congested: false,
             events: vec![],
@@ -389,6 +390,7 @@ impl Transport for Steam {
             if let Ok(text) = std::str::from_utf8(&data) {
                 if let Some(status) = text.strip_prefix(&prefix) {
                     self.peer = Some(from);
+                    self.heard = Instant::now();
                     *lock(&self.relay) = Some(from);
                     if let Some(json) = status.strip_prefix("EVENT ") {
                         if let Some(response) = directory::response(json) {
@@ -445,11 +447,26 @@ impl Transport for Steam {
             }
             self.last_ping = Instant::now();
         }
-        if self.child.try_wait()?.is_some() && !self.status.starts_with("ERROR") {
+        let exited = self.child.try_wait()?.is_some();
+        if exited && !self.status.starts_with("ERROR") {
             self.status = "Steam relay stopped. Open Steam, sign in, and retry.".into();
         }
-        if self.peer.is_none() && self.started.elapsed() > Duration::from_secs(10) {
-            self.status = "Steam did not respond. Open Steam, sign in, and retry.".into();
+        // Audit 11-09: a relay that hangs after its first word (Steam frozen or updating, the helper suspended) too: its
+        // last status stood for good, and the session with it. Its next word puts the status right again.
+        if self.heard.elapsed() > Duration::from_secs(10) {
+            self.status = if self.peer.is_none() {
+                "Steam did not respond. Open Steam, sign in, and retry."
+            } else {
+                "Steam relay stopped responding. Open Steam, sign in, and retry."
+            }
+            .into();
+        }
+        // Audit 11-24 (M4): the relay said why it can't go on, or is gone: a join or browse waiting on it fails now, with
+        // that. Mere silence keeps the request's own time-out (a slow first start of Steam may still answer).
+        if exited || self.status.starts_with("ERROR") {
+            if let Some((request, _)) = self.pending.take() {
+                self.events.push(Response { request: request.id, event: Event::Error(self.status.clone()) });
+            }
         }
         Ok(packets)
     }
@@ -495,7 +512,8 @@ fn stale(left: &mut Option<u64>, current: &mut Option<u64>, response: &Response)
     let Event::Owner { lobby, .. } = &response.event else {
         return false;
     };
-    if response.request == 0 && *left == Some(*lobby) {
+    // Audit 11-24 (M6): and one of a lobby no requested answer named (we left while that answer was on its way).
+    if response.request == 0 && (*left == Some(*lobby) || *current != Some(*lobby)) {
         return true;
     }
     if *left == Some(*lobby) {
@@ -629,18 +647,55 @@ mod tests {
         assert!(steam.command(browse()).is_err(), "a join in flight is never dropped");
     }
     /// perf 10-18: a relay kept through a leave: the left lobby's owner notices still in flight are dropped, a new
-    /// lobby's pass, and asking to join the left one again takes it back.
+    /// lobby's pass once our request's answer named it, and asking to join the left one again takes it back.
     #[test]
     fn a_kept_relay_never_rejoins_the_lobby_it_left() {
         let owner = |request, lobby| Response { request, event: Event::Owner { lobby, owner: 1, own: 2 } };
         let (mut left, mut current) = (None, Some(7));
         left = current.take().or(left); // Steam::leave
         assert!(stale(&mut left, &mut current, &owner(0, 7)), "a notice of the lobby we left");
-        assert!(!stale(&mut left, &mut current, &owner(0, 8)));
+        assert!(!stale(&mut left, &mut current, &owner(2, 8)), "our own join of a new one");
         assert_eq!(current, Some(8));
         assert!(!stale(&mut left, &mut current, &owner(3, 7)), "our own join of it again");
         assert!(!stale(&mut left, &mut current, &owner(0, 7)));
         assert!(!stale(&mut left, &mut current, &Response { request: 0, event: Event::Error("x".into()) }));
+    }
+    /// Online audit 11-24 (M6): we left while the relay's answer to our join was still on its way, so this transport
+    /// never recorded that lobby (the answer was dropped with the request); the relay's owner notices of it, in flight
+    /// before it took LEAVE, started a session nobody was in. Only a lobby a requested answer named takes notices.
+    #[test]
+    fn an_owner_notice_for_a_lobby_never_answered_starts_nothing() {
+        let owner = |request, lobby| Response { request, event: Event::Owner { lobby, owner: 1, own: 2 } };
+        let (mut left, mut current) = (None, None);
+        assert!(stale(&mut left, &mut current, &owner(0, 9)), "a notice of a lobby no answer named");
+        assert_eq!(current, None);
+        assert!(!stale(&mut left, &mut current, &owner(4, 9)), "our own join's answer");
+        assert!(!stale(&mut left, &mut current, &owner(0, 9)), "then its owner changes count");
+    }
+    /// Online audit 11-24 (M4): the relay said why it could not go on (its ERROR line, then it exited), yet a join or
+    /// browse waiting on it ran out its full 18 s and failed with no reason. It fails at once, with the relay's.
+    #[test]
+    fn a_request_fails_at_once_with_the_reason_the_relay_gave() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ours = socket.local_addr().unwrap();
+        // A relay still running for the test's few seconds (killed when `steam` drops), so only its ERROR line ends the
+        // request, whenever the reader thread hands it over.
+        let alive = Command::new("cmd").args(["/C", "ping", "-n", "6", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        let mut steam = Steam::with(socket, alive, 9).unwrap();
+        assert!(steam.command(LobbyCommand::Join { lobby: 5, map: 1, physics: 2 }).is_ok());
+        let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay.send_to(b"SK8RELAY 0000000000000009 ERROR Open Steam and sign in, then retry.", ours).unwrap();
+        let (start, mut events) = (Instant::now(), vec![]);
+        while events.is_empty() && start.elapsed() < Duration::from_secs(3) {
+            steam.receive().unwrap();
+            events = steam.events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(&events[..], [Response { event: Event::Error(why), .. }] if why.contains("Open Steam and sign in")),
+            "{events:?}"
+        );
+        assert!(steam.pending.is_none(), "nothing left waiting");
     }
     #[test]
     fn a_roster_cannot_aim_direct_traffic_off_the_session_s_network() {

@@ -21,6 +21,7 @@ use skate2_core::SelectedLiveSession;
 use skate2_physics_protocol::{Boot, Frame, Pad, Place, Profile};
 
 pub use data::DataError;
+pub use frame::tricks;
 use platform::HostPad;
 
 /// The first environment variable whose name starts with `SKATE2_`, ignoring case, or `None`.

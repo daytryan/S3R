@@ -25,6 +25,7 @@ pub mod drive_parameters;
 pub mod drive_preparation;
 pub mod drive_solver;
 pub mod foot_physical_output;
+pub mod follow_path;
 pub mod force_queue;
 pub mod grind_air;
 pub mod grind_contact;

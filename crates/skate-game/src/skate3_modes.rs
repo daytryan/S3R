@@ -72,19 +72,30 @@ impl ModeData {
     pub fn text(&self, id: &str) -> String {
         self.strings.get(id).cloned().unwrap_or_else(|| id.to_owned())
     }
-    /// A message's text: a '#' literal, or the string with its parameters filled ([`fill`]).
+    /// A message's text: a '#' literal, or the string with its parameters filled ([`fill_with`]). The online modes'
+    /// text: a `{n:distance.N}` stays its bare parameter, as before B3c (review 11-08 N1: their strings carry no unit
+    /// strings; retail's unit there, 0x824FE848, is the online audit's).
     pub fn fmt(&self, text: &Text) -> String {
+        self.fmt_units(text, None)
+    }
+    /// [`Self::fmt`] with `{n:distance.N}` written in `units` (Some(true) imperial: Settings > Units) as {0:distance}
+    /// does (0x824FE848); None leaves it bare. The career's Follow the Leader text, whose strings (the HUD movies'
+    /// language table) carry the unit strings.
+    pub fn fmt_units(&self, text: &Text, units: Option<bool>) -> String {
         match text.id.strip_prefix('#') {
             Some(literal) => literal.to_owned(),
-            None => fill(&self.text(&text.id), &text.params),
+            None => fill_with(&self.text(&text.id), &text.params, &|id| self.text(id), units),
         }
     }
 }
 
 /// The localized-string formatter (0x8290c9a0): `{n:kind}` takes parameter n; ints (`d`) and `points` are read as
 /// integers (atoi, 0x82f4dec0) and points are grouped by the locale's separator (0x8290e178: ',' every 3 digits, as
-/// FELanguage.GetLocalizedFormatNumberString's `thousands`). Other kinds take the parameter as it is.
-pub(crate) fn fill(format: &str, params: &[String]) -> String {
+/// FELanguage.GetLocalizedFormatNumberString's `thousands`); with `units` (Some(true) imperial: Settings > Units)
+/// `distance.N` reads it as a number and writes it as {0:distance} does (0x824FE848: N places, then the unit's text from
+/// `text`). Other kinds, and `distance.N` without units, take the parameter as it is. ponytail: `distance` with no places
+/// is left as its parameter (its default precision is not traced).
+pub(crate) fn fill_with(format: &str, params: &[String], text: &dyn Fn(&str) -> String, units: Option<bool>) -> String {
     let mut out = String::new();
     let mut rest = format;
     while let Some(start) = rest.find('{') {
@@ -99,6 +110,11 @@ pub(crate) fn fill(format: &str, params: &[String]) -> String {
                 match parts.next() {
                     Some("points") => out.push_str(&thousands(int() as f64)),
                     Some("d") => out.push_str(&int().to_string()),
+                    Some(kind) if kind.starts_with("distance.") && units.is_some() => {
+                        let places = kind["distance.".len()..].parse().unwrap_or(0);
+                        let metres = p.trim().parse().unwrap_or(0.);
+                        out.push_str(&crate::hud_runtime::distance(metres, places, units == Some(true), text));
+                    }
                     // A player's name: its `^` breaks no line (only the format's own do).
                     _ => out.push_str(&crate::apt_text::unbroken(p)),
                 }
@@ -242,6 +258,9 @@ pub(crate) enum Msg {
     Board { player: usize, on: bool },
     /// niscomplete
     NisDone,
+    /// niscomplete with NISSkipped (cMsgNISComplete's field, 0x823B2FC8): a replay NIS the player skipped (the press is
+    /// REPLAY-NIS-SKIP's).
+    NisSkipped,
     /// Party Play: hudcomplete (A on FrontEnd.OpenPressADialog's card), hudretry / hudcontinue (the results dialog's
     /// Rematch / the others, FrontEnd.OpenContinueRetryDialog), restartchallenge (the crossbar's Restart Challenge).
     HudComplete,
@@ -314,6 +333,8 @@ pub(crate) struct Rt<S> {
     pub left: bool,
     /// Pause.DisablePauseMenuAndBackpack is in force (EnablePauseMenuAndBackpack lifts it).
     pub pause_disabled: bool,
+    /// Pause.PauseSimulation is in force (UnpauseSimulation lifts it): the glue holds the world (1108d P11).
+    pub sim_paused: bool,
     /// SessionMarker.DisableSetSessionMarker / DisableUseSessionMarker are in force (their Enable lifts them).
     pub marker_set_disabled: bool,
     pub marker_use_disabled: bool,
@@ -322,6 +343,8 @@ pub(crate) struct Rt<S> {
     /// The round sync points reached (Online.OnlineChallengeRoundSyncPoint calls), and whether the last still waits.
     pub syncs: u32,
     pub sync_waiting: bool,
+    /// When that wait began ([`SYNC_WAIT`]).
+    sync_at: f64,
     /// Party Play: FrontEnd.OpenPressADialog's (player 1-based, round) waiting for the party session to show it, and
     /// FrontEnd.OpenContinueRetryDialog called (the results dialog is up).
     pub card: Option<(usize, i64)>,
@@ -363,11 +386,13 @@ impl<S: Copy + PartialEq + std::fmt::Debug> Rt<S> {
             presenting: None,
             left: false,
             pause_disabled: false,
+            sim_paused: false,
             marker_set_disabled: false,
             marker_use_disabled: false,
             online: false,
             syncs: 0,
             sync_waiting: false,
+            sync_at: 0.,
             card: None,
             dialog: false,
             controlled: 0,
@@ -557,16 +582,20 @@ impl<S: Copy + PartialEq + std::fmt::Debug> Rt<S> {
         self.note("sync");
         self.syncs += 1;
         if self.online {
-            self.sync_waiting = true;
+            (self.sync_waiting, self.sync_at) = (true, self.now);
             self.hud.waiting = true;
         } else {
             self.post(Msg::Synced);
         }
     }
+    /// The longest a sync point waits for a console that never reaches it (seconds).
+    pub const SYNC_WAIT: f64 = 30.;
     /// The sync point waiting is passed once every player still in the match (`rounds`: match_core's `Match::rounds`,
     /// u32::MAX for one who left) has reached it.
     pub fn release(&mut self, rounds: &[u32]) {
-        if self.sync_waiting && rounds.iter().all(|&r| r >= self.syncs) {
+        // Audit 11-09: or SYNC_WAIT on. A round is each console's own word; one that never said it had reached the
+        // point (a modified build) held everyone on "Waiting for Skaters" until the host ended the game.
+        if self.sync_waiting && (rounds.iter().all(|&r| r >= self.syncs) || self.now - self.sync_at >= Self::SYNC_WAIT) {
             self.sync_waiting = false;
             self.hud.waiting = false;
             self.post(Msg::Synced);
@@ -602,6 +631,16 @@ impl<S: Copy + PartialEq + std::fmt::Debug> Rt<S> {
         self.presenting = Some(self.now + seconds);
         self.later.push((self.now + seconds, Msg::Presented));
     }
+    /// NIS-SKIP-STORY (TU3, TRACED 11-09): the intro's scene A skipped (Cutscene::skip, offline) ends through the NIS's
+    /// end (0x82820978), so its presentation ends now: presentationeventgroupfinished (or the NIS's notify) is due at once
+    /// instead of at the scene's length.
+    pub fn cut_presentation(&mut self) {
+        let Some(end) = self.presenting.filter(|&end| self.now < end) else { return };
+        self.presenting = Some(self.now);
+        for l in self.later.iter_mut().filter(|l| l.0 == end && matches!(l.1, Msg::Presented | Msg::Nis)) {
+            l.0 = self.now;
+        }
+    }
     /// HighlightReel.PlayHighlightReel: ponytail: no replay is kept, so highlightreelcomplete comes at once.
     pub fn reel(&mut self) {
         self.note("reel");
@@ -616,6 +655,12 @@ impl<S: Copy + PartialEq + std::fmt::Debug> Rt<S> {
     pub fn pause(&mut self, disabled: bool) {
         self.note(format!("pause {disabled}"));
         self.pause_disabled = disabled;
+    }
+    /// Pause.PauseSimulation (true) / UnpauseSimulation (false): the world's simulation stops (the player, the AI, the
+    /// timers), the presentation and the screens run on (cMsgEnterRealTime); the glue holds virtual time.
+    pub fn sim_pause(&mut self, paused: bool) {
+        self.note(format!("sim {paused}"));
+        self.sim_paused = paused;
     }
     /// SessionMarker.DisableSetSessionMarker (true) / EnableSetSessionMarker (false): placing a marker
     /// (session_marker's set-disabled list, through match_core::Match).
@@ -838,7 +883,8 @@ impl<S: Copy + PartialEq + std::fmt::Debug> Rt<S> {
             Component::ObjectiveHUD => self.hud.objective = visible,
             Component::OwnedItHUD => self.hud.owned_it = visible.then_some(self.now),
             Component::KilledItHUD => self.hud.killed_it = visible.then_some(self.now),
-            // ponytail: no Skate 3 minimap is drawn on the Skate 3 maps here, so hiding it has nothing to hide.
+            // P16: the graph's HUD group lists the minimap: its element shadows "main" (skate3_minimap::visible).
+            Component::MiniMap => self.hud.minimap = Some(visible),
             _ => {}
         }
     }
@@ -977,7 +1023,10 @@ impl EndSync {
     }
     /// Another console's End marker.
     pub fn ended(&mut self, player: usize, (phase, end): EndMark) {
-        self.ends.insert((player, phase), end);
+        // Audit 11-09: a console names any phase; a few per player are real, more is a peer filling this for ever.
+        if self.ends.len() < 1024 || self.ends.contains_key(&(player, phase)) {
+            self.ends.insert((player, phase), end);
+        }
     }
     /// This console is holding the phase's end: the local skater's play no longer counts.
     pub fn holding(&self) -> bool {
@@ -1246,6 +1295,8 @@ pub(crate) struct Hud2 {
     pub vote: Option<u8>,
     /// HUD2.Show(TrickDisplayHUD, false) is in force (match_core::Match::trick_display_hidden).
     pub trick_hidden: bool,
+    /// HUD2.Show(name, MiniMap, b): the graph's own MiniMap element (None: its group does not list it).
+    pub minimap: Option<bool>,
     /// Online: a round sync point waits for the other consoles ("Waiting for Skaters").
     pub waiting: bool,
     /// HUD2.Show(ObjectiveHUD) and its line (Objectives.ChangeObjectiveText).
@@ -1254,6 +1305,87 @@ pub(crate) struct Hud2 {
     /// HUD2.Show(OwnedItHUD / KilledItHUD, true): since when.
     pub owned_it: Option<f64>,
     pub killed_it: Option<f64>,
+    /// P13a / SI4: the career's ObjectiveHUD as retail fills it ([`ObjectiveLine`]); None: the online modes' one line.
+    pub objective_list: Option<Vec<ObjectiveLine>>,
+    /// With `objective_list`: Mission.IsInSkateParkTutorial for the row ([`ObjectiveTexts`]).
+    pub skatepark_tutorial: bool,
+}
+
+/// P13a / SI4: one line of the career's ObjectiveHUD as the component's fill (0x82664cc8) keeps it: the objective's text
+/// (+0x50c), its state for hudobjective2 (Objective_GetObjectiveState), its type (Objective_GetObjectiveType: +0x504) and
+/// its fraction (Objective_GetObjectiveValue).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectiveLine {
+    pub title: String,
+    pub state: i64,
+    pub kind: i64,
+    pub value: String,
+}
+impl ObjectiveLine {
+    /// 0x82664cc8: the state from the status (eObjectiveStatus to hudobjective2's kObjective_*: Disabled 1 -> DISABLED 4,
+    /// Enabled 2 -> INACTIVE 2, Active 4 -> ACTIVE 3, Complete 8 -> SUCCESS 1, anything else FAIL 0); a counting objective
+    /// (Int16 2B245EC6D20A64AA over 1: the ctor zeroes +0x504, 0x82c73950) has type 0 and "#fraction/count" (sprintf
+    /// "#%d/%d"), any other type 1 and no fraction text.
+    pub fn of(title: String, status: u8, count_kind: i16, fraction: i32) -> Self {
+        let state = match status {
+            1 => 4,
+            2 => 2,
+            4 => 3,
+            8 => 1,
+            _ => 0,
+        };
+        let counting = count_kind > 1;
+        ObjectiveLine { title, state, kind: i64::from(!counting), value: if counting { format!("#{fraction}/{count_kind}") } else { String::new() } }
+    }
+}
+
+/// P13a / SI4: what the career's ObjectiveHUD writes for a group: each objective's text by its record key and the row's
+/// list rule (rows/<row>.json `objective_hud`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ObjectiveTexts {
+    pub texts: HashMap<String, String>,
+    pub masks: crate::skate3_objectives::HudMasks,
+    /// Mission.IsInSkateParkTutorial (0x825C0550: the row's global-data Bool Hash_0E2592003EC8C297), which hudobjective2 asks.
+    pub skatepark_tutorial: bool,
+}
+impl ObjectiveTexts {
+    /// The HUD's lines for `group`: its list (0x82c6d5e8), each objective as the fill keeps it (0x82664cc8).
+    pub fn lines(&self, group: &crate::skate3_objectives::Group) -> Vec<ObjectiveLine> {
+        (group.hud_list(&self.masks).into_iter())
+            .map(|i| {
+                let d = group.def(i);
+                ObjectiveLine::of(self.texts.get(&d.key).cloned().unwrap_or_default(), group.status(i), d.count_kind, group.fraction(i))
+            })
+            .collect()
+    }
+}
+
+/// The natives hudobjective2 asks of the career's ObjectiveHUD: Objective_GetNumObjectives (0x8265CEC0, data +0xb4) and per
+/// line its title (0x8265CBB0, +0xd0 + 0x60 i), state (0x8265CF20, +0x2d0), type (0x8265CFA0, +0x2f0) and fraction text
+/// (0x8265D020, +0x250 + 0x20 i); the activity title (+0x34, the challenge's) shown (Objective_GetActivityNameVisibility
+/// 0x8265D280: the element's +0xa4, which SetupObjectiveHUDData sets) and its type not (0x8265D220: +0xa3, the graphs pass
+/// SetupObjectiveHUDData no 4th argument). The movie shows the title through FELanguage.GetLocalizedFormatStringCustom
+/// (title, " "), answered with the title's text; it lays out by Mission.IsInSkateParkTutorial (`skatepark`, 0x825C0550).
+pub(crate) fn objective_answers(lines: &[ObjectiveLine], title: &str, skatepark: bool) -> Vec<(String, Json)> {
+    let mut out: Vec<(String, Json)> = [
+        ("Objective_GetNumObjectives", json!(lines.len())),
+        ("Objective_GetActivityTitle", json!(title)),
+        ("Objective_GetActivityNameVisibility", json!(true)),
+        ("Objective_GetActivityType", json!("")),
+        ("Objective_GetActivityTypeVisibility", json!(false)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (format!("HUDComponents.{k}"), v))
+    .collect();
+    out.push(("FELanguage.GetLocalizedFormatStringCustom".to_owned(), json!(title)));
+    out.push(("Mission.IsInSkateParkTutorial".to_owned(), json!(skatepark)));
+    for (i, l) in lines.iter().enumerate() {
+        out.push((format!("HUDComponents.Objective_GetObjectiveTitle({i})"), json!(l.title)));
+        out.push((format!("HUDComponents.Objective_GetObjectiveState({i})"), json!(l.state)));
+        out.push((format!("HUDComponents.Objective_GetObjectiveType({i})"), json!(l.kind)));
+        out.push((format!("HUDComponents.Objective_GetObjectiveValue({i})"), json!(l.value)));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- the HUD movies
@@ -1337,6 +1469,10 @@ pub(crate) struct HudDriver {
     vote: Option<u8>,
     /// The objective HUD's line while shown; the Owned It / Killed It treatments' starts.
     objective: Option<String>,
+    /// P13a / SI4: the career's ObjectiveHUD lines while shown, and the state the component last kept per slot (0 at
+    /// first; 0x82664cc8 posts SetState 4 + i when slot i's differs).
+    lines: Option<Vec<ObjectiveLine>>,
+    slots: [i64; 4],
     owned_it: Option<f64>,
     killed_it: Option<f64>,
     /// Team challenges: endchallenge_teams' Mission.GetTeamResultsDataBlock ([`team_block`]), set by the mode before
@@ -1593,7 +1729,10 @@ impl HudDriver {
         // hudobjective2 (HUD2's ObjectiveHUD): SetState 1 the intro, 3 the line (twice, as skate2_screens: a row's first
         // jump to "fraction" swaps in a new label), 2 hides. The one objective is Objectives.ChangeObjectiveText's line.
         // ponytail: HUD2.SetupObjectiveHUDData's natives are not traced; Skate 2's answers for one live objective.
-        let line = hud.objective.then(|| data.text(&hud.objective_text));
+        if let Some(list) = hud.objective_list.as_deref() {
+            self.objective_lines(layer, &movie("hudobjective2"), view, hud.objective.then_some(list), hud.skatepark_tutorial);
+        }
+        let line = hud.objective.then(|| data.text(&hud.objective_text)).filter(|_| hud.objective_list.is_none());
         if line != self.objective {
             let before = std::mem::replace(&mut self.objective, line.clone());
             if line.is_some() || layer.open.contains_key(OBJECTIVE) {
@@ -1693,6 +1832,48 @@ impl HudDriver {
         }
     }
 
+    /// P13a / SI4: the career's ObjectiveHUD ([`ObjectiveLine`], [`objective_answers`]): hudobjective2 loads with
+    /// Objective_GetMaxNumObjectives 4 (0x8265CEB8); shown, SetState 1 (its intro); each line whose state differs from what
+    /// the component kept for its slot plays SetState 4 + i (SetObjective with its sound: 0x82664cc8 posts it on the
+    /// change), then SetState 3 (SetupObjectives); hidden, SetState 2.
+    fn objective_lines(&mut self, layer: &mut Layer, path: &Path, view: &View, lines: Option<&[ObjectiveLine]>, skatepark: bool) {
+        let want = lines.map(<[ObjectiveLine]>::to_vec);
+        if want == self.lines || self.failed.contains(OBJECTIVE) {
+            return;
+        }
+        let before = std::mem::replace(&mut self.lines, want.clone());
+        let slots = &mut self.slots;
+        let result = (|| {
+            let Some(lines) = want else {
+                return layer.get(OBJECTIVE).map_or(Ok(()), |s| set_state(s, 2));
+            };
+            let fresh = !layer.open.contains_key(OBJECTIVE);
+            if fresh {
+                layer.open.insert(OBJECTIVE.to_owned(), Screen::load(path, &[("HUDComponents.Objective_GetMaxNumObjectives", json!(4))])?);
+                *slots = [0; 4];
+            }
+            let screen = layer.open.get_mut(OBJECTIVE).expect("opened above");
+            for (k, v) in objective_answers(&lines, &view.title, skatepark) {
+                screen.answer(&k, v);
+            }
+            if fresh || before.is_none() {
+                set_state(screen, 1)?;
+            }
+            for (i, line) in lines.iter().enumerate().take(4) {
+                if slots[i] != line.state {
+                    slots[i] = line.state;
+                    set_state(screen, 4 + i as i64)?;
+                }
+            }
+            set_state(screen, 3)
+        })();
+        if let Err(e) = result {
+            warn!("Skate 3 {}: {}: {e}", view.label, path.display());
+            layer.close(OBJECTIVE);
+            self.failed.insert(OBJECTIVE);
+        }
+    }
+
     fn with(&mut self, layer: &mut Layer, path: &Path, name: &'static str, label: &str, f: impl FnOnce(&mut Screen, bool) -> Result<(), String>) {
         if self.failed.contains(name) {
             return;
@@ -1770,7 +1951,7 @@ fn board(data: &ModeData, hud: &Hud2, view: &View) -> Vec<(&'static str, Json)> 
             [json!(rank), json!(int), json!(text), json!(highlight), json!(turn), json!(team(p)), json!(row), json!(p)]
         })
         .collect();
-    let mut names: Vec<String> = order.iter().map(|&p| format!("#{}", view.names[p])).collect();
+    let mut names: Vec<String> = order.iter().map(|&p| crate::apt_text::literal(&view.names[p])).collect();
     if teamed {
         for t in 0..2 {
             let text = Some(&b.team_texts[t]).filter(|t| !t.is_empty()).cloned().unwrap_or_else(|| format!("#{}", thousands(b.team_scores[t] as f64)));
@@ -1855,7 +2036,7 @@ pub(crate) fn results_answers(data: &ModeData, hud: &Hud2, view: &View, setup: &
             let time = setup.times.iter().find(|t| t.0 == p).map_or("", |t| t.1.as_str());
             let float = setup.floats.iter().find(|f| f.0 == p).map_or(0., |f| f.1);
             let string = setup.strings.iter().find(|s| s.0 == p).map_or(String::new(), |s| format!("#{}", s.1));
-            [json!(rank), json!(format!("#{value}")), json!(float), json!(string), json!(time), json!(choice), json!(i), json!(format!("#{name}"))]
+            [json!(rank), json!(format!("#{value}")), json!(float), json!(string), json!(time), json!(choice), json!(i), json!(crate::apt_text::literal(&name))]
         })
         .collect();
     let position = rows.iter().position(|r| r.0 == view.me).map_or(0, |i| i + 1);
@@ -1940,6 +2121,61 @@ fn draw_fade(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// P13a / SI4: the fill 0x82664cc8 per line: eObjectiveStatus to hudobjective2's kObjective_* (Disabled 1 -> 4, Enabled
+    /// 2 -> INACTIVE 2, Active 4 -> ACTIVE 3, Complete 8 -> SUCCESS 1, else FAIL 0); a counting objective (Int16 over 1)
+    /// has type 0 and its "#n/m" fraction, any other type 1 (+0x504). The movie's natives (0x8265CEC0 / CF20 / CBB0 / CFA0
+    /// / D020): the count, each line, the activity title shown (+0xa4, SetupObjectiveHUDData), its type not (+0xa3).
+    #[test]
+    fn the_career_objective_hud_answers_as_the_component_fills() {
+        use super::ObjectiveLine;
+        let states: Vec<i64> = [1u8, 2, 4, 8, 16].iter().map(|&s| ObjectiveLine::of("t".into(), s, 0, 0).state).collect();
+        assert_eq!(states, [4, 2, 3, 1, 0]);
+        let counting = ObjectiveLine { title: "Do at least 3 grinds".into(), state: 3, kind: 0, value: "#2/3".into() };
+        assert_eq!(ObjectiveLine::of("Do at least 3 grinds".into(), 4, 3, 2), counting);
+        let plain = ObjectiveLine::of("t".into(), 8, 1, 0);
+        assert_eq!((plain.kind, plain.value.as_str()), (1, ""));
+        let lines = [ObjectiveLine::of("Trick Off The Banked Ledge".into(), 4, 0, 0)];
+        let answers: std::collections::HashMap<String, serde_json::Value> = super::objective_answers(&lines, "Get Your Trick On", false).into_iter().collect();
+        assert_eq!(answers.get("Mission.IsInSkateParkTutorial"), Some(&serde_json::json!(false)));
+        let get = |k: &str| answers.get(&format!("HUDComponents.{k}")).cloned();
+        assert_eq!(get("Objective_GetNumObjectives"), Some(serde_json::json!(1)));
+        assert_eq!(get("Objective_GetObjectiveTitle(0)"), Some(serde_json::json!("Trick Off The Banked Ledge")));
+        assert_eq!((get("Objective_GetObjectiveState(0)"), get("Objective_GetObjectiveType(0)")), (Some(serde_json::json!(3)), Some(serde_json::json!(1))));
+        assert_eq!(get("Objective_GetActivityTitle"), Some(serde_json::json!("Get Your Trick On")));
+        assert_eq!(
+            (get("Objective_GetActivityNameVisibility"), get("Objective_GetActivityTypeVisibility")),
+            (Some(serde_json::json!(true)), Some(serde_json::json!(false)))
+        );
+    }
+
+    /// P13a / SI4: hudobjective2 as the career drives it (Objective_GetMaxNumObjectives 4; SetState 1, the line's slot 4,
+    /// then 3) with photo_univ_08's line: it asks nothing unanswered; a PNG for the lead in SKATE_CORE_MENU_OUT.
+    #[test]
+    #[ignore = "requires the installed online HUD movies (SKATE3_ASSET_ROOT)"]
+    fn the_career_objective_hud_draws_its_line() {
+        let assets = std::path::PathBuf::from(std::env::var_os("SKATE3_ASSET_ROOT").expect("set SKATE3_ASSET_ROOT"));
+        let dir = assets.join(super::HUD_DIR);
+        let max = [("HUDComponents.Objective_GetMaxNumObjectives", serde_json::json!(4))];
+        let mut screen = crate::apt_screen::Screen::load(&dir.join("hudobjective2.json"), &max).unwrap();
+        let lines = [super::ObjectiveLine::of("Trick Off The Banked Ledge".into(), 4, 0, 0)];
+        for (k, v) in super::objective_answers(&lines, "Get Your Trick On", false) {
+            screen.answer(&k, v);
+        }
+        for state in [1, 4, 3] {
+            super::set_state(&mut screen, state).unwrap();
+        }
+        for _ in 0..90 {
+            screen.advance().unwrap();
+        }
+        assert!(screen.bindings.unanswered.is_empty(), "{:?}", screen.bindings.unanswered);
+        if let Some(out) = std::env::var_os("SKATE_CORE_MENU_OUT") {
+            let png = std::path::Path::new(&out).join("p13a-objective-hud.png");
+            // The movie names its textures from a folder beside skate3-online ("../skate3-online/hud/...").
+            let root = dir.parent().and_then(std::path::Path::parent).unwrap();
+            crate::core_menu_runtime::tests::raster_draws(&screen.draws().unwrap(), root, &png);
+        }
+    }
+
     fn team_data() -> super::ModeData {
         let strings = [("ID_RACE_DNF", "DNF"), ("ID_ONLINE_RESULTS_SCREEN_MESSAGE_RETURN_TO_LOBBY", "Returning to Lobby")];
         super::ModeData {
@@ -1963,6 +2199,24 @@ pub(crate) mod tests {
         };
         assert_eq!(voip(true), serde_json::json!([2, 0]));
         assert_eq!(voip(false), serde_json::json!([0, 0]));
+    }
+    /// Audit 11-24: the board and the results show a player's name as written: a name spelling a string id or a button
+    /// tag is not looked up (a `#` text is, token by token).
+    #[test]
+    fn the_board_and_the_results_show_names_as_written() {
+        let names: Vec<String> = ["ID_ONLINE_KICKED_BY_GAME_HOST", "<B:A> me"].map(String::from).to_vec();
+        let want: Vec<String> = names.iter().map(|n| crate::apt_text::literal(n)).collect();
+        let data = team_data();
+        let view = super::View { names: &names, me: 1, online: true, title: "#t".into(), label: "test" };
+        let mut hud = super::Hud2::default();
+        let board = super::board(&data, &hud, &view);
+        let shown = board.into_iter().find(|(k, _)| *k == "HUDComponents.Leaderboard_GetLeaderboardNameBlock").unwrap().1;
+        assert_eq!(shown, serde_json::json!(want), "the board");
+        hud.results = vec![(0, 1, 900), (1, 2, 800)];
+        let setup = super::ResultsSetup { title: "#t".into(), layout: 0, columns: vec![], throwdown: 0, choice: None, times: vec![], floats: vec![], strings: vec![] };
+        let answers = super::results_answers(&data, &hud, &view, &setup, None);
+        let block = answers.into_iter().find(|(k, _)| k == "HUDComponents.Results_GetLeaderboardDataBlock").unwrap().1;
+        assert_eq!([&block[7], &block[15]], [&serde_json::json!(want[0]), &serde_json::json!(want[1])], "the results");
     }
     /// G8 (online audit 10-28): StartEffect(OOB, 5) starts the out-of-bounds static, full at its end as free skate's;
     /// ResetEffect(OOB) clears it and leaves a fade in progress alone. Before, OOB was only logged.
@@ -2272,6 +2526,13 @@ pub(crate) mod tests {
         assert!(rt.hud.waiting && rt.due().is_none(), "waiting for skaters");
         rt.release(&[1, 0, 1]);
         assert!(rt.due().is_none(), "one console is not there yet");
+        // Audit 11-09: one that never gets there holds the others SYNC_WAIT at most.
+        let mut stuck: Rt<u8> = Rt::new(0, 3, 0.);
+        stuck.online = true;
+        stuck.sync();
+        stuck.now = Rt::<u8>::SYNC_WAIT;
+        stuck.release(&[1, 0, 1]);
+        assert!(!stuck.hud.waiting, "the wait ends without it");
         rt.release(&[1, 1, u32::MAX]);
         assert!(!rt.hud.waiting && rt.due() == Some(0.), "a player who left holds no one up");
         let mut hot_seat: Rt<u8> = Rt::new(0, 2, 0.);
@@ -2394,9 +2655,26 @@ pub(crate) mod tests {
     #[test]
     fn strings_fill_as_the_formatter_does() {
         let p = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let fill = |format: &str, params: &[String]| fill_with(format, params, &|id| id.to_owned(), None);
         assert_eq!(fill("{0:s} is Leading the Round: {1:points} pts", &p(&["P1", "12345"])), "P1 is Leading the Round: 12,345 pts");
         assert_eq!(fill("Score Set: {0:points}", &p(&["999"])), "Score Set: 999");
         assert_eq!(fill("{0:s}, your turn!", &p(&[])), ", your turn!");
+        // Review 11-08 N1: the online modes' text keeps a distance's bare parameter, as before B3c (their strings carry
+        // no unit strings).
+        assert_eq!(fill("{0:distance.1}", &p(&["12.3"])), "12.3");
+    }
+
+    /// B3c (Follow the Leader's objective line, ID_CHALLENGE_FTL_FAILURE "Stay within {0:distance.1}"): a distance
+    /// parameter goes through {0:distance} (0x824FE848): the number to its places, then the unit's text (metres, or
+    /// x3.0 feet in imperial).
+    #[test]
+    fn a_distance_parameter_takes_its_places_and_unit() {
+        let strings = [("F", "Stay within {0:distance.1}"), ("P", "{0:distance.1}"), ("ID_COMMON_METRIC_DISTANCE", "m"), ("ID_COMMON_METRIC_NEW_FEET", "ft")];
+        let strings = strings.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        let data = ModeData { root: PathBuf::new(), rows: BTreeMap::new(), strings, intros: HashMap::new() };
+        assert_eq!(data.fmt_units(&Text { id: "F".into(), params: vec!["100".into()] }, Some(false)), "Stay within 100.0 m");
+        assert_eq!(data.fmt_units(&Text { id: "P".into(), params: vec!["21.437000".into()] }, Some(false)), "21.4 m");
+        assert_eq!(data.fmt_units(&Text { id: "F".into(), params: vec!["100".into()] }, Some(true)), "Stay within 300.0 ft");
     }
 
     /// The oracle's natives for every S3 mode graph: the stategraph (handlers by `-- [state] message`, ChangeState

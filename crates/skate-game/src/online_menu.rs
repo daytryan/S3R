@@ -582,11 +582,7 @@ fn act(action: PlayerAction, person: player_list::Person, ui: &mut OnlineUi, net
             ui.requests.push(OnlineRequest::MoveTeam(actor));
             return false;
         }
-        (HideGraphics | ShowGraphics, Some(actor)) => {
-            crate::custom_graphic::toggle_hidden(actor);
-            return false;
-        }
-        (Mute | Unmute | HidePlayer | ShowPlayer | Block | Unblock, _) => {
+        (Mute | Unmute | HidePlayer | ShowPlayer | Block | Unblock | HideModel | ShowModel | HideGraphics | ShowGraphics, _) => {
             player_list::pick(action, &person);
             return false;
         }
@@ -643,9 +639,14 @@ pub(crate) fn interact(
     if ui.signed_in && !presence.available {
         ui.signed_in = false;
         roster.lines.push(("ID_ONLINE_DISCONNECT_FROM_EA_SERVER", String::new()));
-        // Audit 10-24: a Steam session and its searches end with it (the session kept running signed out).
-        if net.is_steam() {
+        // Audit 10-24: a Steam session and its searches end with it (the session kept running signed out). Audit 11-24
+        // (M3): the relay kept for the next session too (no session at all), and an open server browser.
+        if net.is_steam() || !net.active() {
             net.leave_steam();
+        }
+        if let (Some(list), Some(screens)) = (ui.list.take_if(|l| l.kind() == ListKind::Lobbies), screens.as_deref_mut()) {
+            list.close(screens);
+            ui.closed_this_frame = true;
         }
         // As sign_out: a queued pick would start the relay again, signed out.
         session.pending = None;
@@ -791,6 +792,7 @@ pub(crate) fn interact(
                     (None, Some(screens)) => {
                         let rows = if kind == ListKind::Lobbies {
                             ui.browser.open(&mut net, now);
+                            ui.browser.maps = menu.map_labels();
                             lobby_rows(ui, root, net.room_id())
                         } else {
                             list_rows(kind, &roster, &presence)

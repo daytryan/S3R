@@ -59,6 +59,10 @@ pub(crate) enum Node {
     GraphicLocation,
     /// Graphic Adjust (retail TattooUpper/LowerAdjust) for the upper (true) or lower body tattoo.
     TattooAdjust(bool),
+    /// Not retail (user 11-04): Custom Models, the player's models as a grid, the highlighted one worn on the skater.
+    Models,
+    /// One imported model (its place among the imports in Models): Wear, Rename, Delete.
+    Model(u16),
 }
 /// GraphicGrid kinds: list label and the library kind ("" = Custom Graphics, the designs saved from the Graphic Creator).
 const GRAPHIC_KINDS: [(&str, &str); 3] =
@@ -90,6 +94,14 @@ pub(crate) enum Act {
     DeleteSaved(&'static str, usize),
     /// Put save `n`'s share code (`share_code`) on the clipboard.
     CopyCode(&'static str, usize),
+    /// Custom Models: wear this model (None: the player's own skater) and leave.
+    WearModel(Option<String>),
+    /// Custom Models: type a new name for this imported model.
+    RenameModel(String),
+    /// Custom Models: ask, then delete this imported model.
+    DeleteModel(String),
+    /// Custom Models: import a model (the importer's file picker).
+    ImportModel,
 }
 /// Not retail (user 10-11, item 31): a colour row's colour wheel.
 #[derive(Clone, Debug, PartialEq)]
@@ -1182,7 +1194,9 @@ pub(crate) fn build(node: Node, c: &Customiser, parts: &Parts, art: &Art) -> Bui
             let zones = graphic_zones(parts, worn);
             if let Some(&zone) = zones.first() {
                 let next = if zones.len() > 1 { Node::GraphicLocation } else { Node::GraphicKind(zone) };
-                list.push(open("ID_CAC_ADD_GRAPHIC", next, "ID_CAC_SLAPPYS_MERCH_DESC"));
+                // Not retail (its row shows the page's Merchandise words): the one sign on the way that the item's
+                // own graphics are made in here.
+                list.push(open("ID_CAC_ADD_GRAPHIC", next, "#Brand and team logos, or make your own in Custom Graphics."));
             }
             (if board && label == "Deck" { "ID_CUSTOM_EDITDECK" } else { "ID_CAC_WEAR_STYLES_TITLE" }, Mode::Morph, "ID_COMMON_ACCEPT", "#")
         }
@@ -1256,6 +1270,8 @@ pub(crate) fn build(node: Node, c: &Customiser, parts: &Parts, art: &Art) -> Bui
             ));
             ("ID_CAC_SKATE_STYLE_TITLE", Mode::Style, "ID_COMMON_ACCEPT", "#")
         }
+        // The Custom Models pages list the player's models, which only create_skater has (build_models).
+        Node::Models | Node::Model(_) => return build_models(node, &[], ""),
     };
     let (rows, acts): (Vec<Row>, Vec<Act>) = list.into_iter().unzip();
     let index = index.unwrap_or(0).min(rows.len().saturating_sub(1));
@@ -1622,11 +1638,13 @@ mod tests {
         sim.choose(back);
         assert_eq!(sim.top(), Node::GraphicKind("back"));
         assert_eq!(sim.c.draft["graphics"], json!({"back": {"logo": logo}}), "moved, re-seeded, and the only one");
-        // Graphics hides B and retail's B handler (0x825fc768) ignores it there: nothing moves.
+        // Not retail (its B handler, 0x825fc768, ignores B on Graphics): B goes back to Graphic Location, the logo
+        // staying where it was moved.
         let moved = sim.c.draft.clone();
         sim.press(Key::Back);
-        assert_eq!((sim.top(), &sim.c.draft), (Node::GraphicKind("back"), &moved), "B is ignored on Graphics");
-        // Its way out: a logo, then Graphic Adjust's A.
+        assert_eq!((sim.top(), &sim.c.draft), (Node::GraphicLocation, &moved), "B on Graphics goes back a page");
+        sim.choose(back);
+        // The other way out: a logo, then Graphic Adjust's A.
         into(&mut sim, |n| matches!(n, Node::GraphicGrid(..)));
         sim.choose(1);
         assert_eq!(sim.top(), Node::Graphic("back"));
@@ -1643,14 +1661,14 @@ mod tests {
             assert_eq!(sim.top(), garment, "B is ignored on Edit Clothing");
         }
 
-        // B on the grid (B shown) drops its preview and goes back; on Graphics it is ignored.
+        // B on the grid (B shown) drops its preview and goes back; on Graphics it goes back again.
         into(&mut sim, |n| matches!(n, Node::GraphicGrid(..)));
         let entered = sim.c.draft.clone();
         sim.press(Key::Right);
         assert_ne!(sim.c.draft, entered, "highlighting a logo previews it");
-        for stays_on in [Node::GraphicKind("front"), Node::GraphicKind("front")] {
+        for lands_on in [Node::GraphicKind("front"), Node::GraphicLocation] {
             sim.press(Key::Back);
-            assert_eq!(sim.top(), stays_on);
+            assert_eq!(sim.top(), lands_on);
         }
         assert_eq!(sim.c.draft, entered, "B on the grid put the worn logo back");
 
@@ -2695,5 +2713,156 @@ mod colour_wheel_tests {
         let friend = crate::team_select::sanitize_friend(&serde_json::to_vec(&c.draft).unwrap()).unwrap();
         assert_eq!(friend["grip"], c.draft["grip"], "a friend's copy keeps the grip");
         assert_eq!(parts.resolve(&friend).unwrap()["grip"], c.draft["grip"]);
+    }
+}
+
+/// Import `i` among the Custom Models rows (Node::Model's number).
+pub(crate) fn model_at(models: &[crate::custom_models::MenuEntry], i: u16) -> Option<&crate::custom_models::MenuEntry> {
+    models.iter().filter(|m| m.imported).nth(usize::from(i))
+}
+/// The Import Model row's line while no import has said anything.
+const IMPORT_HINT: &str = "#Import an FBX, GLB, glTF or VRM model, or drag its file onto the game window.";
+/// The Import Model tile's picture (create_skater adds it when Custom Models opens).
+pub(crate) const IMPORT_TILE: &str = "custom-models/import";
+/// IMPORT_TILE's size: the importer's preview tiles' (library_import.thumbnail).
+pub(crate) const IMPORT_TILE_SIZE: [u32; 2] = [256, 320];
+/// IMPORT_TILE's pixels, RGBA rows: a light + 80 px across, 13 thick, on the imports' tile colour (the importer's
+/// preview background).
+pub(crate) fn import_tile_rgba() -> Vec<u8> {
+    let [w, h] = IMPORT_TILE_SIZE;
+    let plus = |x: u32, y: u32| {
+        let (dx, dy) = (x.abs_diff(w / 2), y.abs_diff(h / 2));
+        (dx < 40 && dy < 7) || (dx < 7 && dy < 40)
+    };
+    (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .flat_map(|(x, y)| if plus(x, y) { [230, 236, 244, 255] } else { [14, 19, 28, 255] })
+        .collect()
+}
+/// Custom Models pages (user 11-04): `models` as custom_models lists them, `status` the import's line. Not retail: a
+/// thumbnail grid like the clothing grids (Import Model with a +, Default Skater, then the player's imports; no pros or
+/// specials, user 11-05: they're the game's own), and an import's own page (Wear, Rename, Delete). Names are the
+/// player's, shown as written.
+pub(crate) fn build_models(node: Node, models: &[crate::custom_models::MenuEntry], status: &str) -> Built {
+    use crate::apt_text::literal;
+    let mut list: Vec<(Row, Act)> = Vec::new();
+    let mut index = 0;
+    let (title, mode) = if let Node::Model(i) = node {
+        let model = model_at(models, i);
+        if let Some(m) = model {
+            list.push((row("#Wear", "", "#Wear it"), Act::WearModel(Some(m.id.clone()))));
+            list.push((row("#Rename", "", "#Give it a new name"), Act::RenameModel(m.id.clone())));
+            list.push((row("#Delete", "", "#Throw it away"), Act::DeleteModel(m.id.clone())));
+        }
+        (model.map_or_else(String::new, |m| literal(&m.name)), Mode::List)
+    } else {
+        let line = if status.is_empty() { IMPORT_HINT.to_owned() } else { literal(status) };
+        list.push((Row { text: "#Import Model".into(), kind: "none", thumbnail: IMPORT_TILE.into(), description: line, ..Default::default() }, Act::ImportModel));
+        let own = "#Your own skater, as Edit Skater dresses it";
+        list.push((Row { text: "#Default Skater".into(), kind: "none", description: own.into(), ..Default::default() }, Act::WearModel(None)));
+        // The Default Skater is what is worn while no model is.
+        index = 1;
+        for (i, m) in models.iter().filter(|m| m.imported).enumerate() {
+            if m.worn {
+                index = list.len();
+            }
+            let name = literal(&m.name);
+            let act = Act::Open(Node::Model(i as u16));
+            list.push((Row { text: name.clone(), kind: "owned", thumbnail: m.thumbnail.clone(), description: name, panel: "owned", ..Default::default() }, act));
+        }
+        ("#Custom Models".to_owned(), Mode::Thumbs)
+    };
+    let (rows, acts): (Vec<Row>, Vec<Act>) = list.into_iter().unzip();
+    Built {
+        page: Page { title, mode, rows, index, accept: "ID_COMMON_SELECT".into(), back: "ID_COMMON_BACK".into() },
+        acts,
+        frame: Frame::Body,
+        strip: None,
+    }
+}
+
+#[cfg(test)]
+mod models_tests {
+    use super::*;
+    use crate::custom_models::MenuEntry;
+    fn entries() -> Vec<MenuEntry> {
+        vec![
+            MenuEntry { id: "p".repeat(64), name: "Danny Way".into(), thumbnail: "C:/lib/p/preview.png".into(), imported: false, worn: false },
+            MenuEntry { id: "a".repeat(64), name: "Alien".into(), thumbnail: "C:/lib/a/preview.png".into(), imported: true, worn: true },
+        ]
+    }
+    #[test]
+    fn the_models_grid_lists_import_default_then_only_the_imports_with_png_tiles() {
+        let built = build_models(Node::Models, &entries(), "");
+        let names: Vec<_> = built.page.rows.iter().map(|r| r.text.as_str()).collect();
+        // Names are the player's: shown exactly as written, never looked up as string ids. No pros or specials (user
+        // 11-05): they're the game's own skaters, not custom models.
+        let alien = crate::apt_text::literal("Alien");
+        assert_eq!(names, ["#Import Model", "#Default Skater", alien.as_str()]);
+        assert_eq!(built.page.mode, Mode::Thumbs);
+        assert_eq!(built.page.rows[2].thumbnail, "C:/lib/a/preview.png");
+        assert_eq!(built.page.index, 2, "the worn model is highlighted");
+        assert!(matches!(built.acts[0], Act::ImportModel));
+        assert!(matches!(&built.acts[1], Act::WearModel(None)));
+        assert!(matches!(built.acts[2], Act::Open(Node::Model(0))));
+    }
+    /// User 11-05: a + in the middle of the Import Model tile, on the imports' tile colour, says "add a model".
+    #[test]
+    fn the_import_tile_is_a_plus() {
+        let built = build_models(Node::Models, &entries(), "");
+        assert_eq!(built.page.rows[0].thumbnail, IMPORT_TILE);
+        let [w, h] = IMPORT_TILE_SIZE;
+        let pixels = import_tile_rgba();
+        assert_eq!(pixels.len(), (w * h * 4) as usize);
+        let at = |x: u32, y: u32| pixels[((y * w + x) * 4) as usize..][..4].to_vec();
+        let (plus, tile) = (vec![230, 236, 244, 255], vec![14, 19, 28, 255]);
+        assert_eq!(at(w / 2, h / 2), plus, "the middle is the +");
+        assert_eq!((at(w / 2 - 30, h / 2), at(w / 2, h / 2 + 30)), (plus.clone(), plus), "its arms");
+        assert_eq!(at(w / 2 - 30, h / 2 - 30), tile, "between its arms is the tile");
+        assert_eq!((at(0, 0), at(w / 2 - 50, h / 2)), (tile.clone(), tile), "it's little: the tile all round it");
+    }
+    #[test]
+    fn a_model_page_offers_rename_and_delete_only_for_imports() {
+        let built = build_models(Node::Model(0), &entries(), "");
+        let names: Vec<_> = built.page.rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(names, ["#Wear", "#Rename", "#Delete"]);
+        assert_eq!(built.page.title, crate::apt_text::literal("Alien"));
+        assert!(matches!(&built.acts[0], Act::WearModel(Some(id)) if *id == "a".repeat(64)));
+        assert!(matches!(&built.acts[1], Act::RenameModel(id) if *id == "a".repeat(64)));
+        assert!(matches!(&built.acts[2], Act::DeleteModel(id) if *id == "a".repeat(64)));
+    }
+    #[test]
+    fn the_import_row_shows_the_import_status() {
+        let built = build_models(Node::Models, &entries(), "Alien is ready.");
+        assert_eq!(built.page.rows[0].description, crate::apt_text::literal("Alien is ready."));
+        let idle = build_models(Node::Models, &entries(), "");
+        assert!(idle.page.rows[0].description.contains("drag"), "says a file can be dragged in");
+    }
+    /// Offline look check (plan task 8 step 5): the grid and a model's page in the installed Create-a-Skater movie
+    /// (CREATE_SKATER_MANIFEST), tiles from a roster folder (SKATE_TEST_ROSTER, its entries/<id>/preview.png), written
+    /// to CREATE_SKATER_OUT.
+    #[test]
+    #[ignore = "requires the installed Create-a-Skater screen and a native roster"]
+    fn the_custom_models_pages_render() {
+        use crate::create_skater_runtime::tests::{installed, render_page_to_png};
+        let Some((_, root, mut runtime)) = installed() else { panic!("CREATE_SKATER_MANIFEST") };
+        let roster = std::path::PathBuf::from(std::env::var("SKATE_TEST_ROSTER").unwrap()).join("entries");
+        let mut models: Vec<MenuEntry> = std::fs::read_dir(&roster)
+            .unwrap()
+            .flatten()
+            .take(8)
+            .map(|e| {
+                let manifest: Value = serde_json::from_slice(&std::fs::read(e.path().join("manifest.json")).unwrap()).unwrap();
+                let name = manifest["name"].as_str().unwrap_or("?").to_owned();
+                let thumbnail = e.path().join("preview.png").to_string_lossy().into_owned();
+                MenuEntry { id: e.file_name().to_string_lossy().into_owned(), name, thumbnail, imported: false, worn: false }
+            })
+            .collect();
+        (models[0].imported, models[0].worn, models[0].name) = (true, true, "My Model".into());
+        let out = std::path::PathBuf::from(std::env::var("CREATE_SKATER_OUT").unwrap_or_else(|_| ".".into()));
+        let grid = build_models(Node::Models, &models, "My Model is ready.").page;
+        assert!(!render_page_to_png(&mut runtime, &root, grid, 40, &[], &out.join("cas-models.png")).is_empty());
+        let page = build_models(Node::Model(0), &models, "").page;
+        assert!(!render_page_to_png(&mut runtime, &root, page, 40, &[], &out.join("cas-model-page.png")).is_empty());
     }
 }

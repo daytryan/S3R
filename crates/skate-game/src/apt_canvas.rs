@@ -4,7 +4,7 @@
 //! large optional image sets (part thumbnails) only pay for what they show.
 use crate::{
     apt_scene::{Draw, Vertex},
-    scoring_hud::{ColorTransform, HudComposite, HudMaterial},
+    scoring_hud::{ColorTransform, HudComposite, HudMaterial, HudWarp},
 };
 use bevy::{
     asset::RenderAssetUsages,
@@ -142,6 +142,12 @@ fn reach_window_edges(draw: &Draw) -> Option<Draw> {
         ..draw.clone()
     })
 }
+/// The stage rect a canvas shows on a `width` x `height` window under ScalingMode::AutoMin (the 1280x720 stage centred,
+/// the longer axis extended): offset x, y, size x, y.
+pub(crate) fn stage_view(width: f32, height: f32) -> Vec4 {
+    let (w, h) = (1280f32.max(720. * width / height.max(1.)), 720f32.max(1280. * height / width.max(1.)));
+    Vec4::new(640. - w / 2., 360. - h / 2., w, h)
+}
 /// System-font glyph textures one canvas keeps (~16 KB of GPU memory each).
 const GLYPH_TEXTURES: usize = 1024;
 /// C1: system glyphs (other players' text) hold at most [`GLYPH_TEXTURES`] of a canvas's textures; loading one more
@@ -152,6 +158,26 @@ fn make_room<T>(textures: &mut BTreeMap<String, T>, path: &str) {
     if is_glyph(path) && textures.keys().filter(|k| is_glyph(k)).count() >= GLYPH_TEXTURES {
         textures.retain(|k, _| !is_glyph(k));
     }
+}
+/// APT-GAMMA (lead 11-09): what an APT canvas draws from and into, as the scoring HUD's: its textures (the movie's files,
+/// host-filled pictures and video frames) and its target. Texels as stored, so the colour transform (hud_render.wgsl)
+/// and every blend work on gamma values as retail's do (the canvas camera's GammaBlend::Main); the composite writes them
+/// as they are into the presentation camera's gamma UI pass.
+pub(crate) const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
+/// The texture `path` under `root` (sized as [`texture_bytes`] reads it) as an image in `format`: [`FORMAT`] for a
+/// canvas to draw, the sRGB format for a native UI node (the Start menu's dimmer vignette).
+pub(crate) fn load_image(root: &Path, path: &str, size: [u32; 2], format: TextureFormat) -> Result<Image, String> {
+    let (bytes, size) = texture_bytes(root, path, size)?;
+    if size[0] == 0 || size[1] == 0 || bytes.len() != size[0] as usize * size[1] as usize * 4 {
+        return Err(format!("Invalid texture size {path}"));
+    }
+    Ok(Image::new(
+        Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        TextureDimension::D2,
+        bytes,
+        format,
+        RenderAssetUsages::RENDER_WORLD,
+    ))
 }
 pub(crate) struct Canvas {
     root: PathBuf,
@@ -167,6 +193,26 @@ pub(crate) struct Canvas {
     drawn: Option<u64>,
 }
 impl Canvas {
+    /// STAGE1-E2E: a canvas that draws nothing, for screens run with no window (skate3_career::e2e).
+    #[cfg(test)]
+    pub(crate) fn headless(root: PathBuf, layer: usize) -> Self {
+        Self {
+            root,
+            layer,
+            textures: BTreeMap::new(),
+            target: Handle::default(),
+            composite: Handle::default(),
+            camera: Entity::PLACEHOLDER,
+            active: false,
+            rebind_after_resize: false,
+            slots: Slots::default(),
+            drawn: None,
+        }
+    }
+    /// The folder its movie's files load from.
+    pub(crate) fn root(&self) -> &std::path::Path {
+        &self.root
+    }
     pub fn new(
         commands: &mut Commands,
         images: &mut Assets<Image>,
@@ -176,12 +222,7 @@ impl Canvas {
         layer: usize,
         order: isize,
     ) -> Self {
-        let mut image = Image::new_target_texture(
-            window.physical_width().max(1),
-            window.physical_height().max(1),
-            TextureFormat::Rgba8UnormSrgb,
-            None,
-        );
+        let mut image = Image::new_target_texture(window.physical_width().max(1), window.physical_height().max(1), FORMAT, None);
         // Perf 10-18: the GPU draws it; a zeroed CPU copy only cost RAM (~8 MB each at 1080p, 22+ canvases) and its
         // upload at startup and on every resize.
         image.data = None;
@@ -202,9 +243,11 @@ impl Canvas {
                 RenderTarget::Image(target.clone().into()),
                 RenderLayers::layer(layer),
                 Msaa::Off,
+                // APT-GAMMA: its main texture is FORMAT too, so every pass blends in gamma (vendor/README.md).
+                bevy::render::view::GammaBlend::Main,
             ))
             .id();
-        let composite = composites.add(HudComposite { image: target.clone() });
+        let composite = composites.add(HudComposite { image: target.clone(), ..default() });
         Self {
             root,
             layer,
@@ -226,19 +269,23 @@ impl Canvas {
             ..OrthographicProjection::default_2d()
         }));
     }
+    /// Tilt the composite as a 3D HUD layer: `screen_from_stage` maps a flat stage point to where it shows (homogeneous);
+    /// None draws it flat. Written only on a change (a material write rebinds it).
+    pub fn set_warp(&self, composites: &mut Assets<HudComposite>, window: &Window, screen_from_stage: Option<Mat3>) {
+        let warp = screen_from_stage.map_or_else(HudWarp::default, |h| HudWarp {
+            inverse: h.inverse(),
+            view: stage_view(window.width(), window.height()),
+            on: 1,
+        });
+        if composites.get(&self.composite).is_some_and(|c| c.warp != warp)
+            && let Some(c) = composites.get_mut(&self.composite)
+        {
+            c.warp = warp;
+        }
+    }
     /// Eagerly load (and validate) a texture, e.g. at setup.
     pub fn preload(&mut self, images: &mut Assets<Image>, path: &str, size: [u32; 2]) -> Result<Handle<Image>, String> {
-        let (bytes, size) = texture_bytes(&self.root, path, size)?;
-        if size[0] == 0 || size[1] == 0 || bytes.len() != size[0] as usize * size[1] as usize * 4 {
-            return Err(format!("Invalid texture size {path}"));
-        }
-        let handle = images.add(Image::new(
-            Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-            TextureDimension::D2,
-            bytes,
-            TextureFormat::Rgba8UnormSrgb,
-            RenderAssetUsages::RENDER_WORLD,
-        ));
+        let handle = images.add(load_image(&self.root, path, size, FORMAT)?);
         self.textures.insert(path.into(), Some(handle.clone()));
         self.drawn = None;
         Ok(handle)

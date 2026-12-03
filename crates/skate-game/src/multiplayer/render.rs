@@ -139,7 +139,6 @@ pub(super) fn spawn(
         }
     }
     if net.lobby.is_none() {
-        crate::custom_graphic::forget_hidden();
         // A left lobby's design textures, once their skaters' materials are gone (a few frames).
         // ponytail: checked every offline frame; the cache is a few local sides then.
         // Puppets wear REMOTE_SIZE sides too, but a worn one is kept.
@@ -190,7 +189,8 @@ pub(super) fn spawn(
         }
         // 3.2: Settings > Audio > Custom Models (and Hide / Block): their own model never reaches the gltf loader;
         // their stock skater shows instead.
-        let blocked = matches!(look, Some(Look::Native(_) | Look::Imported(_))) && puppet.is_none() && !crate::player_list::models(id);
+        // Custom models (user 11-04): imports only; pros' models ship with every copy, nothing downloads.
+        let blocked = matches!(look, Some(Look::Imported(_))) && puppet.is_none() && !crate::player_list::models(id);
         if blocked {
             key = [0; 32];
         }
@@ -224,7 +224,7 @@ pub(super) fn spawn(
             Look::Outfit(profile) => match parts.resolve(&profile) {
                 Ok(p) => Look::Outfit(p),
                 Err(e) => {
-                    warn!("Remote outfit: {e}");
+                    warn!("Remote outfit: {}", super::appearance::one_line(&e));
                     Look::Stock
                 }
             },
@@ -287,6 +287,9 @@ pub(super) fn spawn(
             } else if path == "private/skater.glb" {
                 // perf 10-19: the stock skater, as assets.rs and world.rs load it.
                 crate::customiser_parts::load_gltf(&server, scene, false)
+            } else if path.starts_with("characters://") {
+                // A model from this player's library: as custom_models loads the one they wear (RAM work 11-07).
+                crate::customiser_parts::load_gltf(&server, scene, true)
             } else {
                 server.load(scene)
             };
@@ -404,7 +407,7 @@ fn bind(
             // Face joints (past the skater's bones) hold their bind: network poses never carry them.
             Ok(b) => b.online_bindings().into_iter().filter(|&(_, bone, _)| bone < skater_bones.len()).collect::<Vec<_>>(),
             Err(e) => {
-                warn!("Remote appearance rejected: {e}");
+                warn!("Remote appearance rejected: {}", super::appearance::one_line(&e));
                 commands.entity(p.root).despawn();
                 skin.pending = None;
                 continue;
@@ -664,11 +667,56 @@ fn dense<T: PartialEq>(buffer: &Buffer<T>, span: f64) -> bool {
 fn hand_over(skin: &mut RemoteSkin, waited: f64) -> Option<bool> {
     let ready = dense(&skin.roots, HANDOVER_SPAN)
         && (skin.cameras.samples.is_empty() || dense(&skin.cameras, HANDOVER_SPAN))
-        && (skin.bindings.is_empty() || dense(&skin.poses, HANDOVER_SPAN));
+        // A bound skin with no pose sends no usable bones (take_poses): nothing to wait for.
+        && (skin.bindings.is_empty() || skin.poses.samples.is_empty() || dense(&skin.poses, HANDOVER_SPAN));
     (ready || waited > HANDOVER_WAIT).then(|| {
         skin.clock.restart();
         ready
     })
+}
+
+/// A teleport (multiplayer::push_root): the skater's samples start again from its new place.
+fn teleported(skin: &mut RemoteSkin, epoch: u64, loopback: bool) {
+    skin.positions = Buffer::default();
+    skin.roots = Buffer::default();
+    // Audit 11-24 (M-M1): its last pose stays until the next comes (emptied, the stock idle flashed meanwhile).
+    let last = skin.poses.samples.pop_back();
+    skin.poses.samples.clear();
+    skin.poses.samples.extend(last);
+    skin.cameras = Buffer::default();
+    skin.clock = Clock::for_connection(loopback);
+    skin.epoch = epoch;
+}
+/// Each new animation sample of `poses` on the skin's bindings: resolved once; physics arrivals never duplicate it.
+fn take_poses(skin: &mut RemoteSkin, poses: &VecDeque<VisualPose>, skins: &RemoteSkins) {
+    let basis = Mat4::from_cols(Vec4::X, -Vec4::Z, Vec4::Y, Vec4::W);
+    for sample in poses {
+        // Audit 11-24 (M-M6): no bones we can use (another build's skeleton): nothing held, so present loops the idle.
+        if sample.bones.is_empty()
+            || skin
+                .poses
+                .samples
+                .back()
+                .is_some_and(|p| p.time >= sample.captured)
+        {
+            continue;
+        }
+        let g = globals(&sample.bones, skins);
+        let locals: Vec<Transform> = skin
+            .bindings
+            .iter()
+            .map(|&(_, i, parent)| {
+                Transform::from_matrix(
+                    parent
+                        .map_or(g[i] * basis, |p| (g[p] * basis).inverse() * g[i] * basis),
+                )
+            })
+            .collect();
+        let moved = skin.poses.samples.back().is_none_or(|p| p.value != locals);
+        if skin.poses.insert(sample.captured, locals) {
+            skin.clock.observe_sample(1, sample.captured, sample.received, moved);
+        }
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -692,23 +740,18 @@ fn present(
     // Edit Skater open online (user 10-16): the room is this player's alone, so the others aren't drawn in it.
     let editing = cas.is_some_and(|c| c.open);
     views.0.clear();
-    let basis = Mat4::from_cols(Vec4::X, -Vec4::Z, Vec4::Y, Vec4::W);
     let now = net.started.elapsed().as_secs_f64();
     // Our own camera (or a player not drawn here) needs no samples: the camera goes there at once.
     if watching.asked.is_none_or(|a| !net.remotes.contains_key(&a) || !skins.actors.contains_key(&a)) {
         watching.shown = watching.asked;
     }
+    let mut drawn = Vec::new();
     for (&id, remote) in &net.remotes {
         let Some(mut skin) = skins.actors.remove(&id) else {
             continue;
         };
         if skin.epoch != remote.epoch {
-            skin.positions = Buffer::default();
-            skin.roots = Buffer::default();
-            skin.poses = Buffer::default();
-            skin.cameras = Buffer::default();
-            skin.clock = Clock::for_connection(net.loopback);
-            skin.epoch = remote.epoch;
+            teleported(&mut skin, remote.epoch, net.loopback);
         }
         for sample in &remote.roots {
             if skin
@@ -733,33 +776,8 @@ fn present(
                 skin.cameras.insert(sample.captured, Transform::from_translation(Vec3::from_array(c.p)).with_rotation(Quat::from_array(c.q)));
             }
         }
-        // Each animation sample is resolved once; physics arrivals never duplicate it.
         if !skin.bindings.is_empty() {
-            for sample in &remote.poses {
-                if skin
-                    .poses
-                    .samples
-                    .back()
-                    .is_some_and(|p| p.time >= sample.captured)
-                {
-                    continue;
-                }
-                let g = globals(&sample.bones, &skins);
-                let locals: Vec<Transform> = skin
-                    .bindings
-                    .iter()
-                    .map(|&(_, i, parent)| {
-                        Transform::from_matrix(
-                            parent
-                                .map_or(g[i] * basis, |p| (g[p] * basis).inverse() * g[i] * basis),
-                        )
-                    })
-                    .collect();
-                let moved = skin.poses.samples.back().is_none_or(|p| p.value != locals);
-                if skin.poses.insert(sample.captured, locals) {
-                    skin.clock.observe_sample(1, sample.captured, sample.received, moved);
-                }
-            }
+            take_poses(&mut skin, &remote.poses, &skins);
         }
         if watching.asked == Some(id)
             && watching.shown != Some(id)
@@ -771,6 +789,7 @@ fn present(
             watching.shown = Some(id);
         }
         let time = skin.clock.step(now);
+        drawn.extend(time.map(|t| (id, t)));
         // Every player's camera rows are its own skater's gameplay camera, a spectator's too (multiplayer::sent_camera):
         // watching one shows its parked skater, as retail's spectate camera follows the skater picked (audit 10-30).
         if let Some((a, b, alpha)) = time.and_then(|t| skin.cameras.pair(t)) {
@@ -840,6 +859,13 @@ fn present(
             }
         }
         skins.actors.insert(id, skin);
+    }
+    // Audit 11-24 (M-I2): where each skater is drawn, for its collision proxies (multiplayer::proxy_age).
+    let at = Instant::now();
+    for (id, time) in drawn {
+        if let Some(remote) = net.remotes.get_mut(&id) {
+            remote.drawn = Some((time, at));
+        }
     }
     // Party Play's puppets stand where party_play puts them, in the idle, looping (user 10-25: posed once at bind, a
     // puppet stood in one frame forever, and in the bind pose once a piece of its outfit loaded again).
@@ -1328,5 +1354,50 @@ mod respawn_tests {
         }
         let skin = &app.world().resource::<RemoteSkins>().actors[&7];
         assert_eq!((skin.requested, skin.changed), (None, None), "the shown look is built again, without waiting for the cooldown");
+    }
+}
+
+#[cfg(test)]
+mod pose_tests {
+    use super::*;
+    /// A two-bone rig: bone 1 under bone 0, both at rest where their parent is.
+    fn skins() -> RemoteSkins {
+        RemoteSkins { reported: 0., actors: BTreeMap::new(), rest: vec![Mat4::IDENTITY; 2], parents: vec![-1, 0], board: None, trucks: [None; 2], wheel: None, left: false }
+    }
+    fn bound() -> RemoteSkin {
+        RemoteSkin { clock: Clock::for_connection(false), bindings: vec![(Entity::PLACEHOLDER, 0, None), (Entity::PLACEHOLDER, 1, Some(0))], ..Default::default() }
+    }
+    fn sample(captured: f64, bones: Vec<skate_net::Bone>) -> VisualPose {
+        VisualPose { captured, received: captured, bones, camera: None }
+    }
+    fn bone(y: f32) -> skate_net::Bone {
+        skate_net::Bone { index: 1, pose: skate_net::Pose { p: [0., y, 0.], q: [0., 0., 0., 1.] } }
+    }
+
+    /// Online audit 11-24 (M-M6): a player whose samples carry no bones we can use (another build's skeleton:
+    /// multiplayer empties them) stood frozen in the idle's first frame (each sample became the rest pose). Nothing is
+    /// buffered, so present loops the idle.
+    #[test]
+    fn a_skater_sending_no_usable_bones_plays_the_idle() {
+        let mut skin = bound();
+        take_poses(&mut skin, &[sample(1., vec![]), sample(1.05, vec![])].into(), &skins());
+        assert!(skin.poses.samples.is_empty(), "{} rest poses held", skin.poses.samples.len());
+        take_poses(&mut skin, &[sample(1.1, vec![bone(0.5)])].into(), &skins());
+        assert_eq!(skin.poses.samples.len(), 1, "a real pose still goes in");
+    }
+
+    /// Online audit 11-24 (M-M1): a teleport emptied the pose buffer, so the skater flashed the stock idle until its next
+    /// pose came. Its last pose stays until then; the old place's roots go (no slide).
+    #[test]
+    fn a_teleport_keeps_the_last_pose_until_the_next_arrives() {
+        let mut skin = bound();
+        take_poses(&mut skin, &[sample(1., vec![bone(0.5)]), sample(1.05, vec![bone(0.4)])].into(), &skins());
+        let last = skin.poses.samples.back().unwrap().value.clone();
+        skin.roots.insert(1.05, Transform::IDENTITY);
+        teleported(&mut skin, 1, false);
+        assert_eq!(skin.epoch, 1);
+        assert!(skin.roots.samples.is_empty(), "no slide from the old place");
+        let (a, b, _) = skin.poses.pair(2.).expect("a pose to hold, not the stock idle");
+        assert_eq!((&skin.poses.samples[a].value, a), (&last, b), "held: the last pose, unblended");
     }
 }

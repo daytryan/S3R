@@ -59,6 +59,8 @@ pub(crate) struct Vehicles {
     rendered_motion: BTreeMap<u64, interpolation::Motion>,
     posture: Posture,
     follow: Follow,
+    /// When another player's car was last removed, by owner ("@<peer>:<mod>"): that owner spawns none for a few seconds.
+    respawn: BTreeMap<String, std::time::Instant>,
 }
 
 /// Where the chase camera is looking, smoothed.
@@ -455,6 +457,7 @@ pub(super) fn clear(world: &mut World) {
         v.network_pose = None;
         v.simulation = Simulation::default();
         v.events.clear();
+        v.respawn.clear();
     });
 }
 fn ensure_ground(world: &World, v: &mut Vehicles) -> Result<(), String> {

@@ -21,6 +21,8 @@ from prepare_core_menu import CONSTRUCT_EVENT
 S = 'data/fe/source/screens/'
 MOVIES = {
     'challenge_signup': S + 'challenge/challenge_signup',
+    # The teleporters' YES / NO (HUD state 76 Teleporter): title and body from Popup.GetTeleporterPopup* (s1_teleporters).
+    'xgames_popup': S + 'popup/xgames_popup',
     'hud_tutorial_challenge_overlay': S + 'hud/hud_tutorial/hud_tutorial_challenge_overlay',
     # The overlay's loadMovie targets: the controller treatment and the gesture loops.
     'tutorial': S + 'tutorials/tutorial',
@@ -46,6 +48,11 @@ MOVIES = {
     # hudbase's hudink (depth 6, 'right') loads it; InkHUD.Play('objective', clip) plays its mInk: the black splatter
     # behind the objective HUD (hudobjective, depth 7).
     'inkbottomright': S + 'hudComponents/inkbottomright',
+    # The Hall of Meat card (BE state 24 MedicalBill, screen 44) and the X-ray it loadMovies into mcDynamicClip.
+    'medicalbill': S + 'hudComponents/medicalbill',
+    'skeleton': S + 'hudComponents/skeleton',
+    # The film overlay's 'film' component (RegisterUIComponent): the replay review's tint, REPLAY text and play icon.
+    'filmtreatment': S + 'hudComponents/filmtreatment',
     # The NIS state's tutorial screens (HUD overlay ids 55-62, 69, 70; table near 0x8309ef14, enter 0x82352018 ->
     # SetState(1) 0x8235266c): the controller treatment over the lesson and pro demo cutscenes.
     # Stems nis_<file> (the table's nis/tutorial_nis/<file>.swf).

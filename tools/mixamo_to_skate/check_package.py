@@ -76,7 +76,8 @@ def main():
         result = run(*arguments, invalid)
         response = json.loads(reply.read_text())
         assert result.returncode == 1 and response['status'] == 'error', response
-        assert 'FBX conversion failed' in response['message'], response
+        # The player reads one plain sentence; the parser's own words stay in detail (task 2, user 11-04).
+        assert response['code'] == 'broken-file' and 'FBX conversion failed' in response['detail'], response
         assert before == {p.relative_to(library): p.read_bytes() for p in library.rglob('*') if p.is_file()}
     print('Packaged importer: native runtime, GLB import, thumbnail and FBX failure passed.')
 

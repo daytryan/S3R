@@ -534,6 +534,92 @@ impl SignUps {
     }
 }
 
+/// A global teleporter (s1_teleporters.py -> challenges-skate1/teleporters.json): the X Games entrance, exit and ramp
+/// elevators, the Matrix Plaza elevators, the Plan B doors. Its text is the English the overlay and popup show.
+#[derive(Clone, Debug, PartialEq)]
+struct Teleporter {
+    name: String,
+    icon: String,
+    overlay: String,
+    title: String,
+    body: String,
+    /// Where YES lands: the spawn locator's child 0 (RepositionAI slot 0), as travel_to takes it.
+    to: [[f32; 4]; 4],
+    area: Aabb,
+}
+
+/// The teleporters' step `initial` (xgames-research.md 3): entering the trigger box shows the action overlay (state
+/// 16), leaving it takes it down; Y opens the YES / NO popup (INFERRED: as a sign-up's Y); YES with the player still
+/// in the box travels there (RepositionAI: no session marker, no streaming load). NO does nothing.
+#[derive(Default)]
+struct Teleporters {
+    rows: Vec<Teleporter>,
+    inside: BTreeSet<usize>,
+    /// The one whose overlay is up.
+    offer: Option<usize>,
+    /// Y asked for the popup; the screens open it.
+    ask: bool,
+    /// The popup's YES: `drive` travels.
+    go: bool,
+}
+impl Teleporters {
+    /// teleporters.json under the Skate 1 challenge data; none when an install predates it.
+    fn load(root: &std::path::Path) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Row {
+            name: String,
+            icon: String,
+            min: [f32; 3],
+            max: [f32; 3],
+            to: [[f32; 4]; 4],
+            overlay: String,
+            title: String,
+            body: String,
+        }
+        #[derive(Deserialize)]
+        struct File {
+            teleporters: Vec<Row>,
+            strings: BTreeMap<String, String>,
+        }
+        let bytes = match std::fs::read(root.join("teleporters.json")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("teleporters.json: {e}")),
+        };
+        let file: File = serde_json::from_slice(&bytes).map_err(|e| format!("teleporters.json: {e}"))?;
+        let text = |label: &str| file.strings.get(label).map_or_else(|| label.to_owned(), |t| t.replace('^', "\n"));
+        let rows = file.teleporters.iter().map(|r| Teleporter {
+            name: r.name.clone(),
+            icon: r.icon.clone(),
+            overlay: text(&r.overlay),
+            title: text(&r.title),
+            body: text(&r.body),
+            to: r.to,
+            area: Aabb { min: Vec3::from_array(r.min), max: Vec3::from_array(r.max) },
+        });
+        Ok(Self { rows: rows.collect(), ..default() })
+    }
+
+    /// One frame, as [`SignUps::update`]: a box just entered is offered while nothing else runs (`idle`); leaving the
+    /// offered box takes it away. A travel that lands in its partner's box (the exit lands in the city door's) offers
+    /// that one.
+    fn update(&mut self, root: Vec3, idle: bool) {
+        let probe = Aabb::probe(root);
+        let hits: BTreeSet<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].area.overlaps(&probe)).collect();
+        if let Some(&i) = hits.iter().find(|&&i| !self.inside.contains(&i)).filter(|_| idle) {
+            self.offer = Some(i);
+        }
+        if !idle || self.offer.is_some_and(|o| !hits.contains(&o)) {
+            (self.offer, self.ask, self.go) = (None, false, false);
+        }
+        self.inside = hits;
+    }
+
+    fn offered(&self) -> Option<&Teleporter> {
+        self.rows.get(self.offer?)
+    }
+}
+
 /// This frame's presses for the film menu.
 #[derive(Default, Clone, Copy)]
 struct Pad {
@@ -1136,6 +1222,7 @@ pub(crate) struct Skate1Challenge {
     /// The challenge the machine runs.
     running: Option<String>,
     signups: SignUps,
+    teleporters: Teleporters,
     films: Option<FilmMenu>,
     /// A sign-up or film the player just accepted, for `drive` to start.
     accepted: Option<String>,
@@ -1196,6 +1283,10 @@ pub(crate) struct Skate1Challenge {
     film_replay: Option<f64>,
     /// Learn > Skate 1 Tutorial was picked: `drive` plays or resumes the tutorial next frame ([`Resume`]).
     resume: bool,
+    /// The Hall of Meat bill's cameraman line, for `drive` to say (skate1_hall_of_meat).
+    pub(crate) hom_speech: Option<String>,
+    /// Lua's GetFEBonesBrokenCount (0x827abda0 -> 0x8231F8B8), from skate1_hall_of_meat each physics tick.
+    pub(crate) hom_bones: i64,
 }
 
 /// Bug 10-17 #23 (not retail, as the Skate 2 map's "Skate 2 Tutorial"): what Learn > Skate 1 Tutorial does.
@@ -1226,6 +1317,7 @@ impl Skate1Challenge {
             machine: None,
             running: None,
             signups: SignUps::default(),
+            teleporters: Teleporters::default(),
             films: None,
             accepted: None,
             holding: 0,
@@ -1261,6 +1353,8 @@ impl Skate1Challenge {
             screens_used: false,
             film_replay: None,
             resume: false,
+            hom_speech: None,
+            hom_bones: 0,
         }
     }
 
@@ -1517,15 +1611,22 @@ fn capture(
 ) {
     let Some(mut state) = state else { return };
     state.pressed = Pressed::default();
-    if state.idle() && !menu.is_some_and(|m| m.open) {
+    // An FE menu takes the presses in free skate too: the teleporter popup opens there (preview 11-04).
+    let menu_up = screens.is_some_and(|s| s.holds_menu());
+    if state.idle() && !menu_up && !menu.is_some_and(|m| m.open) {
         let pad = Pad { rb: nav.pressed & PAD_RB != 0, y: nav.pressed & PAD_Y != 0 || keys.just_pressed(KeyCode::KeyY) };
         let films = if pad.rb || state.films.is_some() { state.films_available() } else { Vec::new() };
+        // Y in a teleporter's box opens its popup (an open film menu takes Y first, as a sign-up does).
+        let teleport = pad.y && state.signups.offer.is_none() && state.films.is_none() && state.teleporters.offer.is_some();
         let accepted = if pad.y && state.signups.offer.is_some() {
             state.signups.offer.take()
+        } else if teleport {
+            None
         } else {
             film_menu(&mut state.films, &films, pad, time.delta_secs())
         };
-        if accepted.is_some() {
+        state.teleporters.ask |= teleport;
+        if accepted.is_some() || teleport {
             // S3R's Y also gets the skater off the board; Skate 1 has no dismount, so the press is the menu's
             // (swallow keeps it from gameplay until it's released).
             state.holding |= PAD_Y;
@@ -1537,7 +1638,7 @@ fn capture(
     }
     state.films = None;
     // Bug 5: a HUD FE menu (the film's end options) owns the controller too.
-    if !state.modal() && !screens.is_some_and(|s| s.holds_menu()) {
+    if !state.modal() && !menu_up {
         return;
     }
     let mut taken = 0;
@@ -1797,6 +1898,10 @@ pub(crate) fn drive(
                     state.strings = strings;
                     state.signups = SignUps::default();
                     state.rebuild_signups();
+                    state.teleporters = Teleporters::load(&state.root).unwrap_or_else(|error| {
+                        warn!("Skate 1 teleporters: {error}");
+                        Teleporters::default()
+                    });
                     // ROOT is two folders under the asset root; Skate1Ai joins its own folder.
                     if let Some(Err(error)) = state.root.ancestors().nth(2).map(|assets| ai.open(assets)) {
                         warn!("Skate 1 tutorial: {error}");
@@ -1827,6 +1932,10 @@ pub(crate) fn drive(
         skater.scoring.manuals_connect = connect;
     }
     let Some(data) = state.data.clone() else { return };
+    // The Hall of Meat bill's line (0x823538C0 -> 0x822ab198(speech, 31, line, 0)), on the dialog channel.
+    if let Some(key) = state.hom_speech.take() {
+        state.say_line(&key, &data, &mut commands, &mut audio);
+    }
     if let Err(error) = state.take_resume(&data) {
         state.stop_scene(&mut cutscene, &mut replay);
         state.fail(&error, &mut commands, &mut menu, &mut images);
@@ -1948,7 +2057,19 @@ pub(crate) fn drive(
     let m = &skater.animated_skeleton.roots.animation_to_world;
     let root = Vec3::new(m[3][0], m[3][1], m[3][2]);
     let idle = state.idle();
+    // A teleporter popup's YES with the player still in its box (the Lua's TriggerFlag): RepositionAI to its spawn
+    // locator's child 0.
+    if std::mem::take(&mut state.teleporters.go)
+        && let Some((name, to)) = state.teleporters.offered().map(|t| (t.name.clone(), t.to))
+    {
+        info!("Skate 1 teleporter: {name}");
+        if let Err(error) = skater.travel_to(to) {
+            warn!("Skate 1 teleporter {name}: {error}");
+        }
+    }
     state.signups.update(root, idle);
+    let free = idle && state.signups.offer.is_none();
+    state.teleporters.update(root, free);
     if let Some(name) = state.accepted.take() {
         if let Err(error) = state.start_challenge(&name) {
             state.stop_scene(&mut cutscene, &mut replay);
@@ -2257,8 +2378,16 @@ impl Skate1Challenge {
         }
         // Preview 4 (10-15): the type-3 offer's prompt was never shown.
         screens.sign_up_prompt(self.running.is_none() && self.signups.offer.is_some());
+        let teleporter = self.teleporters.offered().filter(|_| self.running.is_none() && self.signups.offer.is_none());
+        let prompt = teleporter.map(|t| (t.overlay.clone(), t.icon.clone()));
+        let shown = prompt.is_some();
+        screens.teleporter_prompt(prompt);
+        if std::mem::take(&mut self.teleporters.ask) && shown {
+            screens.open_teleporter_popup();
+        }
         // Free skate too: the minimap's offered-challenge icons (Facts.challenges).
         let events = frame(screens, &self.screen_facts());
+        self.teleporters.go |= events.contains(&crate::skate1_screens::Event::Teleport(true));
         self.next_frame.extend(events.iter().filter_map(screen_event));
         false
     }
@@ -2517,7 +2646,7 @@ fn screen_event(event: &crate::skate1_screens::Event) -> Option<Event> {
         S::Continue => "hudcontinue",
         S::Retry => "hudretry",
         S::DisplayExit => "postchallengedisplayexit",
-        S::ObjectiveComplete(_) | S::Indicator(_) | S::StartFilm(_) => return None,
+        S::ObjectiveComplete(_) | S::Indicator(_) | S::StartFilm(_) | S::Teleport(_) => return None,
     };
     Some(Event::new(name, json!({"PlayerID": PLAYER})))
 }
@@ -2562,7 +2691,8 @@ impl Skate1Challenge {
             player_regular: !skater.animation.goofy(),
             marker_sets: marker.map_or(0, |m| m.sets as u32),
             marker_uses: marker.map_or(0, |m| m.uses as u32),
-            // UNTRACED (P5 L13): no_skate_zone, line_timer_on and bones have no engine source. Fallback: false / 0.
+            bones: self.hom_bones,
+            // UNTRACED (P5 L13): no_skate_zone and line_timer_on have no engine source. Fallback: false.
             ..default()
         };
         facts.positions.insert(PLAYER, [m[3][0], m[3][1], m[3][2]]);
@@ -2803,6 +2933,12 @@ impl Skate1Challenge {
             ),
             // INFERRED: he_u1_film01's slot is set once its record is won.
             film01_done: self.progress.won.contains("he_u1_film01"),
+            teleporter: self.teleporters.offered().map(|t| crate::skate1_screens::TeleporterFacts {
+                overlay: t.overlay.clone(),
+                icon: t.icon.clone(),
+                title: t.title.clone(),
+                body: t.body.clone(),
+            }),
             ..default()
         };
         let kind = |name: &str| self.data.as_ref().and_then(|d| d.field(name, "ChallengeType")?.as_i64());
@@ -3217,6 +3353,98 @@ mod tests {
         signups.update(Vec3::ZERO, true);
         signups.update(Vec3::new(95., 0., 0.), true);
         assert_eq!(signups.offer.as_deref(), Some("he_u1_skate01"), "entered again");
+    }
+
+    /// Item 11 (user 11-04): the X Games door's box (xgames-research.md 2) and its partner inside the stadium.
+    fn x_games() -> Teleporters {
+        let door = |name: &str, min: Vec3, max: Vec3| Teleporter {
+            name: name.into(),
+            icon: "chal_xgames".into(),
+            overlay: format!("{name} overlay"),
+            title: format!("{name} title"),
+            body: format!("{name} body"),
+            to: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [8.18, -26.816, 1988.511, 1.]],
+            area: Aabb { min, max },
+        };
+        Teleporters {
+            rows: vec![
+                door("xgames_entrance", Vec3::new(452.327, -62.68, 1117.899), Vec3::new(463.564, -51.577, 1131.888)),
+                door("xgames_exit", Vec3::new(13.956, -27.706, 1984.853), Vec3::new(27.797, -16.602, 1992.168)),
+            ],
+            ..default()
+        }
+    }
+
+    /// Entering a teleporter's box offers it (the overlay), staying keeps it, leaving takes it away with any Y or YES
+    /// still pending; nothing is offered while a challenge runs; a travel that lands in another box offers that one.
+    #[test]
+    fn a_teleporter_box_offers_on_entry_and_leaving_takes_it_away() {
+        let mut t = x_games();
+        let door = Vec3::new(458., -60., 1124.);
+        t.update(Vec3::new(400., -60., 1124.), true);
+        assert_eq!(t.offer, None);
+        t.update(door, true);
+        assert_eq!(t.offered().map(|t| t.name.as_str()), Some("xgames_entrance"));
+        t.update(door + Vec3::X, true);
+        assert_eq!(t.offer, Some(0), "still inside");
+        (t.ask, t.go) = (true, true);
+        t.update(Vec3::new(400., -60., 1124.), true);
+        assert_eq!((t.offer, t.ask, t.go), (None, false, false), "left the box: no popup, no travel");
+        t.update(door, false);
+        assert_eq!(t.offer, None, "a challenge runs");
+        t.update(Vec3::new(400., -60., 1124.), true);
+        t.update(Vec3::new(20., -26.8, 1988.5), true);
+        assert_eq!(t.offered().map(|t| t.name.as_str()), Some("xgames_exit"), "landed inside the exit's box");
+    }
+
+    /// teleporters.json's labels resolve to its English; an install without the file has no teleporters.
+    #[test]
+    fn teleporters_load_their_english_and_none_without_the_file() {
+        let dir = std::env::temp_dir().join(format!("skate1-teleporters-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Teleporters::load(&dir).unwrap().rows.is_empty());
+        std::fs::write(
+            dir.join("teleporters.json"),
+            r#"{"map":"Skate_1_San_Vanelona","teleporters":[{"name":"xgames_entrance","type":2,"icon":"chal_xgames",
+                "min":[452.3,-62.7,1117.9],"max":[463.6,-51.6,1131.9],
+                "to":[[0,0,1,0],[0,1,0,0],[-1,0,0,0],[8.18,-26.816,1988.511,1]],
+                "overlay":"ID_O","title":"ID_T","body":"ID_B"}],
+              "strings":{"ID_O":"ENTER X-GAMES","ID_T":"ENTER X GAMES","ID_B":"Do you want to enter the X Games Stadium?"}}"#,
+        )
+        .unwrap();
+        let t = Teleporters::load(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        let door = &t.rows[0];
+        assert_eq!((door.overlay.as_str(), door.title.as_str()), ("ENTER X-GAMES", "ENTER X GAMES"));
+        assert_eq!(door.to[2][0], -1., "facing -x, into the stadium");
+        assert_eq!(door.area.max, Vec3::new(463.6, -51.6, 1131.9));
+    }
+
+    /// Preview 11-04 evening: the teleporter popup opens in free skate, where capture took only Y, so its YES / NO
+    /// never heard A, B or the d-pad. An FE menu up takes them in free skate too, away from gameplay.
+    #[test]
+    fn an_fe_menu_up_in_free_skate_takes_the_menu_presses() {
+        use bevy::ecs::system::RunSystemOnce;
+        let settings = std::env::temp_dir().join(format!("skate1-tutorial-popup-{}.json", std::process::id()));
+        let mut state = Skate1Challenge::new(PathBuf::new(), settings);
+        state.data = Some(Arc::new(mission_data()));
+        assert!(state.idle());
+        let mut screens = Skate1Screens::default();
+        screens.open_teleporter_popup();
+        screens.step_without_assets(&crate::skate1_screens::Facts::default());
+        assert!(screens.holds_menu());
+        let mut world = World::new();
+        world.insert_resource(state);
+        world.insert_resource(screens);
+        let mut nav = crate::customiser::Navigation::default();
+        nav.pressed = PAD_A | 2;
+        world.insert_resource(nav);
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.insert_resource(Time::<Virtual>::default());
+        world.run_system_once(capture).unwrap();
+        let pressed = world.resource::<Skate1Challenge>().pressed;
+        assert!(pressed.accept && pressed.down, "A and d-pad down reach the popup");
+        assert_eq!(world.resource::<crate::customiser::Navigation>().pressed, 0, "and not gameplay");
     }
 
     /// research 2.9 "Film menu": RB opens it only when a film is available (and nothing runs), RB cycles and resets

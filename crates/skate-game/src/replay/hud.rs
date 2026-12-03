@@ -1251,7 +1251,8 @@ fn load_pending(
     if let Some(entry) = needs_map(&loaded.header, current.as_deref()) {
         match transition.as_mut() {
             Some(transition) if !loaded.requested && loaded.since.elapsed() < LOAD_TIMEOUT => {
-                transition.request(entry);
+                // Spec 6.0: the replay's map load is not a career arrival.
+                transition.request_by(entry, crate::map_transition::Requester::Other);
                 loaded.requested = true;
             }
             _ => {

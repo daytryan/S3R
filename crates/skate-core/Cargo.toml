@@ -5,4 +5,5 @@ edition.workspace = true
 publish.workspace = true
 
 [dev-dependencies]
-skate-audio-core.workspace = true
+# The interpreter: the TU3 and Skate 2 physics oracles run the original code.
+skate-audio-core = { workspace = true, features = ["interpreter"] }

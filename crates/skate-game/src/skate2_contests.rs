@@ -783,9 +783,11 @@ impl Contest {
                     self.attempt_done();
                 }
             }
-            Event::Scored { player, points, object } if player < self.players.len() => match kind {
+            // Audit 11-09: a real score (3e38 twice summed to infinity, which no guest could read back: frozen).
+            Event::Scored { player, points, object } if player < self.players.len() && (0.0..=1e7).contains(&points) => match kind {
                 Kind::SpotBattle if playing && player == self.active => self.spot_scored(points),
-                Kind::OneUp if playing && player == self.active => self.one_up_scored(points, object),
+                // Audit 11-24: on one of the row's objects (an index past them, nobody could beat it there).
+                Kind::OneUp if playing && player == self.active && object.is_none_or(|o| o < self.rules.objects) => self.one_up_scored(points, object),
                 Kind::BestTrick | Kind::Jam if playing && !self.players[player].gone => self.contest_scored(player, points),
                 _ => {}
             },
@@ -2962,6 +2964,21 @@ pub(crate) mod tests {
         assert!(!said(&c).contains(&Say::Complete) && !said(&c).iter().any(|s| matches!(s, Say::Round(_) | Say::FinalRound)),
             "one round: no round message (ContestRounds.Count ~= 1)");
         assert!(!pause_disabled(&c), "complete enables the pause menu");
+    }
+
+    /// Audit 11-24: a 1-Up score on an object the row does not have (only a modified leader's game sends one; nobody
+    /// could beat it there) is dropped; one in range picks its object.
+    #[test]
+    fn a_one_up_score_on_an_object_the_row_lacks_is_dropped() {
+        let rules = Rules { kind: Kind::OneUp, time_limit: 20., num_to_win: 2, objects: 2, ..default() };
+        let mut c = Contest::new(rules, names(2), false);
+        c.start(0.);
+        c.tick(MOVE);
+        c.apply(Event::Started { player: 0 });
+        c.apply(on(0, 1000., Some(2)));
+        assert_eq!((c.stage, c.object, c.used.clone()), (Stage::Play { left: 20. }, None, vec![]), "object 2 of 0..2");
+        c.apply(on(0, 1000., Some(1)));
+        assert_eq!((c.object, c.used.clone()), (Some(1), vec![1]));
     }
 
     #[test]

@@ -3,13 +3,18 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
+import re
+
 import numpy as np
 
-from glb import ConversionError, Document, Writer, require, clean_node_transform
+from glb import ConversionError, Document, Writer, require, clean_node_transform, pack_gltf
+
+SUPPORTED = ('.fbx', '.glb', '.gltf', '.vrm')
 
 VERSION = 1
 MAP = {'hips':'HIPS', 'spine':'SPINE', 'spine1':'SPINE1', 'spine2':'SPINE3',
@@ -17,9 +22,13 @@ MAP = {'hips':'HIPS', 'spine':'SPINE', 'spine1':'SPINE1', 'spine2':'SPINE3',
 for side in ('left', 'right'):
     for part in ('shoulder', 'arm', 'forearm', 'hand', 'upleg', 'leg', 'foot', 'toebase'):
         MAP[side+part] = (side+part).upper()
-REQUIRED = set(MAP) - {'lefttoebase', 'righttoebase'}
+# Rigs with one or two torso bones leave spine1 (and spine2) to the stock rig.
+REQUIRED = set(MAP) - {'lefttoebase', 'righttoebase', 'spine1', 'spine2'}
 BOARD = {'SKATEBOARD_ROOT', 'TRUCK_FRONT', 'TRUCK_BACK', 'LEFT_WHEELFRONT',
          'RIGHT_WHEELFRONT', 'LEFT_WHEELBACK', 'RIGHT_WHEELBACK'}
+
+
+FIT_SLICE = 65536
 
 
 def sha(path):
@@ -27,21 +36,153 @@ def sha(path):
 
 
 def key(name):
-    # Mixamo prefixes may include a namespace number. Do not guess arbitrary rigs.
+    # Mixamo prefixes may include a namespace number.
     name = name.rsplit(':', 1)[-1].lower()
     return name
 
 
+# Common humanoid rigs (Mixamo, AccuRIG/Character Creator, Unreal, VRChat, Unity, Rigify, Biped) name the same body
+# parts differently; these words map to MAP's parts. Twist/roll/finger bones match none and fold into their parent.
+PARTS = {'shoulder':'shoulder', 'clavicle':'shoulder', 'collar':'shoulder',
+         'arm':'arm', 'upperarm':'arm',
+         'forearm':'forearm', 'lowerarm':'forearm', 'elbow':'forearm',
+         'hand':'hand', 'wrist':'hand',
+         'upleg':'upleg', 'upperleg':'upleg', 'thigh':'upleg',
+         'leg':'leg', 'lowerleg':'leg', 'calf':'leg', 'shin':'leg', 'knee':'leg',
+         'foot':'foot', 'ankle':'foot',
+         'toebase':'toebase', 'toe':'toebase', 'toes':'toebase', 'toe0':'toebase', 'ball':'toebase'}
+LOWER_LEG = {'lowerleg', 'calf', 'shin', 'knee'}
+UPPER_LEG = {'upleg', 'upperleg', 'thigh'}
+SPINE = re.compile(r'(spine|chest|upperchest|waist|torso|abdomen)\d*$')
+CENTRE = [(re.compile(r'(hips?|pelvis)$'), 'hips'), (re.compile(r'neck(twist)?\d*$'), 'neck'),
+          (re.compile(r'head$'), 'head')]
+VRM_BONES = {'hips':'hips', 'spine':'spine', 'chest':'spine', 'upperChest':'spine', 'neck':'neck', 'head':'head'}
+for _side in ('left', 'right'):
+    VRM_BONES.update({_side+'Shoulder':_side+'shoulder', _side+'UpperArm':_side+'arm',
+                      _side+'LowerArm':_side+'forearm', _side+'Hand':_side+'hand',
+                      _side+'UpperLeg':_side+'upleg', _side+'LowerLeg':_side+'leg',
+                      _side+'Foot':_side+'foot', _side+'Toes':_side+'toebase'})
+
+
+def bone_words(name):
+    """(side or None, joined words) of a bone name, without rig prefixes, separators or segment numbers."""
+    n = re.split(r'[:|]', name)[-1].strip().lower()
+    n = re.sub(r'^(mixamorig\d*|cc_base_|def-|bip0*1\s+|j_bip_)', '', n)
+    tokens = [t for t in re.split(r'[\s_.\-]+', n) if t and not t.isdigit()]
+    side, rest = None, []
+    for t in tokens:
+        if t in ('l', 'left', 'r', 'right'):
+            side = side or ('left' if t[0] == 'l' else 'right')
+        elif t != 'c':
+            rest.append(t)
+    word = ''.join(rest)
+    if side is None:
+        m = re.match(r'(left|right)(.+)$', word)
+        if m:
+            side, word = m.groups()
+    return side, word
+
+
+def is_mixamo(doc):
+    return any('mixamorig' in n.get('name', '').lower() for n in doc.doc['nodes'])
+
+
+def depth(doc, i):
+    d = 0
+    while i in doc.parents:
+        i, d = doc.parents[i], d+1
+    return d
+
+
+def topmost(doc, part, nodes):
+    """Of several bones naming one part, the one the others hang from (twist chains); unrelated ones are ambiguous."""
+    nodes = sorted(set(nodes), key=lambda i: depth(doc, i))
+    for i in nodes[1:]:
+        parent = doc.parents.get(i)
+        while parent is not None and parent != nodes[0]:
+            parent = doc.parents.get(parent)
+        require(parent == nodes[0], 'Ambiguous duplicated bone: '+part)
+    return nodes[0]
+
+
+def spine_chain(doc, nodes, hips=None):
+    """spine, spine1, spine2 from the torso bones, bottom to top (hierarchy depth, then distance from the hips):
+    with two, they map to spine and spine2."""
+    origin = doc.worlds[hips][:3, 3] if hips is not None else np.zeros(3)
+    chain = sorted(set(nodes), key=lambda i: (depth(doc, i), float(np.linalg.norm(doc.worlds[i][:3, 3]-origin))))
+    if not chain:
+        return {}
+    if len(chain) == 1:
+        return {'spine':chain[0]}
+    if len(chain) == 2:
+        return {'spine':chain[0], 'spine2':chain[1]}
+    return {'spine':chain[0], 'spine1':chain[len(chain)//2], 'spine2':chain[-1]}
+
+
+def vrm_bones(doc):
+    ext = doc.doc.get('extensions', {})
+    if 'VRMC_vrm' in ext:
+        bones = {b:v.get('node') for b, v in ext['VRMC_vrm'].get('humanoid', {}).get('humanBones', {}).items()}
+    elif 'VRM' in ext:
+        bones = {b.get('bone'):b.get('node') for b in ext['VRM'].get('humanoid', {}).get('humanBones', [])}
+    else:
+        return None
+    count = len(doc.doc['nodes'])
+    return {b:n for b, n in bones.items() if isinstance(n, int) and 0 <= n < count}
+
+
+def recognise(doc):
+    """MAP part -> node index for any of the common humanoid rigs (VRM's own bone list wins over names)."""
+    found, torso = {}, []
+    vrm = vrm_bones(doc)
+    if vrm is not None:
+        for bone, node in vrm.items():
+            part = VRM_BONES.get(bone)
+            if part == 'spine':
+                torso.append(node)
+            elif part:
+                found.setdefault(part, []).append(node)
+    else:
+        rigify = any(n.get('name', '').lower().startswith('def-spine') for n in doc.doc['nodes'])
+        words = {}
+        for i, n in enumerate(doc.doc['nodes']):
+            if 'mesh' in n or not n.get('name'):
+                continue
+            name = n['name']
+            if rigify and re.fullmatch(r'def-spine(\.\d+)?', name.lower()):
+                segment = int(name.split('.')[1]) if '.' in name else 0
+                part = {0:'hips', 4:'neck', 5:'neck', 6:'head'}.get(segment)
+                if part:
+                    found.setdefault(part, []).append(i)
+                elif segment <= 3:
+                    torso.append(i)
+                continue
+            side, word = bone_words(name)
+            if side and word in PARTS:
+                words.setdefault(side, []).append((word, i))
+            elif side is None:
+                if SPINE.fullmatch(word):
+                    torso.append(i)
+                for pattern, part in CENTRE:
+                    if pattern.fullmatch(word):
+                        found.setdefault(part, []).append(i)
+        for side, items in words.items():
+            present = {w for w, _ in items}
+            # VRChat-style "Left leg" + "Left knee": there "leg" is the thigh.
+            thigh_is_leg = bool(present & LOWER_LEG - {'leg'}) and not present & UPPER_LEG
+            for word, i in items:
+                part = 'upleg' if word == 'leg' and thigh_is_leg else PARTS[word]
+                found.setdefault(side+part, []).append(i)
+    result = {part:topmost(doc, part, nodes) for part, nodes in found.items()}
+    result.update(spine_chain(doc, torso, result.get('hips')))
+    return result
+
+
 def named_nodes(doc):
-    result = {}
-    for i, n in enumerate(doc.doc['nodes']):
-        k = key(n.get('name', ''))
-        if k in MAP or k.startswith(('lefthand', 'righthand')) or k.endswith('_end'):
-            require(k not in result, 'Ambiguous duplicated bone: '+k)
-            result[k] = i
-    require(REQUIRED <= result.keys(), 'Not a supported Mixamo humanoid; missing: '+
+    result = recognise(doc)
+    require(REQUIRED <= result.keys(), 'Not a supported humanoid skeleton; missing: '+
             ', '.join(sorted(REQUIRED-result.keys())))
-    for k in REQUIRED - {'hips'}:
+    for k in result.keys() - {'hips'}:
         parent = doc.parents.get(result[k])
         ancestors = set()
         while parent is not None:
@@ -181,12 +322,12 @@ def fallback_targets(ref, names, binds, norm):
     """Anatomical aim frames for non-calibrated use. Never apply stock bone roll to Mixamo axes."""
     _, target_names, inverse = reference_rig(ref)
     stock = {n:np.linalg.inv(m) for n,m in zip(target_names, inverse)}
-    child = {'hips':'spine', 'spine':'spine1', 'spine1':'spine2', 'spine2':'neck',
-             'neck':'head'}
+    torso = [k for k in ('hips', 'spine', 'spine1', 'spine2', 'neck', 'head') if k in names]
+    child = dict(zip(torso, torso[1:]))
     for s in ('left', 'right'):
         child.update({s+'shoulder':s+'arm', s+'arm':s+'forearm', s+'forearm':s+'hand',
                       s+'upleg':s+'leg', s+'leg':s+'foot', s+'foot':s+'toebase'})
-    targets = {}
+    targets, turned = {}, {}
     def rotation_between(a, b):
         a, b = a/np.linalg.norm(a), b/np.linalg.norm(b)
         v, c = np.cross(a, b), np.dot(a, b)
@@ -204,7 +345,11 @@ def fallback_targets(ref, names, binds, norm):
             src_direction = (norm@binds[names[child[k]]])[:3,3]-src[:3,3]
             dst_direction = stock[MAP[child[k]]][:3,3]-result[:3,3]
             if min(np.linalg.norm(src_direction), np.linalg.norm(dst_direction)) > 1e-6:
-                result[:3,:3] = rotation_between(src_direction, dst_direction)@src[:3,:3]
+                turned[k] = rotation_between(src_direction, dst_direction)
+                result[:3,:3] = turned[k]@src[:3,:3]
+        elif k.endswith('hand') and k[:-4]+'forearm' in turned:
+            # Nothing to aim a hand at: it turns with its forearm (an A-pose arm swung up keeps its wrist straight).
+            result[:3,:3] = turned[k[:-4]+'forearm']@src[:3,:3]
         targets[k] = result
     return targets
 
@@ -217,7 +362,11 @@ def convert_glb(source, reference, output, profile=None, include_board=True):
     require(np.allclose(inverse[:,3,:],[0,0,0,1],atol=1e-7), 'Non-affine stock inverse binds')
     inverse[:,3,:] = [0,0,0,1]
     names, binds = named_nodes(doc), bind_worlds(doc)
+    part_of = {i:k for k, i in names.items()}
     norm, scale = normalization(doc, ref, binds, names)
+    if profile and not is_mixamo(doc):
+        # A calibration holds Mixamo bone axes; other rigs' axes differ, so they use the anatomical fit.
+        profile = None
     report = {'version':VERSION, 'source_sha256':sha(source), 'reference_sha256':sha(reference),
               'mode':'fit_to_stock_proportions', 'scale':float(scale), 'warnings':[],
               'vertices':0, 'triangles':0, 'collapsed_bones':{}, 'max_discarded_weight':0.0}
@@ -253,10 +402,10 @@ def convert_glb(source, reference, output, profile=None, include_board=True):
     target_index = {name:i for i,name in enumerate(target_names)}
     def mapped(i):
         original = i
-        while key(doc.doc['nodes'][i].get('name','')) not in MAP:
+        while i not in part_of:
             require(i in doc.parents, 'Weighted bone cannot map to stock: '+doc.doc['nodes'][original].get('name',''))
             i = doc.parents[i]
-        k = key(doc.doc['nodes'][i]['name'])
+        k = part_of[i]
         if original != i:
             report['collapsed_bones'][doc.doc['nodes'][original]['name']] = MAP[k]
         return i, k, target_index[MAP[k]]
@@ -271,8 +420,8 @@ def convert_glb(source, reference, output, profile=None, include_board=True):
         for joint in skin['joints']:
             ancestor,k,ti = mapped(joint)
             # Unavailable destination fingers/endpoints follow the mapped ancestor.
-            use = joint if key(doc.doc['nodes'][joint].get('name','')) in targets else ancestor
-            tk = key(doc.doc['nodes'][use].get('name',''))
+            use = joint if part_of.get(joint) in targets else ancestor
+            tk = part_of[use]
             matrices.append(targets[tk] @ np.linalg.inv(normalized[use]) @ norm @ doc.worlds[ni])
             mapped_joints.append(ti)
         matrices = np.asarray(matrices)
@@ -285,23 +434,30 @@ def convert_glb(source, reference, output, profile=None, include_board=True):
             positions, normals = doc.accessor(attrs['POSITION']), doc.accessor(attrs['NORMAL'])
             joints, weights = source_skin(doc,p,skin)
             require(len(positions)==len(normals)==len(joints), 'Attribute lengths differ')
-            require(report['vertices']+len(positions) <= 1_000_000, 'Character exceeds 1 million vertices')
-            blended = np.einsum('vi,vijk->vjk', weights, matrices[joints])
-            require((np.linalg.det(blended[:,:3,:3]) > 1e-10).all(),
-                    'Fit folds or collapses the mesh; export a neutral T-pose')
-            fitted = np.einsum('vij,vj->vi',blended[:,:3,:3],positions)+blended[:,:3,3]
-            normal_fit = np.einsum('vij,vj->vi',np.linalg.inv(blended[:,:3,:3]).transpose(0,2,1),normals)
-            normal_fit /= np.maximum(np.linalg.norm(normal_fit,axis=1,keepdims=True),1e-12)
-            merged = np.zeros((len(positions),len(target_names)))
-            for column in range(joints.shape[1]):
-                np.add.at(merged,(np.arange(len(positions)),np.asarray(mapped_joints)[joints[:,column]]),weights[:,column])
-            output_joints = np.argsort(-merged,axis=1,kind='stable')[:,:4]
-            output_weights = np.take_along_axis(merged,output_joints,axis=1)
-            discarded = 1-output_weights.sum(axis=1)
-            report['max_discarded_weight'] = max(report['max_discarded_weight'],float(discarded.max()))
-            require(discarded.max() <= 0.1, 'Reducing to four weights loses over 10%; simplify skin weights first')
-            output_weights /= output_weights.sum(axis=1,keepdims=True)
-            output_joints[output_weights==0] = 0
+            # No vertex limit (user 11-07: others get a lighter online copy); the fit runs in slices so its per-vertex
+            # matrices stay a few MB whatever the model's size.
+            count = len(positions)
+            fitted, normal_fit = np.empty((count,3)), np.empty((count,3))
+            output_joints, output_weights = np.empty((count,4),dtype=np.int64), np.empty((count,4))
+            for s in range(0, count, FIT_SLICE):
+                e = min(s+FIT_SLICE, count)
+                blended = np.einsum('vi,vijk->vjk', weights[s:e], matrices[joints[s:e]])
+                require((np.linalg.det(blended[:,:3,:3]) > 1e-10).all(),
+                        'Fit folds or collapses the mesh; export a neutral T-pose')
+                fitted[s:e] = np.einsum('vij,vj->vi',blended[:,:3,:3],positions[s:e])+blended[:,:3,3]
+                bent = np.einsum('vij,vj->vi',np.linalg.inv(blended[:,:3,:3]).transpose(0,2,1),normals[s:e])
+                normal_fit[s:e] = bent/np.maximum(np.linalg.norm(bent,axis=1,keepdims=True),1e-12)
+                merged = np.zeros((e-s,len(target_names)))
+                for column in range(joints.shape[1]):
+                    np.add.at(merged,(np.arange(e-s),np.asarray(mapped_joints)[joints[s:e,column]]),weights[s:e,column])
+                kept = np.argsort(-merged,axis=1,kind='stable')[:,:4]
+                kept_weights = np.take_along_axis(merged,kept,axis=1)
+                discarded = 1-kept_weights.sum(axis=1)
+                report['max_discarded_weight'] = max(report['max_discarded_weight'],float(discarded.max()))
+                require(discarded.max() <= 0.1, 'Reducing to four weights loses over 10%; simplify skin weights first')
+                kept_weights /= kept_weights.sum(axis=1,keepdims=True)
+                kept[kept_weights==0] = 0
+                output_joints[s:e], output_weights[s:e] = kept, kept_weights
             out_attrs = {'POSITION':writer.accessor(fitted,'VEC3'), 'NORMAL':writer.accessor(normal_fit,'VEC3'),
                          'JOINTS_0':writer.accessor(output_joints,'VEC4',5123),
                          'WEIGHTS_0':writer.accessor(output_weights,'VEC4')}
@@ -385,9 +541,74 @@ def validate_output(path, reference):
         doc.image(i)
 
 
+# Image names an FBX keeps (binary: after a length; ASCII: quoted), with whatever folder or drive came before them.
+IMAGE_NAME = re.compile(rb'\.(?:png|jpe?g|tga|bmp|tiff?|psd|dds|gif|webp)(?![a-z0-9])', re.I)
+NAME_STOP = re.compile(rb'[\x00-\x1f"*?<>|]')
+# What a GLB may carry (glb.py); other formats stay missing, as before.
+STAGED = ('.png', '.jpg', '.jpeg')
+
+
+def texture_key(name):
+    """A texture's name without case, spacing or extension: model sites turn 'Lens 1' into 'Lens_1'."""
+    return re.sub(r'[\s_.\-]+', '', Path(name).stem.lower())
+
+
+def nearby_images(fbx, limit=20000):
+    """PNG/JPEG files around an FBX, nearest first: its folder and two levels below, then two levels below the folder
+    above (a download's textures/ beside source/). Gives up after `limit` entries (an FBX left in a big folder)."""
+    found, seen = [], 0
+    def walk(folder, depth, skip=None):
+        nonlocal seen
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: (e.is_dir(), e.name.lower()))
+        except OSError:
+            return
+        for entry in entries:
+            seen += 1
+            if seen > limit:
+                return
+            path = Path(entry.path)
+            if entry.is_file() and path.suffix.lower() in STAGED:
+                found.append(path)
+            elif depth and entry.is_dir() and path != skip:
+                walk(path, depth-1, skip)
+    walk(fbx.parent, 2)
+    walk(fbx.parent.parent, 2, fbx.parent)
+    return found
+
+
+def stage_textures(fbx, stage):
+    """Copy the images an FBX names into `stage` under those names: FBX2glTF looks only beside the FBX (and in its
+    working folder), so a download's textures/ folder, or names whose spaces became underscores, went missing."""
+    fbx, names = Path(fbx), {}
+    data = fbx.read_bytes()
+    for m in IMAGE_NAME.finditer(data):
+        raw = re.split(rb'[\\/:]', NAME_STOP.split(data[max(0, m.start()-1024):m.start()])[-1]+m.group())[-1]
+        try:
+            name = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            name = raw.decode('latin-1')
+        if Path(name).stem.strip():
+            names.setdefault(name.lower(), name)
+    if not names:
+        return
+    by_name, by_key = {}, {}
+    for image in nearby_images(fbx):
+        by_name.setdefault(image.name.lower(), image)
+        by_key.setdefault(texture_key(image.name), image)
+    for lower, name in names.items():
+        image = by_name.get(lower) or by_key.get(texture_key(name))
+        target = stage/(Path(name).stem+image.suffix.lower()) if image else None
+        if target and not target.exists():
+            try:
+                shutil.copy2(image, target)
+            except OSError:
+                pass
+
+
 def convert_file(source, reference, destination, fbx_tool, profile=None, include_board=True, keep_source=False):
     source,reference,destination = Path(source).resolve(),Path(reference).resolve(),Path(destination).resolve()
-    require(source.suffix.lower() in ('.fbx','.glb'), 'Choose a Mixamo FBX or GLB')
+    require(source.suffix.lower() in SUPPORTED, 'Only FBX, GLB, glTF and VRM models can be imported')
     require(source.stat().st_size <= 512*1024**2,'Source exceeds 512 MiB')
     require(not destination.exists(), 'Output folder already exists; choose another name')
     require(source != reference, 'Source and stock reference must be different files')
@@ -397,12 +618,19 @@ def convert_file(source, reference, destination, fbx_tool, profile=None, include
         temp = Path(temporary)
         normalized = source
         log = ''
+        if source.suffix.lower()=='.gltf':
+            normalized = temp/'source.glb'
+            pack_gltf(source, normalized)
         if source.suffix.lower()=='.fbx':
             require(Path(fbx_tool).is_file(),'FBX2glTF.exe is missing; run the converter setup')
             normalized = temp/'source.glb'
+            # FBX2glTF also looks in its working folder: the stage holds the textures found near the FBX.
+            stage = temp/'textures'
+            stage.mkdir()
+            stage_textures(source, stage)
             proc = subprocess.run([str(fbx_tool),'--binary','--input',str(source),'--output',str(temp/'source'),
                                    '--fbx-temp-dir',str(temp),'--compute-normals','missing','--pbr-metallic-roughness'],
-                                  capture_output=True,text=True,timeout=180,
+                                  cwd=stage,capture_output=True,text=True,timeout=180,
                                   creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
             log = proc.stdout+'\n'+proc.stderr
             require(proc.returncode==0 and normalized.is_file(),'FBX conversion failed: '+log[-2000:])

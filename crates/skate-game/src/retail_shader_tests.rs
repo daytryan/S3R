@@ -789,3 +789,21 @@ fn allocation_reuses_resident_textures(device: &wgpu::Device) {
     assert_eq!(fresh.group, first.group);
     eprintln!("PROBE allocator resource reuse and retirement passed");
 }
+
+/// The HUD composite with its 3D HUD warp (skate2_hud's tilted layers).
+#[test]
+fn hud_composite_validates() {
+    let mut composer = Composer::default();
+    let added = composer.add_composable_module(ComposableModuleDescriptor {
+        source: "#define_import_path bevy_ui::ui_vertex_output\nstruct UiVertexOutput {@location(0) uv:vec2<f32>,@builtin(position) position:vec4<f32>}",
+        file_path: "ui",
+        ..Default::default()
+    });
+    if let Err(error) = added {
+        panic!("{}", error.emit_to_string(&composer));
+    }
+    let module = composer
+        .make_naga_module(NagaModuleDescriptor { source: include_str!("hud_composite.wgsl"), file_path: "hud_composite", ..Default::default() })
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&composer)));
+    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+}

@@ -913,14 +913,14 @@ fn survey_spawn_paths() {
 /// an attempt spawn with a hole in the map's collision 1-3 m ahead (bug 11-01: The Walrus' attempt locator under its
 /// landing), a place that falls held too (the scripts stop every player they place: ForceLocalPlayerStop(true),
 /// PinAI; c1's rule), and a place other than The Walrus' attempt that BAM_LIFT lands on another face. NO_VENUE: rows
-/// whose venue the converted city map lacks (the X Games; Mini Mega's ramp),
+/// whose venue the converted city map lacks (Mini Mega's ramp; the disc's map has the X Games since 11-04),
 /// printed, not failed.
 #[test]
 #[ignore = "requires SKATE3_ASSET_ROOT (install assets, read-only)"]
 fn s1_turn_spawns_are_clear_and_stand() {
     use crate::skate1_online::{Place, Row};
     use skate_core::math::Vector3;
-    const NO_VENUE: [&str; 3] = ["spotbattle_financial_xgames", "skate_financial_xgames", "ol_spotbattle_urbanres_minimega"];
+    const NO_VENUE: [&str; 1] = ["ol_spotbattle_urbanres_minimega"];
     let rows = private_json("skate1-online/rows.json");
     let mut h = Harness::load(rows["map"].as_str().unwrap(), Spawn::Package);
     h.run(60, |_| pads::idle());
@@ -1066,4 +1066,75 @@ fn survey_the_walrus_spawns() {
             );
         }
     }
+}
+
+/// User 11-04: "when you teleport to a new area and then respawn at your marker it places you backwards". The user's
+/// log (preview-1117): Challenge Map travel to Mega Park on foot, the marker set where it landed, then the return from
+/// BipedGround. The flat-world test (offboard_jump_playback) comes back the right way; this one plays it on the real
+/// Skate 1 map at the real spot, with the travel's real matrix: on foot, travel, walk off, return.
+#[test]
+#[ignore = "requires SKATE3_ASSET_ROOT (install assets, read-only)"]
+fn a_travel_marker_on_the_skate1_map_returns_facing_the_way_it_landed() {
+    let teleports = private_json("teleports.json");
+    let spot = teleports["destinations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "skate_1_san_vanelona_freeskate_sanvanelona_mega_park_locator")
+        .expect("Mega Park in teleports.json");
+    let at = matrix(&spot["matrix"]);
+    let mut h = Harness::load("Skate_1_San_Vanelona", Spawn::Package);
+    let heading = |z: [f32; 4]| {
+        let l = z[0].hypot(z[2]);
+        [z[0] / l, z[2] / l]
+    };
+    let facing = |h: &Harness| {
+        heading(crate::session_marker::effective_root(
+            h.skater.animated_skeleton.roots.animation_to_world,
+            h.skater.player_input.processed.flags_2476,
+        )[2])
+    };
+    let behind = |h: &Harness| {
+        let p = h.skater.animated_skeleton.roots.animation_to_world[3];
+        h.camera.frame.as_ref().map_or(f32::NAN, |f| {
+            let to = heading([p[0] - f.position[0], 0., p[2] - f.position[2], 0.]);
+            let face = facing(h);
+            to[0] * face[0] + to[1] * face[1]
+        })
+    };
+    h.run(60, |_| pads::idle());
+    h.run(1, |_| pads::buttons(pads::Y));
+    h.run(60, |_| pads::idle());
+    assert_eq!(h.skater.player_state.current(), PhysicalStateId::BipedGround, "on foot before the travel");
+    h.skater.travel_and_mark(at).unwrap();
+    let mut marker = None;
+    for _ in 0..30 {
+        h.tick(pads::idle());
+        if marker.is_none() && h.skater.player_input.pending_teleport().is_none() {
+            marker = Some((crate::session_marker::capture(&h.skater, &h.physics), h.skater.animation.foot_forward()));
+        }
+    }
+    h.run(40, |_| pads::idle());
+    let landed = (facing(&h), h.skater.animation.checkpoint_stance(), behind(&h));
+    // Off the board and walk off, as the user did.
+    h.run(1, |_| pads::buttons(pads::Y));
+    h.run(60, |_| XboxState { left: [0, 24000], ..pads::idle() });
+    h.run(60, |_| pads::idle());
+    assert_eq!(h.skater.player_state.current(), PhysicalStateId::BipedGround, "returning on foot");
+    let ((saved, on_board), foot) = marker.unwrap();
+    h.skater.player_input.request_teleport(saved).unwrap();
+    h.skater.animation.restore_foot_forward(foot);
+    h.skater.teleport_state.request_manual(saved, on_board);
+    h.run(20, |_| pads::idle());
+    let back = (facing(&h), h.skater.animation.checkpoint_stance(), behind(&h));
+    let dot = landed.0[0] * back.0[0] + landed.0[1] * back.0[1];
+    eprintln!(
+        "S1 TRAVEL MARKER spot z {:?} saved z {:?} on_board {on_board} landed {landed:?} back {back:?} dot {dot} state {:?}",
+        heading(at[2]),
+        heading(saved[2]),
+        h.skater.player_state.current()
+    );
+    assert!(dot > 0.95, "returned facing {dot} of the way it landed");
+    assert_eq!(back.1, landed.1, "the return changed the leading foot");
+    assert!(back.2 > 0.5, "the camera is not behind the returned skater: {back:?}");
 }

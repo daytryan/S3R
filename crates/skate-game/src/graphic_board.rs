@@ -445,6 +445,31 @@ fn footer(art: &BoardArt, items: &[(&str, &str)], right: f32, y: f32) -> Vec<Dra
     out
 }
 
+/// The option pages' info panel, for the creator's List pages: the movie's List has none, so the Layers and
+/// Start From rows' words (their hints, "Saved to Custom Graphics") never showed. Its dark frame round the box and
+/// the words right-aligned in it, as measured on the option pages' render.
+pub(crate) fn info(art: &BoardArt, text: &str) -> Vec<Draw> {
+    const BOX: [f32; 4] = [105., 487., 434., 611.];
+    const HEIGHT: f32 = 18.;
+    let (x0, x1) = (CAS_CARD[0] + 2., CAS_CARD[2] - 2.);
+    let edges = [[x0, 474., x1, BOX[1]], [x0, BOX[3], x1, 625.], [x0, BOX[1], BOX[0], BOX[3]], [BOX[2], BOX[1], x1, BOX[3]]];
+    let mut out: Vec<Draw> = edges.into_iter().map(|rect| quad(WHITE, [1, 1], rect, [0., 0., 0., 0.41])).collect();
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.trim_start_matches('#').split_whitespace() {
+        let longer = lines.last().map(|line| format!("{line} {word}")).filter(|l| art.font.width(l, HEIGHT) <= BOX[2] - BOX[0] - 20.);
+        match longer {
+            Some(line) => *lines.last_mut().expect("a line") = line,
+            None => lines.push(word.into()),
+        }
+    }
+    // The box holds six lines.
+    for (i, line) in lines.iter().take(6).enumerate() {
+        let x = BOX[2] - 8. - art.font.width(line, HEIGHT);
+        out.extend(label(&art.font, line, [x, 492. + i as f32 * 20.], HEIGHT, colour(STEEL, 1.)));
+    }
+    out
+}
+
 /// X Options on the CAS card's footer, left of the movie's own A legend (the movie has slots for A and B only).
 pub(crate) fn x_options(movie: &[Draw], art: &BoardArt, language: &Value) -> Vec<Draw> {
     let a = movie.iter().filter(|d| d.texture.ends_with("buttons/A.rgba")).filter_map(bounds).find(|b| b[1] > 600. && b[0] < CAS_CARD[2]);

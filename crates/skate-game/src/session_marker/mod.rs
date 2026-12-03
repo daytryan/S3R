@@ -66,6 +66,8 @@ pub(crate) struct SessionMarker {
     blocked_until_release: bool,
     ui_time: f64,
     last_batch: u64,
+    /// Ticks until the return's landing is logged (user 11-04: a travel's marker came back facing backwards).
+    log_landing: u8,
 }
 impl SessionMarker {
     /// SessionMarker.DisableSetSessionMarker (`true`) / EnableSetSessionMarker (`false`), for `by`.
@@ -75,6 +77,11 @@ impl SessionMarker {
     /// SessionMarker.DisableUseSessionMarker (`true`) / EnableUseSessionMarker (`false`), for `by`.
     pub(crate) fn disable_use(&mut self, by: &'static str, disabled: bool) {
         if disabled { self.use_disabled.insert(by) } else { self.use_disabled.remove(by) };
+    }
+    /// Whether `by` is in the set- and the use-disabled lists.
+    #[cfg(test)]
+    pub(crate) fn disabled_by(&self, by: &str) -> (bool, bool) {
+        (self.set_disabled.contains(by), self.use_disabled.contains(by))
     }
 }
 
@@ -163,7 +170,7 @@ fn update(
     network: Option<Res<crate::multiplayer::Multiplayer>>,
     challenge: Option<Res<crate::challenge_map::ChallengeMap>>,
     mut rules: Local<Option<std::collections::BTreeMap<String, [bool; 3]>>>,
-    mut traffic: Option<ResMut<crate::traffic::Traffic>>,
+    (mut traffic, skate2): (Option<ResMut<crate::traffic::Traffic>>, Option<Res<crate::skate2_physics::Skate2Physics>>),
 ) {
     let (set_off, use_off) = matched.as_ref().map_or((false, false), |m| m.marker_lists());
     session.disable_set("match", set_off);
@@ -193,36 +200,13 @@ fn update(
     session.spawn |= std::mem::take(&mut skater.mark_after_travel);
     let (modifier, set, held) = input.session_marker_actions();
     let p = &skater.player_input.physical;
-    let on_board = p.state.category_12 != 500;
     let deck = physics.board.part_transforms()[BodyId::Deck.index()];
-    let mut transform = effective_root(
-        skater.animated_skeleton.roots.animation_to_world,
-        skater.player_input.processed.flags_2476,
-    );
-    // 82591DA8: the skeleton branch off board (State75) or in a bail (State59), the deck branch otherwise.
-    if on_board && !skater.player_state.state_flags[59 - 52] {
-        for i in 0..3 {
-            transform[i][..3].copy_from_slice(&deck.basis.columns[i]);
-        }
-        transform[3] = [
-            deck.translation.x,
-            deck.translation.y + 0.2,
-            deck.translation.z,
-            0.,
-        ];
-        //82591E30: above .5m/s, project normalized velocity onto world Up.
-        //The cross products are deliberately not normalized a second time.
-        let velocity = Vec3::from_slice(&p.skateboard.vector_80.map(f32::from_bits)[..3]);
-        if velocity.length_squared() > 0.25 {
-            let right = Vec3::Y.cross(velocity.normalize());
-            let forward = right.cross(Vec3::Y);
-            if forward.length_squared() > 0.9 {
-                transform[0] = right.extend(0.).to_array();
-                transform[1] = Vec3::Y.extend(0.).to_array();
-                transform[2] = forward.extend(0.).to_array();
-            }
-        }
-    }
+    // While Skate 2 physics drives, the engine's own state stands still: the port's skater instead.
+    let port = skate2.as_deref().filter(|s| s.drives_local()).and_then(|s| s.last_good.as_deref());
+    let (transform, on_board) = match port {
+        Some(frame) => port_capture(frame, skater.animated_skeleton.roots.animation_to_world),
+        None => capture(&skater, &physics),
+    };
     // Once the teleport has landed (its probe grounds it), so the marker is where the skater stands.
     if session.spawn && skater.player_input.pending_teleport().is_none() {
         session.spawn = false;
@@ -233,6 +217,24 @@ fn update(
             foot_forward: skater.animation.foot_forward(),
             generation: map.generation,
         });
+        info!(
+            "Session marker placed where it landed: at {:?} facing {:?}, on board {on_board}, foot forward {}, state {}",
+            &transform[3][..3],
+            facing(transform),
+            skater.animation.foot_forward(),
+            p.state.state_16
+        );
+    }
+    if session.log_landing > 0 {
+        session.log_landing -= 1;
+        if session.log_landing == 0 {
+            info!(
+                "Session marker return landed: facing {:?}, foot forward {}, state {}",
+                facing(effective_root(skater.animated_skeleton.roots.animation_to_world, skater.player_input.processed.flags_2476)),
+                skater.animation.foot_forward(),
+                p.state.state_16
+            );
+        }
     }
     if std::mem::take(&mut session.request_set) {
         session.marker = Some(Marker {
@@ -249,18 +251,22 @@ fn update(
         }
         return;
     }
-    let state = p.state.state_16;
-    let state_allowed = (p.state.category_12 == 100
-        && p.collision.wheel_count_0 >= 2
-        && state != 104
-        && deck.basis.columns[1][1] > 0.71)
-        || (p.state.category_12 == 500 && state == 500);
+    let engine = Stance {
+        category: p.state.category_12,
+        state: p.state.state_16,
+        wheels: p.collision.wheel_count_0,
+        deck_up: deck.basis.columns[1][1],
+    };
+    let stance = stance(engine, port);
+    let state = stance.state;
+    let state_allowed = allows_place(stance);
     // 8289B358: the ground and clearance check (82BFAFF0) runs only online (TheSimulation IsOnline, 0x8285A870);
     // offline retail places the marker without it.
     let online = network.is_some_and(|n| n.active());
     session.can_place = modifier
         && state_allowed
-        && p.surface_default_mode != 8
+        // The port sends no surface mode: under Skate 2 physics the check is skipped (review I1, 11-05).
+        && (port.is_some() || p.surface_default_mode != 8)
         && session.set_disabled.is_empty()
         && (!online || validation.check(physics.world(), transform[3]));
     session.can_return = session
@@ -269,7 +275,7 @@ fn update(
         && !matches!(state, 104 | 502)
         && session.use_disabled.is_empty()
         // 0x8289BAE0: in a wipeout (category 300) only if the challenge allows it.
-        && !(p.state.category_12 == 300 && activity.is_some_and(|[_, _, wipeout]| !wipeout));
+        && !(stance.category == 300 && activity.is_some_and(|[_, _, wipeout]| !wipeout));
     // 8289B358's other gates, not ported (what they read has no counterpart here):
     // - flow state [0x830670CC] != 5 clears both (8289B374); `update` runs only under gameplay_active.
     // - +0x154B (8289BC50: a type-6 message naming HighAlert_Area / NoSkateZone_Area, 82C0E890) allows the place only
@@ -298,9 +304,9 @@ fn update(
         info!(
             "Session marker set: allowed {} (category {}, state {state}, wheels {}, deck up {:.2}), surface mode {}, placeable {}",
             state_allowed,
-            p.state.category_12,
-            p.collision.wheel_count_0,
-            deck.basis.columns[1][1],
+            stance.category,
+            stance.wheels,
+            stance.deck_up,
             p.surface_default_mode,
             session.can_place
         );
@@ -321,8 +327,11 @@ fn update(
     // Music Volume (settings +0x88) != 0 and no console music playing (82D15AC0; ponytail: My Music is not treated as
     // console music, so it skips too). Each plays its sound, then sets the music system's flag (8249C168 reads them).
     let (next, restart) = input.track_actions();
+    // Skate 2's phone list has no song shortcuts.
+    let skate2_panel = crate::skate2_hud::hud_game(menu.as_deref(), &map) == 2;
     let live = menu.is_some_and(|m| m.audio().volumes[crate::music::MUSIC] != 0);
     if session.phone_open
+        && !skate2_panel
         && live
         && session.last_batch != input.consumed_batches
         && let Some(music) = music.as_deref_mut()
@@ -356,8 +365,18 @@ fn update(
         session.progress = step.progress;
         if step.relocate {
             if let Some(target) = session.marker {
+                info!(
+                    "Session marker return: to {:?} facing {:?}, on board {}, foot forward {}; from state {} facing {:?}",
+                    &target.transform[3][..3],
+                    facing(target.transform),
+                    target.on_board,
+                    target.foot_forward,
+                    skater.player_input.physical.state.state_16,
+                    facing(effective_root(skater.animated_skeleton.roots.animation_to_world, skater.player_input.processed.flags_2476))
+                );
                 match skater.player_input.request_teleport(target.transform) {
                     Ok(()) => {
+                        session.log_landing = 30;
                         skater.animation.restore_foot_forward(target.foot_forward);
                         skater
                             .teleport_state
@@ -379,6 +398,110 @@ fn update(
     }
 }
 
+/// A transform's heading on the ground (its Z row's x, z), for the marker's log lines.
+fn facing(t: AnimationPartTransform) -> [f32; 2] {
+    let [x, _, z, _] = t[2];
+    let l = x.hypot(z).max(1e-6);
+    [x / l, z / l]
+}
+
+/// 82591DA8: what a marker set now saves, and whether the skater is on its board. The deck branch on the board (0.2 m
+/// up; above 0.5 m/s heading along the board's velocity), the skeleton branch off it (State75) or in a bail (State59).
+pub(crate) fn capture(skater: &SkaterRuntime, physics: &GamePhysics) -> (AnimationPartTransform, bool) {
+    let p = &skater.player_input.physical;
+    let on_board = p.state.category_12 != 500;
+    let mut transform = effective_root(
+        skater.animated_skeleton.roots.animation_to_world,
+        skater.player_input.processed.flags_2476,
+    );
+    if on_board && !skater.player_state.state_flags[59 - 52] {
+        let deck = physics.board.part_transforms()[BodyId::Deck.index()];
+        for i in 0..3 {
+            transform[i][..3].copy_from_slice(&deck.basis.columns[i]);
+        }
+        transform[3] = [
+            deck.translation.x,
+            deck.translation.y + 0.2,
+            deck.translation.z,
+            0.,
+        ];
+        //82591E30: above .5m/s, project normalized velocity onto world Up.
+        //The cross products are deliberately not normalized a second time.
+        let velocity = Vec3::from_slice(&p.skateboard.vector_80.map(f32::from_bits)[..3]);
+        if velocity.length_squared() > 0.25 {
+            let right = Vec3::Y.cross(velocity.normalize());
+            let forward = right.cross(Vec3::Y);
+            if forward.length_squared() > 0.9 {
+                transform[0] = right.extend(0.).to_array();
+                transform[1] = Vec3::Y.extend(0.).to_array();
+                transform[2] = forward.extend(0.).to_array();
+            }
+        }
+    }
+    (transform, on_board)
+}
+
+/// [`capture`] while Skate 2 physics drives (fix 11-05), from the port's `frame` and its skater root `root` (`step`
+/// writes both; the engine's deck, state and mirror flag stand still meanwhile). On the board (the port's category is
+/// not OffBoard / OffBoardAir) and not in a bail: 0.2 m over the port's deck, level, heading along the deck's velocity
+/// above 0.5 m/s (82591E30), else along its nose. Off the board or in a bail: the root as it is.
+pub(crate) fn port_capture(frame: &skate2_physics_protocol::Frame, root: AnimationPartTransform) -> (AnimationPartTransform, bool) {
+    use skate_core::physics::filtered_state::FilteredCategory as Category;
+    let category = crate::skate2_physics::step::category(frame.category);
+    // Retail's `category_12 != 500` (not off the board), in the port's categories.
+    let on_board = !matches!(category, Category::Offboard | Category::OffboardAir);
+    let mut transform = root;
+    if on_board && category != Category::Wipeout {
+        transform[3] = [frame.deck[0], frame.deck[1] + 0.2, frame.deck[2], 0.];
+        // 82591E30's level frame; the cross products are deliberately not normalized a second time.
+        let level = |along: Vec3| {
+            let right = Vec3::Y.cross(along.normalize_or_zero());
+            let forward = right.cross(Vec3::Y);
+            (forward.length_squared() > 0.9).then_some((right, forward))
+        };
+        let velocity = Vec3::from_slice(&frame.audio.deck_velocity[..3]);
+        let nose = Vec3::from_slice(&frame.audio.deck_nose[..3]);
+        let heading = (velocity.length_squared() > 0.25).then(|| level(velocity)).flatten().or_else(|| level(nose));
+        if let Some((right, forward)) = heading {
+            transform[0] = right.extend(0.).to_array();
+            transform[1] = Vec3::Y.extend(0.).to_array();
+            transform[2] = forward.extend(0.).to_array();
+        }
+    }
+    (transform, on_board)
+}
+
+/// What 8289B358's place and return checks read: the skater's category and state (retail's ids), its wheels on the
+/// ground and its deck's up.y.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Stance {
+    pub category: u32,
+    pub state: u32,
+    pub wheels: u32,
+    pub deck_up: f32,
+}
+
+/// The engine's skater (`engine`), or the port's while Skate 2 physics drives (`port`): the engine's state stands still
+/// then (review I1, 11-05). The port's physics state ids are retail's (skate2-core physics_state_ids.rs: 100 ground,
+/// 104 skitching, 200 air, 300 wipeout, 400s grinds, 500 off board, 502 off-board air), the numbers state_16 holds; a
+/// state's category is its hundreds, as category_12.
+pub(crate) fn stance(engine: Stance, port: Option<&skate2_physics_protocol::Frame>) -> Stance {
+    let Some(frame) = port else { return engine };
+    let state = u32::try_from(frame.audio.physics_state).unwrap_or(0);
+    Stance {
+        category: state / 100 * 100,
+        state,
+        wheels: u32::try_from(frame.audio.num_wheels_in_contact).unwrap_or(0),
+        deck_up: frame.audio.deck_up[1],
+    }
+}
+
+/// 8289B358: the marker can be set riding on two wheels or more with the deck up (not skitching), or standing off the
+/// board.
+pub(crate) fn allows_place(s: Stance) -> bool {
+    (s.category == 100 && s.wheels >= 2 && s.state != 104 && s.deck_up > 0.71) || (s.category == 500 && s.state == 500)
+}
+
 /// SwapCameraAvailable 0x82669090, whose B row reads "Swap Camera" (cameraman-spec.md Part 2): online, session type 22
 /// (online free skate: no challenge lobby and no match running) and 2+ players, ourselves included. Elsewhere B reads
 /// Edit Park / the greyed Object Dropper.
@@ -396,6 +519,8 @@ fn player_list(
     network: Option<Res<crate::multiplayer::Multiplayer>>,
     roster: Option<Res<crate::online_roster::OnlineRoster>>,
     matched: Option<Res<crate::match_core::Match>>,
+    map: Res<CurrentMap>,
+    menu: Option<Res<crate::graphics_menu::Menu>>,
 ) {
     let roster = roster.as_deref();
     session.player_list = swap_camera_available(
@@ -404,13 +529,16 @@ fn player_list(
         matched.is_some_and(|m| m.phase != crate::match_core::Phase::Idle),
         roster.map_or(0, |r| r.members.len()),
     );
-    open_player_list(&mut session, &mut input, &mut published);
+    let skate2_panel = crate::skate2_hud::hud_game(menu.as_deref(), &map) == 2;
+    open_player_list(&mut session, &mut input, &mut published, skate2_panel);
 }
 
-/// LB+B on the Player List row asks for the list. The press never reaches the skater: this tick goes out neutral (it
+/// LB+B on the Player List row asks for the list; on Skate 2's phone LB held + Y released, its Contacts row's
+/// INPUT_OPTIONS_RELEASED (port ui/phonelist.rs:259). The press never reaches the skater: this tick goes out neutral (it
 /// was published in SimulationSet::Input, before this) and menu_release holds every tick after until the pad is up.
-fn open_player_list(session: &mut SessionMarker, input: &mut ControllerInput, published: &mut crate::input::PublishedTickInput) {
-    if session.visible && session.player_list && !input.gated() && input.b_pressed() {
+fn open_player_list(session: &mut SessionMarker, input: &mut ControllerInput, published: &mut crate::input::PublishedTickInput, skate2_panel: bool) {
+    let asked = if skate2_panel { input.y_released() } else { input.b_pressed() };
+    if session.visible && session.player_list && !input.gated() && asked {
         session.open_player_list = true;
         input.menu_release = true;
         published.0 = input.tick_input();
@@ -442,6 +570,69 @@ mod tests {
             super::effective_root(root, 4),
             [[0., 0., 1., 0.], [0., 1., 0., 0.], [-1., 0., 0., 0.], [3., 4., 5., 1.]]
         );
+    }
+
+    /// Fix 11-05: a marker set while Skate 2 physics drives saves the port's skater: riding fast, 0.2 m over the port's
+    /// deck heading along its velocity; slow or stopped, along its nose; on foot or in a bail, the port's root.
+    #[test]
+    fn a_marker_set_on_skate2_physics_saves_the_ports_skater() {
+        let root = [[0., 0., -1., 0.], [0., 1., 0., 0.], [1., 0., 0., 0.], [3., 4., 5., 1.]];
+        let mut frame = skate2_physics_protocol::Frame { category: 1, deck: [10., 2., 5.], ..Default::default() };
+        frame.audio.deck_velocity = [3., 0., 4., 0.];
+        frame.audio.deck_nose = [-1., 0., 0., 0.];
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
+        let (riding, on_board) = super::port_capture(&frame, root);
+        assert!(on_board);
+        assert!(near(riding[3], [10., 2.2, 5., 0.]), "0.2 m over the deck: {:?}", riding[3]);
+        assert!(near(riding[2], [0.6, 0., 0.8, 0.]) && near(riding[1], [0., 1., 0., 0.]), "along the velocity: {riding:?}");
+        assert!(near(riding[0], [0.8, 0., -0.6, 0.]), "{riding:?}");
+
+        frame.audio.deck_velocity = [0.3, 0., 0.3, 0.];
+        let (slow, on_board) = super::port_capture(&frame, root);
+        assert!(on_board);
+        assert!(near(slow[3], [10., 2.2, 5., 0.]));
+        assert!(near(slow[2], [-1., 0., 0., 0.]) && near(slow[1], [0., 1., 0., 0.]), "along the nose: {slow:?}");
+
+        frame.category = 6;
+        assert_eq!(super::port_capture(&frame, root), (root, false), "on foot: the root");
+        frame.category = 4;
+        assert_eq!(super::port_capture(&frame, root), (root, true), "a bail: the root, still on the board");
+    }
+
+    /// Review I1 (11-05): under Skate 2 physics the place and return checks read the port's skater (its physics state
+    /// ids are retail's: skate2-core physics_state_ids.rs), not the engine's, which stands still from the switch on.
+    #[test]
+    fn the_marker_checks_read_the_ports_state_under_skate2_physics() {
+        use super::{Stance, allows_place, stance};
+        // Riding on the ground when Skate 2 took over: the engine's state, frozen there.
+        let frozen = Stance { category: 100, state: 100, wheels: 4, deck_up: 1.0 };
+        assert_eq!(stance(frozen, None), frozen, "Skate 3 physics: the engine's own skater");
+        let mut frame = skate2_physics_protocol::Frame::default();
+        frame.audio.deck_up = [0., 1., 0., 0.];
+        frame.audio.physics_state = 200;
+        assert!(!allows_place(stance(frozen, Some(&frame))), "in the air now: no marker");
+        frame.audio.physics_state = 401;
+        assert!(!allows_place(stance(frozen, Some(&frame))), "a 50-50: no marker");
+        frame.audio.physics_state = 100;
+        frame.audio.num_wheels_in_contact = 4;
+        assert!(allows_place(stance(frozen, Some(&frame))), "rolling on four wheels");
+        frame.audio.num_wheels_in_contact = 1;
+        assert!(!allows_place(stance(frozen, Some(&frame))), "on one wheel");
+        frame.audio.num_wheels_in_contact = 2;
+        frame.audio.deck_up = [0., 0.5, 0.87, 0.];
+        assert!(!allows_place(stance(frozen, Some(&frame))), "the deck tipped past 0.71");
+        frame.audio.deck_up = [0., 1., 0., 0.];
+        frame.audio.physics_state = 104;
+        assert!(!allows_place(stance(frozen, Some(&frame))), "skitching");
+        frame.audio.physics_state = 500;
+        assert!(allows_place(stance(frozen, Some(&frame))), "standing off the board");
+        frame.audio.physics_state = 504;
+        assert!(!allows_place(stance(frozen, Some(&frame))), "walking");
+        frame.audio.physics_state = 300;
+        let bail = stance(frozen, Some(&frame));
+        assert_eq!((bail.category, bail.state), (300, 300), "a wipeout, for the return's rule");
+        frame.audio.physics_state = 502;
+        assert_eq!(stance(frozen, Some(&frame)).state, 502, "off-board air, which the return refuses");
     }
 
     #[test]
@@ -497,7 +688,7 @@ mod tests {
             let mut published = PublishedTickInput(input.tick_input());
             assert_eq!(published.0.actions().values()[17], 1., "B (pad slot 13) is published");
             let mut session = super::SessionMarker { visible: true, player_list, ..Default::default() };
-            super::open_player_list(&mut session, &mut input, &mut published);
+            super::open_player_list(&mut session, &mut input, &mut published, false);
             assert_eq!(session.open_player_list, player_list);
             if player_list {
                 assert_eq!(*published.0.actions().values(), [0.0; 18], "the press tick goes out neutral");
@@ -507,5 +698,40 @@ mod tests {
                 assert_eq!(published.0.actions().values()[17], 1., "Object Dropper: B is the skater's");
             }
         }
+    }
+
+    /// Skate 2's phone: LB held, Y released opens the Player List (the Contacts row's INPUT_OPTIONS_RELEASED); B does not,
+    /// and Skate 3's panel ignores the Y release.
+    #[test]
+    fn lb_held_y_released_opens_the_player_list_on_skate2s_phone() {
+        use crate::input::{ControllerInput, PublishedTickInput};
+        let pad = |buttons| skate_core::input::xbox::XboxState { buttons, triggers: [0; 2], left: [0; 2], right: [0; 2] };
+        let run = |skate2_panel: bool, last: u16| {
+            let mut input = ControllerInput::default();
+            for _ in 0..4 {
+                input.sample_raw_for_test(pad(0x0100));
+            }
+            // Y held past Pad's 3-poll edge suppression, then `last`.
+            for _ in 0..4 {
+                input.sample_raw_for_test(pad(0x0100 | 0x8000));
+            }
+            input.sample_raw_for_test(pad(last));
+            let mut published = PublishedTickInput(input.tick_input());
+            let mut session = super::SessionMarker { visible: true, player_list: true, ..Default::default() };
+            super::open_player_list(&mut session, &mut input, &mut published, skate2_panel);
+            (session.open_player_list, input.y_released())
+        };
+        assert_eq!(run(true, 0x0100), (true, true), "LB held, Y released");
+        assert_eq!(run(true, 0x0100 | 0x8000), (false, false), "Y still held");
+        assert_eq!(run(false, 0x0100), (false, true), "Skate 3's panel: B, not Y");
+        let mut input = ControllerInput::default();
+        for _ in 0..4 {
+            input.sample_raw_for_test(pad(0x0100));
+        }
+        input.sample_raw_for_test(pad(0x0100 | 0x2000));
+        let mut published = PublishedTickInput(input.tick_input());
+        let mut session = super::SessionMarker { visible: true, player_list: true, ..Default::default() };
+        super::open_player_list(&mut session, &mut input, &mut published, true);
+        assert!(!session.open_player_list, "Skate 2's phone: B is not the Contacts row");
     }
 }

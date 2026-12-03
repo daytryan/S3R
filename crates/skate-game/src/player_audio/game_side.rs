@@ -14,7 +14,7 @@ use super::tuning::AudioTuning;
 use crate::skate_audio::{PlayerAudioObservation, RetailAudioInputs};
 
 /// Whether the worker runs the game side instead of the hand-ported components: on unless
-/// `SKATE_AUDIO_GAME_SIDE=0` (the worker falls back to the ported path if it fails).
+/// `SKATE_AUDIO_GAME_SIDE=0`. A failing game side is booted again, never replaced (user 11-06: no fallback).
 ///
 /// On by default since 2026-09-30: it is the only path whose one-shots (pops, landings, truck
 /// touches, collisions) are the original Splice voices — the hand port reads the member's pitch
@@ -34,6 +34,21 @@ static NEXT_MAP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub(crate) fn announce_map(name: &str) {
     if let Ok(mut next) = NEXT_MAP.lock() {
         *next = Some(name.to_owned());
+    }
+}
+
+/// `SKATE_AUDIO_PROFILE_OUT` (with `SKATE_AUDIO_PROFILE`): the emulated functions so far as TSV (address, calls, own
+/// instructions), most instructions first, to that path plus `suffix`; the native port's measurement (user 11-05).
+fn write_profile(suffix: &str) {
+    let Some(mut path) = std::env::var_os("SKATE_AUDIO_PROFILE_OUT").filter(|_| skate_audio_core::ppc::profiling()) else {
+        return;
+    };
+    path.push(suffix);
+    let mut rows: Vec<(u32, [u64; 2])> = skate_audio_core::ppc::profile().into_iter().collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.1[1]));
+    let text: String = rows.iter().map(|(at, [calls, own])| format!("{at:08X}\t{calls}\t{own}\n")).collect();
+    if let Err(e) = std::fs::write(&path, text) {
+        eprintln!("SKATE_PLAYER_AUDIO profile_write_failed error={e}");
     }
 }
 
@@ -320,6 +335,7 @@ impl GameSide {
         stop()?;
         let (booted, _) = runtime.game_boot(vault, files);
         let root = booted.map_err(|e| format!("audio game side boot: {e}"))?;
+        write_profile(".boot");
         eprintln!(
             "SKATE_PLAYER_AUDIO game_side booted root={root:#010x} in {:.1}s",
             started.elapsed().as_secs_f32()
@@ -547,6 +563,9 @@ impl GameSide {
                 trace.calls.values().sum::<u64>(),
                 &top[..top.len().min(12)]
             );
+        }
+        if self.tick % 300 == 0 {
+            write_profile("");
         }
         if self.tick == 120 && std::env::var_os("SKATE_AUDIO_FILES").is_some() {
             for (path, at) in runtime.game_files() {

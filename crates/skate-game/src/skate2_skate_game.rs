@@ -615,8 +615,9 @@ impl Turn {
                 self.marker = Some(self.attempter())
             }
             Step::Ready if dt >= t.pre_attempt + if self.copying() { t.follower_settle } else { 0. } => self.go(now),
-            // A player who left: nobody reports its attempt, so every game times it out.
-            Step::Attempt if self.players[self.attempter()].gone && now >= self.ends => {
+            // A player who left: nobody reports its attempt, so every game times it out. Audit 11-09: one still here
+            // whose console never reports it (a modified build) too, 10 s past the attempt's end.
+            Step::Attempt if now >= self.ends + if self.players[self.attempter()].gone { 0. } else { 10. } => {
                 let r = AttemptResult { player: self.attempter(), attempt: self.attempt, outcome: Outcome::TimeUp };
                 self.result(&r, now);
             }
@@ -726,6 +727,24 @@ impl Turn {
         (letter && dt >= t.letter_wait && dt < t.letter_wait + t.letter_show + t.letter_after)
             .then(|| (self.attempt, self.players[self.attempter()].letters))
     }
+}
+
+/// Another game's result as this game's trick table reads it (`kind`: a trick's TrickType, None for an id the table
+/// lacks). Audit 11-24: a landed trick's
+/// TrickType is the table's, not the sender's; an id the table lacks is a step off the board (the leader's invalid trick,
+/// a follower's not copied), so no leader sets a trick nobody can copy.
+fn known(mut r: AttemptResult, kind: impl Fn(&str) -> Option<u32>) -> AttemptResult {
+    let table = if let Outcome::Landed { trick, .. } = &r.outcome { Some(kind(&trick.id)) } else { None };
+    match table {
+        Some(None) => r.outcome = Outcome::OffBoard,
+        Some(Some(t)) => {
+            if let Outcome::Landed { kind: k, .. } = &mut r.outcome {
+                *k = t;
+            }
+        }
+        None => {}
+    }
+    r
 }
 
 /// The other games' attempts, in order: one for an attempt this game hasn't reached (or whose fade it is still in)
@@ -1136,9 +1155,11 @@ impl SkateGame {
                     warn!("Skate 2 S.K.A.T.E.: slot {slot} sent a result for player {}; dropped", r.player);
                     return None;
                 }
-                Some(r)
+                // A known trick with no TrickType reads 0, as this game's own landing does (first_scorable).
+                Some(known(r, |t| data.tricks.get(t).map(|e| e.2.unwrap_or(0))))
             });
             self.inbox.extend(received);
+            crate::match_core::bound(&mut self.inbox, "S.K.A.T.E. results");
             let left: Vec<usize> = (0..turn.players.len()).filter(|&p| m.players.get(p).is_none_or(String::is_empty)).collect();
             for p in left {
                 turn.gone(p, now);
@@ -1170,7 +1191,8 @@ impl SkateGame {
         if local
             && let Some(outcome) = self.watch.outcome(turn, seen, |t| data.kind(t), now)
         {
-            let r = AttemptResult { player: attempter, attempt: turn.attempt, outcome };
+            // As every other game reads it (known), so all judge the same.
+            let r = known(AttemptResult { player: attempter, attempt: turn.attempt, outcome }, |t| data.tricks.get(t).map(|e| e.2.unwrap_or(0)));
             if turn.result(&r, now) && turn.online {
                 self.outbox.push(r);
             }
@@ -1583,6 +1605,25 @@ mod tests {
         assert_eq!(t.step, Step::Ready);
         t.tick(since + 5.);
         assert_eq!((t.step, t.ends), (Step::Attempt, since + 5. + 15.));
+    }
+
+    /// Audit 11-24: another game's set trick counts only as this game's trick table reads it: an id the table does not
+    /// know, or a grind sent as a flip, is the leader's invalid trick, not a set nobody can copy; a known flip stays.
+    #[test]
+    fn a_relayed_set_trick_is_read_from_this_games_trick_table() {
+        let kind = |id: &str| match id {
+            "kickflip" => Some(FLIP),
+            "50_50" => Some(4),
+            _ => None,
+        };
+        for (id, why) in [("made_up_trick", "an id the table does not know"), ("50_50", "a grind sent as a flip")] {
+            let mut t = Turn::new(names(2), true, setup(), 0, 0.);
+            let r = known(AttemptResult { player: 0, attempt: t.attempt, outcome: landed(id, 0) }, kind);
+            assert!(t.result(&r, t.since), "{why}");
+            assert_eq!((t.set.clone(), t.step), (None, Step::Result(Some(Fail::Invalid))), "{why}");
+        }
+        let r = known(AttemptResult { player: 0, attempt: 1, outcome: landed("kickflip", 0) }, kind);
+        assert_eq!(r.outcome, landed("kickflip", 0), "a known flip stays as sent");
     }
 
     /// check_players' default fade sends everyone to its waiting slot and round_setup's leader request joins it: one

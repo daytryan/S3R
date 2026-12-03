@@ -104,9 +104,19 @@ impl<T: Trig> GraphHost for VoiceKernels<'_, T> {
                 crate::grain::fss::process_fss(g, object, owner, self.sp)
             }
             crate::grain::fss::HS_PROCESS => filters::shelf_stage(g, self.trig, object, owner),
-            // ReverbModel1 (the environment network's `C9` graphs): the original, interpreted.
+            // VuMeter's tick (the master section's C8 VU buses).
+            0x82B3_76B8 => crate::environment::kernel_port(
+                g,
+                self.trig,
+                function,
+                &[object as u64, owner as u64, flag as u64],
+                self.sp,
+                |r3| r3,
+                |g, _, sp| crate::meters::meter_tick(g, u64::from(object), owner, sp),
+            ),
+            // ReverbModel1 (the environment network's `C9` graphs).
             crate::environment::REVERB_PROCESS => {
-                crate::environment::process_reverb(g, self.trig, object, owner)
+                crate::environment::reverb_block(g, self.trig, object, owner)
             }
             #[cfg(target_arch = "x86_64")]
             other => crate::environment::interpret_kernel(

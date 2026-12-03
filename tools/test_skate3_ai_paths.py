@@ -165,6 +165,10 @@ class Filters(unittest.TestCase):
         # A recording nothing branches into is a root; both here are targets (A_0 of itself, B of A_0).
         self.assertEqual(out["roots"], [])
         self.assertNotIn("raw", out["paths"][0])
+        # Node +24..31 as the leader's sample reads them (0x82454DB0 -> 0x82459BF0): two big-endian words; decode, which
+        # the Skate 1 / 2 exports take, has no such key.
+        self.assertEqual(out["paths"][0]["packed"][1], [0x01020304, 0x05060708])
+        self.assertNotIn("packed", ai.decode(FILE, TRICKS)[0])
         self.assertIn("raw", ai.row_export("street_univ_01", FILE, "disc", filters, TRICKS, raw=True)["paths"][0])
         self.assertEqual(len(out["sha256"]), 64)
 

@@ -92,6 +92,8 @@ fn run() -> Result<(), String> {
     });
     // The Steam lobby size and game admission own the player limit; this adapter only routes bytes.
     let mut peers: BTreeMap<u64, (Instant, i64)> = BTreeMap::new();
+    // Audit 11-09: each sender's datagrams this second (since when, how many), for SENDER_RATE.
+    let mut rates: BTreeMap<u64, (Instant, u32)> = BTreeMap::new();
     if peer != 0 {
         peers.insert(peer, (Instant::now(), 0));
     }
@@ -103,6 +105,8 @@ fn run() -> Result<(), String> {
     let coalesce = skate_net::knob!("SKATE_RELAY_COALESCE", 1) != 0;
     // This loop's datagrams for Steam, (target, bytes in `arena`, [`no_delay`]), sent together after it (see `flags`).
     let (mut batch, mut arena): (Vec<(u64, std::ops::Range<usize>, bool)>, Vec<u8>) = (vec![], vec![]);
+    // A datagram held over to the next batch (a GOODBYE copy).
+    let mut carry: Option<(u64, Vec<u8>, bool)> = None;
     let mut dropped = 0u64;
     let mut failures = 0u64;
     let mut heartbeat = Instant::now() - Duration::from_secs(2);
@@ -171,6 +175,7 @@ fn run() -> Result<(), String> {
             let mut ping_ms = 0;
             // NetworkingMessages expires idle sessions; bound our routing/metrics cache too.
             peers.retain(|id, (seen, _)| seen.elapsed() <= Duration::from_secs(10) || *id == peer);
+            rates.retain(|id, _| peers.contains_key(id));
             for (&id, (_, queued)) in &mut peers {
                 let (_, _, realtime) = messages.get_session_connection_info(
                     &NetworkingIdentity::new_steam_id(SteamId::from_raw(id)),
@@ -205,6 +210,11 @@ fn run() -> Result<(), String> {
         // Audit 10-28 #6: QUIT (true) or LEAVE (false) waits for this loop's sends: the game's GOODBYEs come just before
         // it, and went nowhere (the others saw a frozen skater for 5 s).
         let mut ending = None;
+        if let Some((target, data, state)) = carry.take() {
+            let start = arena.len();
+            arena.extend_from_slice(&data);
+            batch.push((target, start..arena.len(), state));
+        }
         for _ in 0..4096 {
             match socket.recv(&mut buffer) {
                 Ok(n) => {
@@ -264,6 +274,13 @@ fn run() -> Result<(), String> {
                     }
                     parent_seen = Instant::now();
                     let state = no_delay(kind);
+                    // Audit 11-24 (N-3): the game sends every link's GOODBYE in three rounds; a target's next copy waits
+                    // for the next batch, as one batch to a target is one Steam packet (its copies would be lost together).
+                    let goodbye = skate_net::lobby::GOODBYE;
+                    if kind == goodbye && batch.iter().any(|(t, r, _)| *t == target && arena[r.clone()][24] == goodbye) {
+                        carry = Some((target, data.to_vec(), state));
+                        break;
+                    }
                     let start = arena.len();
                     arena.extend_from_slice(data);
                     batch.push((target, start..arena.len(), state));
@@ -333,6 +350,11 @@ fn run() -> Result<(), String> {
                 continue;
             }
             if !peers.contains_key(&id) {
+                // Audit 11-09: members who left make way at once, not 10 s on: in a full lobby a few leaving and
+                // joining together filled the cache, and a joiner's datagrams were dropped until they aged out.
+                if directory.lobby.is_some() && peers.len() >= skate_net::lobby::MAX_PLAYERS + 2 {
+                    peers.retain(|id, _| directory.members.contains(id) || *id == peer);
+                }
                 // A lobby member may open with movement; outside a lobby only a HELLO starts a route.
                 if (directory.lobby.is_none() && kind != skate_net::lobby::HELLO)
                     || peers.len() >= skate_net::lobby::MAX_PLAYERS + 2
@@ -342,6 +364,9 @@ fn run() -> Result<(), String> {
                 peers.insert(id, (Instant::now(), 0));
             }
             peers.get_mut(&id).unwrap().0 = Instant::now();
+            if !within_rate(rates.entry(id).or_insert((Instant::now(), 0)), Instant::now()) {
+                continue;
+            }
             let mut packet = cookie_value.to_le_bytes().to_vec();
             packet.extend(id.to_le_bytes());
             packet.extend(message.data());
@@ -349,7 +374,10 @@ fn run() -> Result<(), String> {
                 failures += 1;
             }
         }
-        if parent_seen.elapsed() > Duration::from_secs(15) {
+        // Audit 11-24 (I3): 25 s: past a 15 s map load (15 s itself dropped the session), and under the members' 30 s
+        // HOST_SILENT (skate-game multiplayer.rs) with 5 s to spare, so a hung host's seat goes and Steam hands the lobby
+        // on before they give up. A game that is gone ends us within a second through `game` above.
+        if parent_seen.elapsed() > Duration::from_secs(25) {
             break;
         }
         // perf 10-18: 1 ms (was 2): up to a millisecond less on every datagram each way.
@@ -443,6 +471,18 @@ impl<R> Default for Gate<R> {
         Self { allowed: Default::default(), window: None, total: 0, per: BTreeMap::new(), parked: vec![] }
     }
 }
+/// Audit 11-09: datagrams a second the relay passes on from one sender: twice what the game reads from a link
+/// (skate-net's LINK_RX_RATE, 4000) with its voice on top. A member sending more filled the game's one receive queue,
+/// and everyone's datagrams were dropped with theirs.
+const SENDER_RATE: u32 = 8000;
+/// Counts one datagram of a sender's (`rate`: since when, how many); false past [`SENDER_RATE`] this second.
+fn within_rate(rate: &mut (Instant, u32), now: Instant) -> bool {
+    if now.duration_since(rate.0) >= Duration::from_secs(1) {
+        *rate = (now, 0);
+    }
+    rate.1 += 1;
+    rate.1 <= SENDER_RATE
+}
 const GATE_WINDOW: Duration = Duration::from_secs(10);
 const PER_USER: u8 = 4;
 const PARK_FOR: Duration = Duration::from_secs(3);
@@ -496,6 +536,15 @@ impl<R> Gate<R> {
 #[cfg(test)]
 mod gate_tests {
     use super::*;
+    /// Audit 11-09: one sender's datagrams past SENDER_RATE in a second are not passed on; the next second they are.
+    #[test]
+    fn a_flooding_sender_is_cut_off_for_the_rest_of_its_second() {
+        let start = Instant::now();
+        let mut rate = (start, 0);
+        let passed = (0..SENDER_RATE + 500).filter(|_| within_rate(&mut rate, start)).count();
+        assert_eq!(passed as u32, SENDER_RATE);
+        assert!(within_rate(&mut rate, start + Duration::from_secs(1)));
+    }
     #[test]
     fn only_members_open_sessions_and_each_only_a_few_times() {
         let (own, member, stranger) = (1, 2, 3);

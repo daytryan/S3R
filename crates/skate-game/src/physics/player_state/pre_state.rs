@@ -29,6 +29,7 @@ pub(super) fn advance(physics: &mut GamePhysics, skater: &mut SkaterRuntime) -> 
                 | PhysicalStateId::Teleporting
                 | PhysicalStateId::LandingOnDeck
                 | PhysicalStateId::Skitching
+                | PhysicalStateId::FollowPath
                 | PhysicalStateId::Nonspecific
         )
     {

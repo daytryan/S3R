@@ -53,11 +53,20 @@ class VerifiedOnce(unittest.TestCase):
                 self.assertNotIn('mod-x', json.loads(cache.read_text()), 'a failed item is not remembered')
 
 
+class Items(unittest.TestCase):
+    def test_sixteen_items(self):
+        # User 11-03: the Skate1Map mod left the list (the Skate 1 map is built from the Skate 1 disc); 11-04: the RPCS3
+        # New San Van mod too (New San Van from the Skate 2 disc, Maloof from its pack, the four mod parks dropped)
+        self.assertEqual(len(sources.ITEMS), 16)
+        self.assertFalse({'mod-skate1map', 'mod-newsanvan'} & {i[0] for i in sources.ITEMS})
+        self.assertNotIn('mod-newsanvan', sources.REFERENCE['items'])
+
+
 @unittest.skipUnless(SSF.is_dir(), 'needs Skate Source Files')
 class Sources(unittest.TestCase):
-    def test_all_18_found_in_skate_source_files(self):
+    def test_all_16_found_in_skate_source_files(self):
         found = sources.scan([SSF])
-        self.assertEqual(len(sources.ITEMS), 18)
+        self.assertEqual(len(sources.ITEMS), 16)
         self.assertEqual({k: v['status'] for k, v in found.items()}, {i[0]: 'ok' for i in sources.ITEMS})
 
     def test_shuffled_layout_with_odd_names(self):

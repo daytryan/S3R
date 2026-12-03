@@ -4,5 +4,15 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[dev-dependencies]
+[dependencies]
 skate-audio-formats = { path = "../skate-audio-formats" }
+# pcm::map_file: beds play from their mapped PCM-cache file; already in the lockfile (fontdb).
+memmap2 = "=0.9.11"
+
+[features]
+# The PowerPC interpreter: the oracle the ports are checked against (`SKATE_AUDIO_SHADOW`, the boot
+# provenance, the physics and scoring oracles). Without it every call is served natively and code no
+# port serves stops with an error; the shipped game builds without it.
+interpreter = []
+# Dev diagnostic for porting the boot: which boot phase's bytes each later phase reads.
+provenance = ["interpreter"]

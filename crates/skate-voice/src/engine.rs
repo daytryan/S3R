@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
         mpsc::{Receiver, RecvTimeoutError},
     },
     thread::JoinHandle,
@@ -51,6 +51,9 @@ pub struct Shared {
     /// are never decoded.
     pub volumes: Mutex<BTreeMap<u64, u16>>,
     pub ptt: AtomicBool,
+    /// When the game last said so ([`Shared::set_ptt`], [`clock_ms`]): the voice thread lets go of a held key the game
+    /// has not confirmed for [`PTT_STALE_MS`] (audit 11-09: a stalled game thread kept the microphone sending).
+    pub ptt_at: AtomicU64,
     /// Published: who is talking (actor → when their last packet came, voice clock ms); gone 250 ms after it.
     pub talking: Mutex<BTreeMap<u64, u64>>,
     /// Published: our gate is open (we are sending; alone in a session too, so our own mic lights while nothing goes
@@ -72,6 +75,7 @@ impl Shared {
             listen: Mutex::default(),
             volumes: Mutex::default(),
             ptt: AtomicBool::new(false),
+            ptt_at: AtomicU64::new(0),
             talking: Mutex::default(),
             sending: AtomicBool::new(false),
             audible: AtomicBool::new(false),
@@ -108,8 +112,24 @@ impl Drop for Handle {
     }
 }
 
-/// Starts the voice thread: it wakes on each mic buffer (or every 5 ms) and runs the engine on what came.
-pub fn spawn(shared: Arc<Shared>, mic: Receiver<Vec<f32>>, incoming: Receiver<(u64, Vec<u8>)>, io: Box<dyn Io>) -> Handle {
+/// Push to Talk held without the game saying so again this long is let go.
+const PTT_STALE_MS: u64 = 500;
+/// Milliseconds on a clock the game and the voice thread share.
+pub fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+impl Shared {
+    /// The game, each frame: Push to Talk is held or not.
+    pub fn set_ptt(&self, held: bool) {
+        self.ptt_at.store(clock_ms(), Relaxed);
+        self.ptt.store(held, Relaxed);
+    }
+}
+
+/// Starts the voice thread: it wakes on each mic buffer (or every 5 ms) and runs the engine on what came. An error when
+/// the thread can't start (audit 11-09: it took the game down).
+pub fn spawn(shared: Arc<Shared>, mic: Receiver<Vec<f32>>, incoming: Receiver<(u64, Vec<u8>)>, io: Box<dyn Io>) -> std::io::Result<Handle> {
     let stop = Arc::new(AtomicBool::new(false));
     let thread = std::thread::Builder::new()
         .name("voice".into())
@@ -120,7 +140,7 @@ pub fn spawn(shared: Arc<Shared>, mic: Receiver<Vec<f32>>, incoming: Receiver<(u
                 if let Err(error) = crate::priority::raise() {
                     eprintln!("Voice chat could not raise its thread: {error}");
                 }
-                let (mut engine, start) = (Engine::new(shared, io), Instant::now());
+                let (mut engine, start) = (Engine::new(shared.clone(), io), Instant::now());
                 let (mut samples, mut datagrams) = (vec![], vec![]);
                 while !stop.load(Relaxed) {
                     match mic.recv_timeout(TICK) {
@@ -131,14 +151,16 @@ pub fn spawn(shared: Arc<Shared>, mic: Receiver<Vec<f32>>, incoming: Receiver<(u
                     }
                     samples.extend(mic.try_iter().flatten());
                     datagrams.extend(incoming.try_iter());
+                    if clock_ms().saturating_sub(shared.ptt_at.load(Relaxed)) > PTT_STALE_MS {
+                        shared.ptt.store(false, Relaxed);
+                    }
                     engine.step(start.elapsed().as_millis() as u64, &samples, &datagrams);
                     samples.clear();
                     datagrams.clear();
                 }
             }
-        })
-        .expect("voice thread");
-    Handle { stop, thread: Some(thread) }
+        })?;
+    Ok(Handle { stop, thread: Some(thread) })
 }
 
 /// A speaker being heard: their jitter buffer and the samples pulled from it not mixed yet.

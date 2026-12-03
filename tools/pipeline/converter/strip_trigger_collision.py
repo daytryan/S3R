@@ -2,7 +2,7 @@
 drop_triggers): retail rides through them (round2-research R7). Matches by the untouched section bytes.
 
 usage: py strip_trigger_collision.py REPO SIM_DIR MAP.skate [--write]
-  SIM_DIR  the district stream folder the map's Sim stream came from (stages.py MOD_MAPS: --sim, else --pres)
+  SIM_DIR  the district stream folder the map's Sim stream came from (convert_ps3's --sim, else --pres)
   --write  replace MAP.skate (the original kept as MAP.skate.pre-triggers) and refresh its sha256 in maps.json
            (kept as maps.json.pre-triggers); without it, only lists what would go.
 """

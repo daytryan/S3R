@@ -477,16 +477,16 @@ fn run(
 ) -> Result<(), String> {
     open_audio_error_log();
     if game_side::enabled() {
-        // A game side that gets stuck mid-session is booted again: a fresh runtime is a fresh
-        // guest heap. ponytail: three boots, then the ported path is the safety net — a
-        // game-side failure costs its exactness, not the sound.
-        for boot in 1..=3 {
-            match run_game_side(&assets, &live, &observations, status) {
-                Ok(()) => return Ok(()),
-                Err(error) => log_audio_error(&format!("game_side_failed boot={boot} error={error}")),
-            }
-        }
-        log_audio_error("game side failed three boots; falling back to the ported player audio");
+        // A game side that gets stuck mid-session is booted again (a fresh runtime is a fresh guest
+        // heap); nothing stands in for it (user 11-06: no fallback).
+        reboot_until_done(
+            |boot| {
+                run_game_side(&assets, &live, &observations, status)
+                    .inspect_err(|error| log_audio_error(&format!("game_side_failed boot={boot} error={error}")))
+            },
+            |_| std::thread::sleep(std::time::Duration::from_secs(5)),
+        );
+        return Ok(());
     }
     let Prepared {
         mut runtime,
@@ -2050,8 +2050,21 @@ impl OfflineRender {
 /// An [`OfflineRender`] boot stopped because its export ended.
 const CANCELLED: &str = "cancelled";
 
-/// The live worker's boot order (`run`): the game side, three boots, then the ported path; `cancelled` stops it
-/// between them.
+/// Run `boot` (its count, from 1) until it returns `Ok`, with `pause` after each failure past the third: a boot
+/// that keeps failing is retried every few seconds rather than spun on, and no other path stands in for it.
+fn reboot_until_done(mut boot: impl FnMut(u64) -> Result<(), String>, mut pause: impl FnMut(u64)) {
+    for count in 1u64.. {
+        if boot(count).is_ok() {
+            return;
+        }
+        if count >= 3 {
+            pause(count);
+        }
+    }
+}
+
+/// An export's boot (`OfflineRender`): the game side, up to three boots, and no other path (user 11-06: no
+/// fallback; the ported path only by `SKATE_AUDIO_GAME_SIDE=0`); `cancelled` stops it between them.
 fn first_boot<T>(
     game_side: bool,
     cancelled: &dyn Fn() -> bool,
@@ -2059,6 +2072,7 @@ fn first_boot<T>(
     ported: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     if game_side {
+        let mut last = String::new();
         for boot in 1..=3 {
             if cancelled() {
                 return Err(CANCELLED.into());
@@ -2066,10 +2080,13 @@ fn first_boot<T>(
             match side() {
                 Ok(done) => return Ok(done),
                 Err(error) if error == CANCELLED => return Err(error),
-                Err(error) => log_audio_error(&format!("export game_side_failed boot={boot} error={error}")),
+                Err(error) => {
+                    log_audio_error(&format!("export game_side_failed boot={boot} error={error}"));
+                    last = error;
+                }
             }
         }
-        log_audio_error("export: game side failed three boots; falling back to the ported player audio");
+        return Err(format!("the game side failed three boots: {last}"));
     }
     if cancelled() {
         return Err(CANCELLED.into());
@@ -2111,14 +2128,14 @@ mod tests {
         path
     }
 
-    /// Owner 10-18: the export boots as the live worker does (three game-side boots, then the ported path), and an
-    /// ended export's boot stops between them.
+    /// User 11-06 ("i dont want a fall back"): three failed game-side boots fail the export instead of handing it
+    /// to the ported path (owner 10-18's fallback); an ended export's boot stops between them.
     #[test]
-    fn export_boot_falls_back_to_the_ported_path() {
+    fn export_boot_fails_instead_of_falling_back() {
         let no = || false;
         let mut tries = 0;
         let got = first_boot(true, &no, || { tries += 1; Err::<&str, String>("guest heap".into()) }, || Ok("ported"));
-        assert_eq!((got, tries), (Ok("ported"), 3));
+        assert_eq!((got, tries), (Err("the game side failed three boots: guest heap".into()), 3));
         assert_eq!(first_boot(true, &no, || Ok("side"), || Ok("ported")), Ok("side"));
         assert_eq!(first_boot(false, &no, || Ok("side"), || Ok("ported")), Ok("ported"));
         let mut tries = 0;
@@ -2126,6 +2143,22 @@ mod tests {
         assert_eq!((got, tries), (Err(CANCELLED.into()), 0));
         let got = first_boot(true, &no, || { tries += 1; Err::<&str, String>(CANCELLED.into()) }, || Ok("ported"));
         assert_eq!((got, tries), (Err(CANCELLED.into()), 1), "a boot cancelled inside is not tried again");
+    }
+
+    /// The live worker reboots the game side until it runs, pausing after each failure past the third, and never
+    /// gives up on it (user 11-06: no fallback).
+    #[test]
+    fn the_worker_reboots_the_game_side_until_it_runs() {
+        let (mut boots, mut pauses) = (Vec::new(), Vec::new());
+        reboot_until_done(
+            |count| {
+                boots.push(count);
+                if count < 6 { Err("stuck".into()) } else { Ok(()) }
+            },
+            |count| pauses.push(count),
+        );
+        assert_eq!(boots, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(pauses, [3, 4, 5]);
     }
 
     #[test]

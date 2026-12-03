@@ -397,6 +397,21 @@ SK["round_over/stateenter"] = function(o, self, m, vars)
   return o(self, m, vars)
 end
 
+-- Audit 11-24: the disc's process_attempt (SKATE 957-976) tests FollowerOrder[FollowerIndex] where it means [i]: a leaver
+-- next up skipped every follower after it, only on the consoles that heard the leave before it ran. The same with [i].
+SK["process_attempt/stateenter"] = function(o, self, m, vars)
+  vars.EndOfFollowers = true
+  vars.FollowerIndex = vars.FollowerIndex + 1
+  for i = vars.FollowerIndex, table.getn(vars.FollowerOrder) do
+    if Online.IsPlayerDisconnected(vars.FollowerOrder[i]) == false then
+      vars.FollowerIndex, vars.EndOfFollowers = i, false
+      break
+    end
+    vars.RemoveList[table.getn(vars.RemoveList) + 1] = vars.FollowerOrder[i]
+  end
+  ChangeState("follower_setup")
+end
+
 -- Skate 3's rule (user 10-28): stepping off the board once in the spot fails the attempt (S3 619-627: the leader's trick
 -- is invalid; 1149-1156: the follower's not copied). The disc has no skateroffboard handler: Session::new names these for
 -- leader_attempt / follower_attempt, the states the disc enters on a spot volume (S3's OkToScore). They fail it as the

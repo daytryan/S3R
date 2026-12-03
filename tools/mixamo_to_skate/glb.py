@@ -12,6 +12,9 @@ class ConversionError(ValueError):
     pass
 
 
+DROPPED_MATERIAL_EXTENSIONS = ('KHR_materials_unlit', 'VRMC_materials_mtoon', 'KHR_materials_emissive_strength')
+
+
 def require(condition, message):
     if not condition:
         raise ConversionError(message)
@@ -114,7 +117,8 @@ class Document:
         types = {5120:'i1', 5121:'u1', 5122:'<i2', 5123:'<u2', 5125:'<u4', 5126:'<f4'}
         sizes = {'SCALAR':1, 'VEC2':2, 'VEC3':3, 'VEC4':4, 'MAT4':16}
         dtype, width = np.dtype(types[a['componentType']]), sizes[a['type']]
-        require(0 < a['count'] <= 6_000_000, 'Accessor count out of supported range')
+        # No count cap (user 11-07, any vertex count): the bounds check below keeps it inside the file.
+        require(a['count'] > 0, 'Accessor count out of supported range')
         v = self.doc['bufferViews'][a['bufferView']]
         data = self.view(a['bufferView'])
         start, stride = a.get('byteOffset', 0), v.get('byteStride', dtype.itemsize*width)
@@ -190,7 +194,14 @@ class Writer:
                     fix(value)
         for m in source.doc.get('materials', []):
             m = copy.deepcopy(m)
+            # VRM/MToon and unlit looks draw as plain PBR; any other extension still needs a conversion.
+            for name in DROPPED_MATERIAL_EXTENSIONS:
+                m.get('extensions', {}).pop(name, None)
             require(not m.get('extensions'), 'Material extensions require explicit conversion')
+            # A skater is one skinned mesh: see-through parts draw without depth and show its far side. Cut-outs (as
+            # the stock hair) keep holes and stay solid; FBX exports often mark solid textures transparent (11-05).
+            if m.get('alphaMode') == 'BLEND':
+                m['alphaMode'] = 'MASK'
             m.pop('extras', None)
             fix(m)
             self.doc['materials'].append(m)
@@ -213,3 +224,46 @@ class Writer:
         Path(path).write_bytes(struct.pack('<III', 0x46546c67, 2, 28+len(encoded)+len(data)) +
                               struct.pack('<I4s', len(encoded), b'JSON') + encoded +
                               struct.pack('<I4s', len(data), b'BIN\0') + data)
+
+
+def pack_gltf(source, output):
+    """A .gltf and the buffers/images it names beside it, as one GLB. Files outside its folder are refused."""
+    from urllib.parse import unquote
+    source = Path(source).resolve()
+    folder = source.parent
+    require(source.stat().st_size <= 64 * 1024**2, 'glTF JSON exceeds 64 MiB')
+    doc = json.loads(source.read_text(encoding='utf-8'))
+    def load(uri):
+        if uri.startswith('data:'):
+            require(';base64,' in uri, 'Unsupported data URI')
+            return base64.b64decode(uri.split(',', 1)[1], validate=True)
+        path = (folder/unquote(uri)).resolve()
+        require(path.is_relative_to(folder) and path.is_file(), 'glTF file reference outside its folder')
+        require(path.stat().st_size <= 512 * 1024**2, 'glTF buffer exceeds 512 MiB')
+        return path.read_bytes()
+    buffers = [load(b.get('uri', '')) for b in doc.get('buffers', [])]
+    require(len(buffers) >= 1, 'glTF has no buffers')
+    w = Writer()
+    w.doc = doc
+    starts = []
+    for data in buffers:
+        w.data.extend(bytes(-len(w.data) % 4))
+        starts.append(len(w.data))
+        w.data.extend(data)
+    for v in doc.get('bufferViews', []):
+        b = v.get('buffer', 0)
+        require(0 <= b < len(buffers), 'Invalid buffer index')
+        v['buffer'] = 0
+        v['byteOffset'] = v.get('byteOffset', 0) + starts[b]
+    for image in doc.get('images', []):
+        if 'uri' in image:
+            data = load(image.pop('uri'))
+            image['mimeType'] = 'image/png' if data[:4] == PNG_MAGIC else 'image/jpeg'
+            w.data.extend(bytes(-len(w.data) % 4))
+            doc.setdefault('bufferViews', []).append({'buffer':0, 'byteOffset':len(w.data), 'byteLength':len(data)})
+            w.data.extend(data)
+            image['bufferView'] = len(doc['bufferViews'])-1
+    w.save(output)
+
+
+PNG_MAGIC = bytes([0x89, 0x50, 0x4E, 0x47])

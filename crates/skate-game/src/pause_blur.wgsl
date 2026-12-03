@@ -3,6 +3,7 @@
 // i_BlurRadius/3200 UV on each axis (no aspect correction, as retail).
 // Both passes are folded into one 11x11 product here.
 #import bevy_ui::ui_vertex_output::UiVertexOutput
+#import bevy_ui_render::color_space::linear_rgb_to_srgb
 @group(1) @binding(0) var scene: texture_2d<f32>;
 @group(1) @binding(1) var scene_sampler: sampler;
 // ponytail: i_BlurRadius is set by default.xex at runtime and not yet recovered;
@@ -19,5 +20,11 @@ fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
                 * weights[abs(x)] * weights[abs(y)];
         }
     }
+#ifdef UI_GAMMA
+    // APT-GAMMA: the presentation camera's UI pass writes sRGB-encoded colour (vendor/README.md); the opaque blur
+    // reads back as before.
+    return vec4(linear_rgb_to_srgb(color), 1.0);
+#else
     return vec4(color, 1.0);
+#endif
 }

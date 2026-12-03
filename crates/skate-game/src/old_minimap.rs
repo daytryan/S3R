@@ -76,15 +76,19 @@ struct Icon {
     world: [f32; 2],
 }
 /// Skate 1's district plate: hudminimap's text laid out per district (`plates`, by index; empty = no name), for the
-/// district of the nearest of `points` (world x, z, index). Retail latches it at world entry (0x824641f8 writes the
-/// index GetMiniMapDistrict reads, then ShowMiniMap(true) plays the 'intro'), so it does not change while riding.
+/// district WorldPainter paints under the skater: the last of `rects` (world x0, z0, x1, z1, index) that holds them
+/// (old_hud1 puts one over the whole world first: no region reads financial, 0x82323b18). Retail latches it at world
+/// entry (0x824641f8 writes the index GetMiniMapDistrict reads, then ShowMiniMap(true) plays the 'intro'), so it does
+/// not change while riding.
 #[derive(serde::Deserialize)]
 struct District {
     texture: String,
     size: [u32; 2],
     colour: [f32; 4],
     plates: Vec<Vec<Vertex>>,
-    points: Vec<[f32; 3]>,
+    /// Empty in an install from before 11-05 (it has `points`): no plate until the pipeline reruns.
+    #[serde(default)]
+    rects: Vec<[f32; 5]>,
     /// hud_minimap's 'intro' frames (60 Hz) for the plate: [alpha, y px from its rest]; the last is at rest.
     #[serde(default)]
     intro: Vec<[f32; 2]>,
@@ -244,13 +248,14 @@ impl Minimap {
     }
 
     /// World entry: latch the plate's district and, when it changed, play its intro.
-    // ponytail: retail replays the intro on every world entry; a teleport within the district (or a bail's respawn
-    // jump) doesn't here, as whether Skate 1's marker go-to re-enters the world wasn't traced.
+    // ponytail: retail replays the intro on every world entry (0x824641f8, called only by the load flow's state
+    // 0x825A9A30); which of our teleports are loads isn't mapped, so a teleport within the district (or a bail's
+    // respawn jump) doesn't replay it here.
     fn enter(&mut self) {
         let at = self.at();
         let Some(d) = &self.district else { return };
-        let near = d.points.iter().min_by(|a, b| at.distance_squared(Vec2::new(a[0], a[1])).total_cmp(&at.distance_squared(Vec2::new(b[0], b[1]))));
-        let near = near.map(|p| p[2] as usize);
+        let near = d.rects.iter().rev().find(|r| (r[0]..r[2]).contains(&at.x) && (r[1]..r[3]).contains(&at.y));
+        let near = near.map(|r| r[4] as usize);
         if near != self.view.district {
             (self.view.district, self.view.entered) = (near, 0.);
         }
@@ -458,7 +463,7 @@ impl Minimap {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn page(name: &str, size: u32) -> Page {
@@ -513,7 +518,7 @@ mod tests {
                 size: [8, 8],
                 colour: [1.; 4],
                 plates: vec![vec![Vertex { position: [1., 1.], uv: [0., 0.] }; 3], Vec::new()],
-                points: vec![[0., 0., 0.], [1000., 0., 1.]],
+                rects: vec![[-1e4, -1e4, 1e4, 1e4, 0.], [500., -1e4, 1500., 1e4, 1.]],
                 intro: Vec::new(),
             }),
             view: View::default(),
@@ -812,7 +817,7 @@ mod tests {
         // Past 350 m an icon is gone.
         m.icons = vec![Icon { page: page("icon", 32), world: [0., 600.] }];
         assert!(!m.draws(&[], None).iter().any(|d| d.texture == "icon"));
-        // The arrow comes after the map and icons; the plate shows the nearest district (none for an empty name).
+        // The arrow comes after the map and icons; the plate shows the skater's district (none for an empty name).
         let draws = m.draws(&[(2, Vec2::new(0., 990.))], None);
         assert_eq!(draws.iter().rev().nth(1).unwrap().texture, "arrow");
         assert_eq!(draws.last().unwrap().texture, "font");
@@ -865,6 +870,24 @@ mod tests {
         is(&m, [1., 5., 5.]);
     }
 
+    /// H4: the plate reads WorldPainter's district under the skater (old_hud1's rects): the last painted square that
+    /// holds them, half-open, never the nearest; the world-wide first one where nothing is painted.
+    #[test]
+    fn skate1_district_plate_reads_the_painted_district() {
+        let mut m = skate1();
+        m.district.as_mut().unwrap().rects = vec![[-1e9, -1e9, 1e9, 1e9, 0.], [0., 0., 128., 128., 1.], [64., 64., 66., 66., 0.]];
+        let district = |m: &mut Minimap, x: f32, z: f32| {
+            m.view = View::default();
+            m.update(Vec3::new(x, 0., z), Vec2::NEG_Y, 0.);
+            m.view.district
+        };
+        assert_eq!(district(&mut m, 10., 10.), Some(1));
+        assert_eq!(district(&mut m, 127.9, 127.9), Some(1));
+        assert_eq!(district(&mut m, 65., 65.), Some(0), "a later square paints over an earlier one");
+        assert_eq!(district(&mut m, 128., 10.), Some(0), "half-open: x1 is outside");
+        assert_eq!(district(&mut m, -0.1, 10.), Some(0), "unpainted");
+    }
+
     /// Offline renders of the installed minimaps (SKATE1_HUD_ROOT / SKATE2_HUD_ROOT) into MINIMAP_RENDER_DIR: the
     /// engine's draws rasterised in software, 3x, over a flat backdrop, for side-by-side checks with retail frames.
     #[test]
@@ -914,7 +937,8 @@ mod tests {
         }
     }
 
-    mod raster {
+    /// Also skate3_minimap's snapshot test.
+    pub(crate) mod raster {
         use super::*;
         use image::{Rgba, RgbaImage};
 
@@ -937,7 +961,7 @@ mod tests {
             px(x0, y0).lerp(px(x0 + 1., y0), fx).lerp(px(x0, y0 + 1.).lerp(px(x0 + 1., y0 + 1.), fx), fy)
         }
         /// `draws` (stage px) inside `crop` (x, y, w, h), `k` output px per stage px, alpha-blended in order over `backdrop`.
-        pub(super) fn render(root: &std::path::Path, draws: &[Draw], crop: [f32; 4], k: u32, backdrop: Rgba<u8>) -> RgbaImage {
+        pub(crate) fn render(root: &std::path::Path, draws: &[Draw], crop: [f32; 4], k: u32, backdrop: Rgba<u8>) -> RgbaImage {
             let [cx, cy, cw, ch] = crop;
             let (w, h) = ((cw as u32) * k, (ch as u32) * k);
             let mut out = RgbaImage::from_pixel(w, h, backdrop);
@@ -954,12 +978,10 @@ mod tests {
                     let hi = p[0].max(p[1]).max(p[2]).min(Vec2::new(w as f32, h as f32)).ceil();
                     for y in lo.y as u32..hi.y as u32 {
                         for x in lo.x as u32..hi.x as u32 {
-                            let q = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                            let b = [(p[2] - p[1]).perp_dot(q - p[1]) / area, (p[0] - p[2]).perp_dot(q - p[2]) / area];
-                            let b = [b[0], b[1], 1. - b[0] - b[1]];
-                            if b.iter().any(|&v| v < -1e-4) {
+                            // One triangle per pixel centre on a shared edge, as the GPU: no seam down a quad's diagonal.
+                            let Some(b) = crate::apt_scene::coverage([p[0].into(), p[1].into(), p[2].into()], [x as f32 + 0.5, y as f32 + 0.5]) else {
                                 continue;
-                            }
+                            };
                             let uv = Vec2::from(tri[0].uv) * b[0] + Vec2::from(tri[1].uv) * b[1] + Vec2::from(tri[2].uv) * b[2];
                             let c = sample(t, uv) * Vec4::from(d.multiply) + Vec4::from(d.add);
                             // Straight-alpha "over".

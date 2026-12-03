@@ -358,7 +358,8 @@ impl Session {
             }
             let t: mlua::Table = s.get("names")?;
             for (i, name) in names.iter().enumerate() {
-                t.set(i, name.as_str())?;
+                // Audit 11-24: show_result hands string.format a line holding the winner's name (DR 447, SR 626).
+                t.set(i, name.replace('%', "\u{FF05}"))?;
             }
             Ok(())
         })?;
@@ -514,7 +515,8 @@ impl Session {
     /// S.K.A.T.E.'s "already been done" tricks ([trick, 180s], oldest first) and the place of the one last repeated.
     pub fn abds(&self) -> (Vec<(i64, i64)>, Option<usize>) {
         let Ok((list, hit)) = self.lua::<(Vec<Vec<i64>>, i64)>("return __abds()") else { return (Vec::new(), None) };
-        (list.into_iter().map(|p| (p[0], p.get(1).copied().unwrap_or(0))).collect(), usize::try_from(hit).ok())
+        // Audit 11-09: an entry without its trick (a peer's air that named none) is left out, not indexed.
+        (list.into_iter().filter_map(|p| Some((*p.first()?, p.get(1).copied().unwrap_or(0)))).collect(), usize::try_from(hit).ok())
     }
 }
 
@@ -578,6 +580,18 @@ pub(crate) fn decode(text: &str, slot: usize, tick: i64) -> Option<(String, Json
     let event = v["e"].as_str().filter(|e| RELAYED.contains(e))?.to_owned();
     let sent = v["k"].as_i64().unwrap_or(tick);
     let mut m = v["m"].as_object().filter(|m| m.iter().all(|(k, v)| fits(k, v)))?.clone();
+    // Audit 11-09: and with every field its event's handlers read: a script formats or adds them unasked, so one
+    // missing (`{"e":"sequencecomplete","m":{}}`) was a Lua error on every other console, which ended their match.
+    let needs: &[&str] = match event.as_str() {
+        "sequencecomplete" => &["SequenceScore", "StartTick", "StartSimGameTick", "Wipedout"],
+        "aircompleted" => &["FirstScorableId", "Wipedout"],
+        "trickcomplete" => &["TrickType"],
+        "triggerentercollision" | "triggerexitcollision" => &["VolumeID"],
+        _ => &[],
+    };
+    if !needs.iter().all(|key| m.contains_key(*key)) {
+        return None;
+    }
     m.insert("PlayerID".into(), json!(slot));
     for key in ["StartTick", "StartSimGameTick"] {
         if let Some(t) = m.get(key).and_then(Json::as_i64) {
@@ -597,7 +611,7 @@ fn fits(key: &str, v: &Json) -> bool {
         RACE_CLOCK => v.is_number(),
         "InBoundary" | "air" | "trick" | "grab" | "launch" | "switch" | MARKER_USED => v.is_boolean(),
         "first" => v.is_null() || v.is_i64(),
-        "label" | "id" => v.is_null() || v.is_string(),
+        "label" | "id" => v.is_null() || v.as_str().is_some_and(|s| s.len() <= 128),
         "types" => v.as_object().is_some_and(|t| t.values().all(Json::is_boolean)),
         "S" => v.as_object().is_some_and(|s| s.iter().all(|(k, v)| k != "S" && fits(k, v))),
         _ => false,
@@ -612,16 +626,27 @@ const MARKER_USED: &str = "UsedSessionMarker";
 /// Events the local player's probe makes that every script hears. Each carries the player's trick state at the
 /// time (`"S"`, which the Trick queries read for that player: [`Run::deliver`]). skateroffboard is Skate 3's (user
 /// 10-28: S.K.A.T.E.'s step off the board); an older build drops it.
-pub(crate) const RELAYED: [&str; 8] = [
+///
+/// Audit 11-09: not boundarytriggered. No probe sends it ([`Run::deliver`] makes each console's own from the trigger
+/// volumes), and a peer's without its BoundaryID was a Lua error in every race script: everyone else's race ended.
+pub(crate) const RELAYED: [&str; 7] = [
     "triggerentercollision",
     "triggerexitcollision",
     "sequencecomplete",
     "wipeout",
     "aircompleted",
     "trickcomplete",
-    "boundarytriggered",
     "skateroffboard",
 ];
+
+/// The race clock a peer's event is timed by: theirs, bounded by ours. Audit 11-09: one far off (-1e9) won the race at
+/// 0:00.00. Audit 11-24: within 60 s, not 5: each console's race starts after its own load (no start sync).
+fn peer_clock(theirs: Option<f64>, ours: Option<f64>) -> Option<f64> {
+    match (theirs, ours) {
+        (Some(theirs), Some(ours)) => Some(theirs.clamp(ours - 60., ours + 60.)),
+        (theirs, _) => theirs,
+    }
+}
 
 // ---------------------------------------------------------------- standings
 /// What the scripts report of each player (Contest / ChallengeManager / Skate calls), for the HUD and the result.
@@ -729,6 +754,10 @@ impl Run {
     pub fn me(&self) -> usize {
         self.session.me
     }
+    /// The player in `slot` left the match (its name stays in `names`).
+    pub fn has_left(&self, slot: usize) -> bool {
+        self.gone.contains(&slot)
+    }
     /// Audit 10-28 GAP-9: a race's spectator (camera on another player, Online.SwitchCamera) moves to the next racer
     /// (RT, input.cfg SpectatorNext = RTrigger.pressed) or the one before (LT, SpectatorPrev). INFERRED: the C++
     /// consumer is UNRECOVERED; the cycle keeps the scripts' own pick (FindAnActiveSkater: unfinished, connected
@@ -763,15 +792,24 @@ impl Run {
         }
         for (slot, text) in inbox {
             if let Some((event, message)) = decode(&text, slot, self.session.tick) {
-                self.session.heard(message.get(RACE_CLOCK).and_then(Json::as_f64))?;
+                let clock = peer_clock(message.get(RACE_CLOCK).and_then(Json::as_f64), self.session.race_clock());
+                self.session.heard(clock)?;
                 let delivered = self.deliver(data, &event, &message);
                 self.session.heard(None)?;
-                delivered?;
+                // Audit 11-09: a script error on a peer's event is that event's, not the end of our match (as an error
+                // on our own still is): what a modified peer sends must never quit everyone else.
+                if let Err(e) = delivered {
+                    warn_once!("Skate 1 online: a player's {event} failed: {e}");
+                }
             }
         }
         for (slot, name) in players.iter().enumerate() {
             if name.is_empty() && slot != self.me() && self.gone.insert(slot) {
                 self.session.gone(slot)?;
+                // Audit 11-24: the disc picks a spectator's racer once (DR 308-317); watching the leaver, the next racer.
+                if self.camera == Some(slot) {
+                    self.spectate(true);
+                }
             }
         }
         self.apply(data)?;
@@ -788,10 +826,15 @@ impl Run {
         // ponytail: another player's trick state is as of their last event (the scripts query it on those events).
         if let (Some(state), Some(id)) = (message.get("S"), message["PlayerID"].as_u64()) {
             self.session.skater(id as usize, state)?;
-            if let (Some(first), Some(label)) = (state["first"].as_i64(), state["label"].as_str()) {
+            // Audit 11-09: `first` is a trick's index; any number from a peer grew these maps without end.
+            let first = state["first"].as_i64().filter(|f| (0..4096).contains(f));
+            // And a label is a string id (letters, digits, "_"): it is drawn as the trick's name, where any other text
+            // could carry the movie's markup.
+            let id_shaped = |l: &&str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if let (Some(first), Some(label)) = (first, state["label"].as_str().filter(id_shaped)) {
                 self.labels.insert(first, data.trick_name(label));
             }
-            if let (Some(first), Some(id)) = (state["first"].as_i64(), state["id"].as_str()) {
+            if let (Some(first), Some(id)) = (first, state["id"].as_str()) {
                 self.gestures.insert(first, crate::skate1_missions::gesture_of(id));
             }
         }
@@ -1326,6 +1369,8 @@ pub(crate) struct Skate1Online {
     failed: bool,
     /// LT / RT held last frame (the spectator's press edges, [`Run::spectate`]).
     triggers: [bool; 2],
+    /// The match token and each slot's last name seen before the run starts ([`known_names`]).
+    seen: (u64, Vec<String>),
 }
 
 pub(crate) struct Skate1OnlinePlugin;
@@ -1377,6 +1422,10 @@ pub(crate) fn drive(world: &mut World) {
         if online.failed {
             return;
         }
+        if online.run.is_none() {
+            // Audit 11-24: a player who leaves while the run waits gets a blank name in Match::players; its row keeps it.
+            known_names(&mut online.seen, token, &world.resource::<Match>().players);
+        }
         if online.run.is_none() && !trip_over(world, "Skate_1_San_Vanelona") {
             world.resource_mut::<Match>().hold = true;
             return;
@@ -1392,7 +1441,7 @@ pub(crate) fn drive(world: &mut World) {
                 } else if m.players.is_empty() {
                     vec![crate::skate2_contests::player_name(world)]
                 } else {
-                    m.players.clone()
+                    known_names(&mut online.seen, token, &m.players)
                 }
             };
             let me = if token == 0 { 0 } else { slot };
@@ -1519,6 +1568,21 @@ fn party_exchange(world: &mut World, online: &mut Skate1Online, data: &Data) {
         info!("Skate 1 Party Play: {row} again");
         end(world, online);
     }
+}
+
+/// The names a run starting now gets: Match::players (a player who left has a blank one), from `seen` (the match token,
+/// each slot's last name).
+fn known_names(seen: &mut (u64, Vec<String>), token: u64, players: &[String]) -> Vec<String> {
+    if seen.0 != token {
+        *seen = (token, Vec::new());
+    }
+    seen.1.resize(players.len(), String::new());
+    for (known, name) in seen.1.iter_mut().zip(players) {
+        if !name.is_empty() {
+            known.clone_from(name);
+        }
+    }
+    seen.1.clone()
 }
 
 /// Bug 10-31: a Party Play start travels to the Skate 1 map behind the loading screen. The script, started with the
@@ -1799,7 +1863,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_peer_s_extreme_ticks_cannot_overflow() {
-        let text = json!({"e": "sequencecomplete", "m": {"StartTick": i64::MAX}, "k": i64::MIN}).to_string();
+        let text = json!({"e": "sequencecomplete", "m": {"StartTick": i64::MAX, "StartSimGameTick": 0, "SequenceScore": 1, "Wipedout": false}, "k": i64::MIN}).to_string();
         let (_, m) = decode(&text, 0, 5).unwrap();
         assert_eq!(m["StartTick"], json!(i64::MAX));
     }
@@ -1814,6 +1878,13 @@ pub(crate) mod tests {
             json!({"e": "sequencecomplete", "m": {"SequenceScore": "lots"}}),
             json!({"e": "timerexpired", "m": {"TimerID": 1}}),
             json!({"e": "wipeout", "m": 5}),
+            // Audit 11-09: an event without a field its scripts read, one no probe sends, a label that is no string id.
+            json!({"e": "sequencecomplete", "m": {}}),
+            json!({"e": "sequencecomplete", "m": {"Wipedout": false}}),
+            json!({"e": "aircompleted", "m": {"Wipedout": 0}}),
+            json!({"e": "trickcomplete", "m": {}}),
+            json!({"e": "triggerentercollision", "m": {}}),
+            json!({"e": "boundarytriggered", "m": {"BoundaryID": 1, "InBoundary": true}}),
         ];
         for v in bad {
             assert_eq!(decode(&v.to_string(), 1, 0), None, "{v}");
@@ -1848,10 +1919,10 @@ pub(crate) mod tests {
 
     #[test]
     fn relayed_events_carry_the_senders_id_and_move_its_ticks_onto_ours() {
-        let text = encode("sequencecomplete", &json!({"PlayerID": 0, "SequenceScore": 900, "StartTick": 500, "StartSimGameTick": 500}), 520);
+        let text = encode("sequencecomplete", &json!({"PlayerID": 0, "SequenceScore": 900, "StartTick": 500, "StartSimGameTick": 500, "Wipedout": false}), 520);
         let (event, message) = decode(&text, 2, 1020).unwrap();
         assert_eq!(event, "sequencecomplete");
-        assert_eq!(message, json!({"PlayerID": 2, "SequenceScore": 900, "StartTick": 1000, "StartSimGameTick": 1000}));
+        assert_eq!(message, json!({"PlayerID": 2, "SequenceScore": 900, "StartTick": 1000, "StartSimGameTick": 1000, "Wipedout": false}));
         assert_eq!(decode("{}", 0, 0), None);
     }
 
@@ -1874,6 +1945,42 @@ pub(crate) mod tests {
     fn list_fields_are_the_ones_read_as_lists() {
         let found = list_fields("x = self.Spots.Count y = self.Times[2] z = self.Name w = self.Other.Count");
         assert_eq!(found.into_iter().collect::<Vec<_>>(), ["Other", "Spots", "Times"]);
+    }
+
+    /// Audit 11-24: Skate 1 has no start sync (each console's race starts when its own run does, after its own load), so
+    /// a peer's clock 20 s off ours is its honest time and is kept; only an absurd one is bounded.
+    #[test]
+    fn a_peers_race_clock_from_a_start_20_s_apart_keeps_its_time() {
+        assert_eq!(peer_clock(Some(80.), Some(60.)), Some(80.));
+        assert_eq!(peer_clock(Some(40.), Some(60.)), Some(40.));
+        assert_eq!(peer_clock(Some(-1e9), Some(60.)), Some(0.), "a forged clock far off still cannot win at 0:00.00");
+        assert_eq!(peer_clock(Some(1e9), Some(60.)), Some(120.));
+        assert_eq!(peer_clock(Some(3.), None), Some(3.));
+    }
+
+    /// Audit 11-24: a player who left before this console's run started (its start slot's cover still up) was a blank
+    /// row for the whole match; it keeps the name it had in this match, and a new match forgets the last one's.
+    #[test]
+    fn a_player_who_left_before_the_run_started_keeps_its_name() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let mut seen = (0, Vec::new());
+        assert_eq!(known_names(&mut seen, 7, &names(&["Ann", "Bo", "Cy"])), names(&["Ann", "Bo", "Cy"]));
+        assert_eq!(known_names(&mut seen, 7, &names(&["Ann", "", "Cy"])), names(&["Ann", "Bo", "Cy"]));
+        assert_eq!(known_names(&mut seen, 8, &names(&["Ann", ""])), names(&["Ann", ""]), "another match");
+    }
+
+    /// Audit 11-24: a peer's event whose handler asks for a state change and then raises a Lua error is dropped (Run::frame,
+    /// audit 11-09), its state change with it; it came true on the next event this console's script heard.
+    #[test]
+    fn a_peers_failed_event_leaves_no_state_change_behind() {
+        let steps = serde_json::from_value(json!({"initial": {"stateenter": "enter", "bad": "fail", "other": "other"}, "moved": {"stateenter": "moved"}})).unwrap();
+        let source = "function enter() end function fail() ChangeState('moved') error('a peer value') end function other() end function moved() end";
+        let script = Script { name: "t", source, steps, initial: "initial", enter: "stateenter", exit: "stateexit" };
+        let mut m = Machine::new(script, &json!({}), |_| Ok(())).unwrap();
+        m.start().unwrap();
+        assert!(m.send("bad", &json!({})).is_err());
+        m.send("other", &json!({})).unwrap();
+        assert_eq!(m.state(), "initial", "the failed handler's ChangeState came true later");
     }
 
     /// Best Trick on the Library, two players: three rounds of flythrough, countdown and 120 s, both landing a
@@ -2180,6 +2287,66 @@ pub(crate) mod tests {
         assert_eq!(skate.camera, Some(1), "S.K.A.T.E.'s camera is the script's");
     }
 
+    /// Audit 11-24: a finished racer watching another who then leaves moves on to one still racing. The disc picks its
+    /// spectator target once (PreSpectatorTimerID, DR 308-317), so the camera stayed on the leaver.
+    #[test]
+    #[ignore = "requires the installed Skate 1 online data (SKATE3_ASSET_ROOT)"]
+    fn a_spectator_watching_a_racer_who_leaves_moves_to_one_still_racing() {
+        let data = data();
+        let names: Vec<String> = ["Ann", "Bo", "Cy", "Di"].map(String::from).into();
+        let mut run = Run::new(&data, &data.rows["ol_deathrace_oldtown_spillway"], names.clone(), 0, 7).unwrap();
+        run.start(&data).unwrap();
+        run.standings = vec![Standing::default(); 4];
+        run.standings[0].finished = true;
+        run.camera = Some(1);
+        let mut players = names;
+        players[1].clear();
+        run.frame(&data, 1. / 60., Vec::new(), Vec::new(), &players).unwrap();
+        assert_eq!(run.camera, Some(2), "still on Bo, who left");
+    }
+
+    /// Audit 11-24: the winner's name reaches the disc's show_result inside the text it then hands string.format as the
+    /// format (DR 447, SR 626: `string.format(strhelp)`), so a `%` in it (an innocent "100% Pro") was a script error at
+    /// every console's race end. The scripts get the name with its `%` full-width (U+FF05; text_fallback draws it).
+    #[test]
+    #[ignore = "requires the installed Skate 1 online data (SKATE3_ASSET_ROOT)"]
+    fn a_percent_in_the_winners_name_ends_the_race_cleanly() {
+        let data = data();
+        let row = &data.rows["ol_deathrace_oldtown_spillway"];
+        let mut volumes: Vec<String> = row.fields["CheckPoints"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
+        volumes.push(row.fields["FinishLine"].as_str().unwrap().to_owned());
+        let mut run = Run::new(&data, row, vec!["100% Pro".into(), "Bo".into()], 0, 7).unwrap();
+        run.start(&data).unwrap();
+        let (mut began, mut results) = (None, None);
+        // 100% Pro takes a way point a second, Bo one every 1.5 s: 100% Pro wins.
+        let done = play(&data, &mut run, 200., |run, f| {
+            let (mut local, mut inbox) = (Vec::new(), Vec::new());
+            if began.is_none() && run.session.state() == "skating" {
+                began = Some(f);
+            }
+            if let Some(k) = began {
+                for (g, volume) in (1..).zip(&volumes) {
+                    if f == k + 60 * g {
+                        local.push(("triggerentercollision".to_owned(), json!({"PlayerID": 0, "VolumeID": volume})));
+                    }
+                    if f == k + 90 * g {
+                        inbox.push((1, encode("triggerentercollision", &json!({"PlayerID": 1, "VolumeID": volume}), run.session.tick)));
+                    }
+                }
+            }
+            if run.session.state() == "show_result" && results.is_none() {
+                results = Some(f);
+            }
+            if results.is_some_and(|r| f == r + 600) {
+                local.push(("postchallengedisplayexit".to_owned(), json!({})));
+            }
+            (local, inbox)
+        });
+        assert!(done.is_some(), "stuck in {}", run.session.state());
+        let log: Vec<&str> = run.hud.iter().filter(|c| c.name == "HUD.AddEventLog").map(|c| c.text(0)).collect();
+        assert!(log.contains(&"#100\u{FF05} Pro won!"), "{log:?}");
+    }
+
     /// Every Skate 1 online race row (Death Race, Spot Race), ridden through its way points in order: the next one
     /// shows first, every gate shown is on a placed volume (standing on its floor, inside it; the minimap's mark at its
     /// middle), and the race's end (the finish line, or a looping route's start line on its last lap) shows none after.
@@ -2364,6 +2531,55 @@ pub(crate) mod tests {
         }
         assert!(left_at.is_some(), "Bob never came to copy; now {}", run.session.state());
         assert!(moved_on, "stuck in {} after Bob left", run.session.state());
+    }
+
+    /// Audit 11-24: four on the Matrix, Ann leading; Cy leaves while Bo copies, so this console hears it before
+    /// process_attempt, and Di still copies in round 1. The disc's process_attempt (SKATE 966) tests
+    /// FollowerOrder[FollowerIndex] where it means [i]: a leaver next up skipped every follower after it, while a console
+    /// that heard the leave a moment later (Cy already in follower_wait) gave Di her turn.
+    #[test]
+    #[ignore = "requires the installed Skate 1 online data (SKATE3_ASSET_ROOT)"]
+    fn skate_a_follower_leaving_before_its_turn_skips_only_that_follower() {
+        let data = data();
+        let row = &data.rows["skate_financial_matrix"];
+        // Token 8 of 4: Ann (local, slot 0) leads; Bo, Cy then Di copy.
+        let names: Vec<String> = ["Ann", "Bo", "Cy", "Di"].map(String::from).into();
+        let mut run = Run::new(&data, row, names.clone(), 0, 8).unwrap();
+        run.start(&data).unwrap();
+        let spot = row.fields["SpotVolumes"][0].as_str().unwrap().to_owned();
+        let mut players = names;
+        let (mut entered, mut rounds, mut turns) = (None::<(String, usize)>, 0, Vec::new());
+        for f in 0..60 * 120 {
+            let state = run.session.state().to_owned();
+            if entered.as_ref().is_none_or(|(s, _)| *s != state) {
+                entered = Some((state.clone(), f));
+                rounds += usize::from(state == "wait_to_enter_spot_volume");
+                if state == "follower_wait" {
+                    turns.push(run.session.follower());
+                }
+            }
+            if rounds > 1 {
+                break;
+            }
+            let k = entered.as_ref().unwrap().1;
+            let follower = run.session.follower().unwrap_or(-1);
+            let air = |id: i64| json!({"PlayerID": id, "FirstScorableId": 101, "Wipedout": 0, "S": {"first": 101, "first_type": 2, "spins": 0}});
+            let (mut local, mut inbox) = (Vec::new(), Vec::new());
+            let tick = run.session.tick;
+            match state.as_str() {
+                "wait_to_enter_spot_volume" if f == k + 90 => local.push(("triggerentercollision".into(), json!({"PlayerID": 0, "VolumeID": spot}))),
+                "leader_attempt" if f == k + 30 => local.push(("aircompleted".into(), air(0))),
+                "wait_to_enter_spot2" if f == k + 30 => {
+                    inbox.push((follower as usize, encode("triggerentercollision", &json!({"PlayerID": follower, "VolumeID": spot}), tick)))
+                }
+                "follower_attempt" if f == k + 30 => inbox.push((follower as usize, encode("aircompleted", &air(follower), tick))),
+                // Cy leaves while Bo copies (an empty name: Run::frame's leave).
+                "follower_attempt" if f == k + 10 && follower == 1 => players[2].clear(),
+                _ => {}
+            }
+            run.frame(&data, 1. / 60., local, inbox, &players).unwrap();
+        }
+        assert_eq!(turns, [Some(1), Some(3)], "round 1's followers (Cy left)");
     }
 
     /// Own The Spot on fp_u1_ownspot01, two players: the flythrough, then three rounds of turns, each a 3 s countdown
@@ -2976,9 +3192,11 @@ pub(crate) mod tests {
     fn a_peer_s_off_board_and_marker_return_ride_the_relay() {
         let (event, m) = decode(&encode("skateroffboard", &json!({"PlayerID": 0, "S": {"air": false}}), 0), 1, 0).unwrap();
         assert_eq!((event.as_str(), &m["PlayerID"]), ("skateroffboard", &json!(1)));
-        let (_, m) = decode(&encode("sequencecomplete", &json!({"SequenceScore": 9000, MARKER_USED: true}), 0), 1, 0).unwrap();
+        // With the fields decode asks of every sequencecomplete (audit 11-09), as the probe sends them.
+        let sequence = |marker: Json| json!({"SequenceScore": 9000, "StartTick": 0, "StartSimGameTick": 0, "Wipedout": false, MARKER_USED: marker});
+        let (_, m) = decode(&encode("sequencecomplete", &sequence(json!(true)), 0), 1, 0).unwrap();
         assert_eq!(m[MARKER_USED], json!(true));
-        assert_eq!(decode(&encode("sequencecomplete", &json!({MARKER_USED: 1}), 0), 1, 0), None, "of its type only");
+        assert_eq!(decode(&encode("sequencecomplete", &sequence(json!(1)), 0), 1, 0), None, "of its type only");
     }
 
     /// Bug 11-01: the trick state the probe puts on every event gained the gesture id and switch, which `fits` didn't
@@ -2990,7 +3208,10 @@ pub(crate) mod tests {
         for p in [Probe::default(), landed] {
             let state = p.trick_state(true, true, [("2".to_owned(), json!(true))].into_iter().collect());
             for event in RELAYED {
-                let got = decode(&encode(event, &json!({"PlayerID": 0, "S": state}), 0), 1, 0);
+                // Every field decode asks of any event (audit 11-09), so each event passes on its trick state alone.
+                let message = json!({"PlayerID": 0, "S": state, "VolumeID": "v", "TrickType": 2, "FirstScorableId": 0,
+                    "SequenceScore": 0, "StartTick": 0, "StartSimGameTick": 0, "Wipedout": false});
+                let got = decode(&encode(event, &message, 0), 1, 0);
                 assert_eq!(got.map(|(_, m)| m["S"].clone()), Some(state.clone()), "{event}");
             }
         }

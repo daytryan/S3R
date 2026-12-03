@@ -72,6 +72,23 @@ NAMES = {
     'freeskate_sanvanelona_slappys_locator': 'Slappys',
     'freeskate_sanvanelona_urban_res_top_locator': 'Urban Res Top',
     'freeskate_sanvanelona_zen_plaza_locator': 'Zen Plaza',
+    # Skate 1's own location list (s1.bin 0x82151EEC: Z_XGames, ID_LOCATION_X_GAMES); the mod's table has no X Games.
+    'freeskate_sanvanelona_xgames_locator': 'X Games',
+}
+# Skate 1's own zone locators (its disc's BAM.loc) under the Skate 1 San Vanelona ids above, which the locations,
+# online map and saved spots already use. Each is at the same place (checked 11-03).
+ALIASES = {
+    'Z_ArtGallery': 'freeskate_sanvanelona_art_gallery_locator', 'Z_Cathedral': 'freeskate_sanvanelona_cathedral_locator',
+    'Z_CityHall': 'freeskate_sanvanelona_city_hall_locator', 'Z_Community': 'freeskate_sanvanelona_community_center_locator',
+    'Z_DIYPark': 'freeskate_sanvanelona_diy_park_locator', 'Z_Dyrdek': 'freeskate_sanvanelona_dyrdek_locator',
+    'Z_School': 'freeskate_sanvanelona_elementary_school_locator',
+    'Z_Warehouse': 'freeskate_sanvanelona_industrial_warehouse_locator', 'Z_Library': 'freeskate_sanvanelona_library_locator',
+    'Z_Matrix': 'freeskate_sanvanelona_matrix_plaza_locator', 'Z_MegaPark': 'freeskate_sanvanelona_mega_park_locator',
+    'Z_Monument': 'freeskate_sanvanelona_monument_locator', 'Z_Parkade': 'freeskate_sanvanelona_parkade_locator',
+    'Z_PJMansion': 'freeskate_sanvanelona_pj_mansion_locator', 'Z_Regs': 'freeskate_sanvanelona_regs_locator',
+    'Z_SkatePlaza': 'freeskate_sanvanelona_skate_plaza_locator', 'Z_Slappys': 'freeskate_sanvanelona_slappys_locator',
+    'Z_UrbanResTop': 'freeskate_sanvanelona_urban_res_top_locator', 'Z_Zen': 'freeskate_sanvanelona_zen_plaza_locator',
+    'Z_XGames': 'freeskate_sanvanelona_xgames_locator',
 }
 
 data, name, source = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
@@ -127,8 +144,10 @@ elif source.lower().endswith('.big'):
 else:
     # One .loc XML, or a folder of them (a DLC's extracted global_locators district).
     files = sorted(Path(source).glob('*.loc')) if Path(source).is_dir() else [Path(source)]
-    locators = {n: [[float(v) for v in t.split(',')][i:i + 4] for i in (0, 4, 8, 12)] for f in files for n, t in
-                re.findall(r'<Name>(.*?)</Name>.*?<Transform>(.*?)</Transform>', f.read_text(), re.S)}
+    # Only Skate 1's own BAM.loc: New San Van's and Skate 2 Center's .loc files have Z_MegaPark / Z_Community of their own.
+    aliases = ALIASES if Path(source).name == 'BAM.loc' else {}
+    locators = {aliases.get(n, n): [[float(v) for v in t.split(',')][i:i + 4] for i in (0, 4, 8, 12)] for f in files
+                for n, t in re.findall(r'<Name>(.*?)</Name>.*?<Transform>(.*?)</Transform>', f.read_text(), re.S)}
 
 destinations = []
 for locator, m in locators.items():

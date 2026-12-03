@@ -67,6 +67,13 @@ pub trait Heap {
     fn alloc(&mut self, g: &mut Guest, size: u32, align: u32) -> Result<u32>;
     /// Free an allocation (the allocator vtable's `+12`).
     fn free(&mut self, g: &mut Guest, at: u32) -> Result<()>;
+    /// The allocator's own state, for a shadow comparison ([`crate::shadow`]) to put back after
+    /// the original's trial run; `None` when it keeps none outside guest memory worth restoring.
+    fn save(&self) -> Option<Box<dyn std::any::Any>> {
+        None
+    }
+    /// Put back what [`Self::save`] returned.
+    fn restore(&mut self, _saved: Box<dyn std::any::Any>) {}
 }
 
 /// A bump allocator over a guest span. Never frees, which is enough for a test or a session.

@@ -41,6 +41,13 @@ pub(crate) fn bound<T>(queue: &mut Vec<T>, what: &str) {
         queue.drain(..over);
     }
 }
+/// The most peers' events `Match::inbox` holds for a mode that has not drained it yet. Audit 11-24: Skate 1 has no
+/// start sync, so a loading console's inbox fills honestly: 9 peers x 30 s x ~10 events/s at a trick's peak is 2700,
+/// a third of this; each event is at most a record (~1 kB), so a flood costs at most ~8 MB.
+const INBOX_MAX: usize = 16 * EVENTS_BACKLOG;
+/// How long a player may hold our events back by not taking them (seconds): twice the 5 s after which a silent player
+/// is dropped from the session anyway (skate-net lobby).
+const ACK_STALL: f64 = 10.;
 /// The longest a player's leave waits for the other consoles' marks ([`Leaves`]). A knob: past the 5 s link timeout
 /// (skate-net lobby) plus a roster and a record's trip, so only a console that never sends its mark meets it.
 const LEAVE_HOLD: f64 = 8.;
@@ -258,6 +265,8 @@ pub(crate) struct Match {
     pub marker_use_disabled: bool,
     /// Written by the mode: HUD2.Show(TrickDisplayHUD, false) is in force (scoring_hud draws no trick text meanwhile).
     pub trick_display_hidden: bool,
+    /// Written by the mode: its HUD group's MiniMap element (HUD2.Show(name, MiniMap, b)); None where it lists none.
+    pub minimap: Option<bool>,
     /// Written by the mode: the countdown is the mode's own (or it has none), so the core goes from its Intro straight to
     /// Running, as for `owned` rows (Skate 2 S.K.A.T.E.: skate.lua has no countdown at its start).
     pub no_countdown: bool,
@@ -358,6 +367,8 @@ pub(crate) fn advance(m: &mut Match, now: f32) {
             Phase::Countdown { ends: now + COUNTDOWN }
         }
         Phase::Countdown { ends } if now >= ends => Phase::Running { started: now, ends: m.time_limit.map(|t| now + t) },
+        // Audit 11-24 (K-F1): a limit set after the run began (Skate 1's cap, once its script is up) runs from then.
+        Phase::Running { started, ends: None } if m.time_limit.is_some() => Phase::Running { started, ends: m.time_limit.map(|t| now + t) },
         Phase::Running { ends, .. } if m.token != 0 => {
             m.finished |= ends.is_some_and(|e| now >= e);
             return;
@@ -526,7 +537,8 @@ fn scores(net: &Multiplayer) -> BTreeMap<u64, Score> {
 /// `@ev` record); an event leaves it once every other player still here (`present`) has taken it (its `@score`'s
 /// `taken`). The other players' new events go into the inbox, each once and in order (`leaves`: per player, the first
 /// event not taken yet, which our own `@score` carries back to them). A player who left gets its blank name in
-/// `m.players` once every console still here has its last events ([`Leaves`]).
+/// `m.players` once every console still here has its last events ([`Leaves`]). `host`: the session host's actor while
+/// our link to it works (None: no host links us).
 #[allow(clippy::too_many_arguments)]
 fn relay(
     m: &mut Match,
@@ -538,6 +550,7 @@ fn relay(
     sent: &mut Events,
     leaves: &mut Leaves,
     now: f64,
+    host: Option<u64>,
 ) {
     if sent.token != game.token {
         *sent = Events { token: game.token, ..default() };
@@ -545,13 +558,16 @@ fn relay(
     }
     let me = game.slots.iter().position(|&a| a == local).unwrap_or(usize::MAX);
     leaves.publish(me, sent, std::mem::take(&mut m.outbox));
+    // Audit 11-24 (L-6): a slot this console marked gone stays gone for the match, its actor back or not (the host
+    // dropped and re-added it): every other console gave its mode that leave too.
+    let marked: BTreeSet<usize> = leaves.gone.keys().copied().collect();
+    let here = |k: usize, b: u64| b == local || present(b) && !marked.contains(&k);
     // Before this frame's events: a leave given now comes after every event of the leaver's the mode already has.
-    let here = |b: u64| b == local || present(b);
     let mut released = Vec::new();
-    for (k, _) in game.slots.iter().enumerate().filter(|(_, a)| !here(**a)) {
+    for (k, _) in game.slots.iter().enumerate().filter(|&(k, &a)| !here(k, a)) {
         let sent_on = leaves.left(me, k, now);
         leaves.publish(me, sent, sent_on);
-        let others = (game.slots.iter().enumerate()).filter(|&(j, &b)| j != k && b != local && present(b)).map(|(j, _)| j);
+        let others = (game.slots.iter().enumerate()).filter(|&(j, &b)| j != k && b != local && here(j, b)).map(|(j, _)| j);
         if leaves.released(k, others, now)
             && let Some(name) = m.players.get_mut(k)
         {
@@ -559,14 +575,34 @@ fn relay(
             released.push(k);
         }
     }
-    m.left = leaves.order(game.slots.iter().position(|&a| here(a)).unwrap_or(me), released);
+    m.left = leaves.order(game.slots.iter().enumerate().position(|(k, &a)| here(k, a)).unwrap_or(me), released);
     let end = sent.first + sent.items.len() as u32;
-    let others = || game.slots.iter().copied().filter(|&a| a != local && present(a));
+    let others = || game.slots.iter().enumerate().filter(|&(k, &a)| a != local && here(k, a)).map(|(_, &a)| a);
     let taken_by = |a: u64| {
         let s = scores.get(&a).filter(|s| s.token == game.token);
         s.and_then(|s| s.taken.iter().find(|t| t.0 == local)).map_or(0, |t| t.1)
     };
-    let acked = others().map(taken_by).min().unwrap_or(end).clamp(sent.first, end);
+    // Audit 11-09: but for a player whose count has not moved for ACK_STALL while events waited. Each console's count
+    // is its own word, and one that never counted ours (a modified build) kept every later event of ours from everyone.
+    // Audit 11-24 (L-1): records go through the host, so while none links us no count moves: that time is no one's
+    // stall, and a new host link (the old host back, or a new one) restarts every clock.
+    if host.is_none() || leaves.host != host {
+        leaves.host = host;
+        leaves.acks.values_mut().for_each(|ack| ack.1 = now);
+    }
+    let mut counts = Vec::new();
+    for a in others() {
+        let taken = taken_by(a);
+        let ack = leaves.acks.entry(a).or_insert((taken, now));
+        // Audit 11-24: only taking more restarts it (a count toggled between two low values held ours for good).
+        if taken > ack.0 || taken >= end {
+            *ack = (taken, now);
+        }
+        if now - ack.1 < ACK_STALL {
+            counts.push(taken);
+        }
+    }
+    let acked = counts.into_iter().min().unwrap_or(end).clamp(sent.first, end);
     sent.items.drain(..(acked - sent.first) as usize);
     sent.first = acked;
     let over = sent.items.len().saturating_sub(EVENTS_BACKLOG);
@@ -585,6 +621,12 @@ fn relay(
         let Some(e) = records.get(actor).filter(|e| e.token == game.token) else { continue };
         leaves.forget(slot, e.first);
         leaves.take(slot, e.first, &e.items, &mut m.inbox);
+    }
+    // Audit 11-24: a mode that never drains it (Skate 2 Death Race, a Skate 3 mode before its run) keeps the newest.
+    let over = m.inbox.len().saturating_sub(INBOX_MAX);
+    if over > 0 {
+        warn!("Match events for the mode: {over} never taken, the oldest dropped");
+        m.inbox.drain(..over);
     }
 }
 
@@ -639,6 +681,10 @@ pub(crate) struct Leaves {
     /// Every console's marks (this one's too) as (console, leaver), in the order it made them: its own stream carries
     /// them in order, so every console holds the same order for a given console ([`Self::order`]).
     marked: Vec<(usize, usize)>,
+    /// Per player: how far it has taken our events, and since when that has stood while some waited ([`ACK_STALL`]).
+    acks: BTreeMap<u64, (u32, f64)>,
+    /// The host linking us as `acks` last saw it (relay's `host`).
+    host: Option<u64>,
     /// The match: what every signature covers, with the signer's slot and the event's number.
     token: u64,
     /// This console's key for its own events this match, made with its first.
@@ -716,7 +762,9 @@ impl Leaves {
         }
         self.next.insert(slot, seq.saturating_add(1));
         // As it came (signed): what this console sends on of it carries its sender's signature.
-        self.held.entry(slot).or_default().push((seq, item.to_owned()));
+        let held = self.held.entry(slot).or_default();
+        held.push((seq, item.to_owned()));
+        bound(held, "Match events held for the others");
         if let Some(key) = body.strip_prefix(KEY) {
             // A player's key, from its own stream only.
             if depth == 0
@@ -734,8 +782,9 @@ impl Leaves {
                 }
             }
         } else if let Some(Ok(leaver)) = body.strip_prefix(SAW_GO).map(str::parse) {
-            // A mark counts once, and a flood of made-up ones stays small.
-            if self.marks.len() < EVENTS_BACKLOG && self.marks.insert((leaver, slot)) {
+            // A mark counts once, and a flood of made-up ones stays small. Audit 11-24: only of another slot a session can
+            // have, so one console's flood never fills the marks and crowds out the others' real ones.
+            if leaver < MAX_PLAYERS && leaver != slot && self.marks.len() < EVENTS_BACKLOG && self.marks.insert((leaver, slot)) {
                 self.marked.push((slot, leaver));
             }
         } else {
@@ -812,10 +861,16 @@ pub(crate) struct Spectate(pub Option<u64>);
 /// Spectate's list: everyone in the session in the roster's order, us included. Retail's Swap Camera cycle includes
 /// the local player, and landing on it is the only way back (0x826682b0); it shows with 2+ players only.
 pub(crate) fn spectatable(roster: &OnlineRoster) -> Vec<(u64, String)> {
+    spectatable_with(roster, crate::player_list::ghost)
+}
+/// [`spectatable`], `ghost` saying whose skater isn't drawn here (player_list::ghost).
+fn spectatable_with(roster: &OnlineRoster, ghost: impl Fn(u64) -> bool) -> Vec<(u64, String)> {
     if roster.members.len() < 2 {
         return Vec::new();
     }
-    roster.members.iter().map(|p| (p.actor, p.name.clone())).collect()
+    // Audit 11-24: named as the Player List names them; a hidden or blocked player's skater isn't drawn to follow.
+    let names = crate::player_list::shown_names(&roster.members);
+    roster.members.iter().zip(names).filter(|(p, _)| !ghost(p.actor)).map(|(p, name)| (p.actor, name)).collect()
 }
 
 /// The Spectate pick: the player listed at `index` when the menu opened (`listed`, [`spectatable`]) while still in
@@ -824,10 +879,28 @@ pub(crate) fn spectate_pick(listed: &[u64], index: usize, roster: &OnlineRoster)
     listed.get(index).copied().filter(|&a| a != roster.local_actor && roster.members.iter().any(|p| p.actor == a))
 }
 
-/// Spectating ends when we leave the session, a match of ours starts, or the watched player leaves.
-fn end_spectate(mut spectate: ResMut<Spectate>, net: Res<Multiplayer>, m: Res<Match>, roster: Res<OnlineRoster>) {
+/// How long the watched skater may go undrawn here before spectating ends.
+const UNSEEN_FOR: f32 = 1.;
+
+/// Spectating ends when we leave the session, a match of ours starts, or the watched player leaves, or (audit 11-24)
+/// its skater has not been drawn here for UNSEEN_FOR: its link to us is down (multiplayer::sync_remotes drops it then),
+/// which takes 5 s of silence (skate-net LINK_TIMEOUT_MS), never a hitch.
+fn end_spectate(
+    mut spectate: ResMut<Spectate>,
+    net: Res<Multiplayer>,
+    m: Res<Match>,
+    roster: Res<OnlineRoster>,
+    time: Res<Time<Real>>,
+    mut unseen: Local<Option<(u64, f32)>>,
+) {
     let gone = |actor: u64| !net.active() || m.token != 0 || !roster.members.iter().any(|p| p.actor == actor);
-    if spectate.0.is_some_and(gone) {
+    let now = time.elapsed_secs();
+    let unlinked = spectate.0.filter(|&a| !net.session().is_some_and(|s| s.linked(a)));
+    if unlinked != unseen.map(|(a, _)| a) {
+        *unseen = unlinked.map(|a| (a, now));
+    }
+    let lost = unseen.is_some_and(|(_, since)| now - since >= UNSEEN_FOR);
+    if spectate.0.is_some_and(gone) || lost {
         spectate.0 = None;
     }
 }
@@ -890,6 +963,15 @@ fn followed(local: u64, asked: Option<u64>, watch: impl Fn(u64) -> Option<u64>) 
         at = next;
     }
     Some(at)
+}
+
+/// The slot a match observer is asked to watch (`Match::watch`): of the players still in it (`players`, by slot; a
+/// blank name left), with `scores` (their `@score`s) and `ghost` (whose skater isn't drawn here, player_list::ghost).
+/// Audit 11-24: the first not finished (a finished racer's skater stands parked) and drawn here; else the first drawn.
+fn observed(game: &Game, players: &[String], scores: &BTreeMap<u64, Score>, ghost: impl Fn(u64) -> bool) -> Option<usize> {
+    let drawn = |k: usize| !players[k].is_empty() && game.slots.get(k).is_some_and(|&a| !ghost(a));
+    let finished = |k: usize| game.slots.get(k).and_then(|a| scores.get(a)).is_some_and(|s| s.token == game.token && s.finished);
+    (0..players.len()).find(|&k| drawn(k) && !finished(k)).or_else(|| (0..players.len()).find(|&k| drawn(k)))
 }
 
 /// The camera [`observer_camera`] put on the screen this frame (a match's watched player or the Spectate pick); None on
@@ -1008,6 +1090,10 @@ fn sync(
     if m.token != 0 && !active {
         *m = Match::default();
     }
+    // Audit 11-24 (L-2): back in the session while that match is on, it is new to us (we watch it).
+    if !active {
+        *seen = 0;
+    }
     // The host dropped our match (a move, a new host without it); results already up run out.
     if m.token != 0 && game.as_ref().is_none_or(|g| g.token != m.token) && !matches!(m.phase, Phase::Results { .. }) {
         drop_match(&mut m);
@@ -1042,6 +1128,7 @@ fn sync(
     }
     let host = net.session().and_then(|s| s.host_actor());
     m.host_slot = host.and_then(|h| game.slots.iter().position(|&a| a == h));
+    let host_link = net.session().filter(|s| s.connected()).and_then(|s| s.host_actor());
     let players: Vec<String> = game.slots.iter().map(|a| names.get(a).cloned().unwrap_or_default()).collect();
     // Each slot's last name seen: a mode's own order (`Match::order`) lists a player who left under it.
     if known.0 != game.token {
@@ -1054,7 +1141,7 @@ fn sync(
     }
     if m.observer && m.token == game.token {
         // ponytail: the first player still in it; retail's observer camera target is chosen natively (not traced).
-        m.watch = players.iter().position(|n| !n.is_empty());
+        m.watch = observed(&game, &players, &scores(&net), crate::player_list::ghost);
         m.players = players;
         return;
     }
@@ -1066,7 +1153,7 @@ fn sync(
         if m.token == game.token {
             let here = |a: u64| names.contains_key(&a) && !scores.get(&a).is_some_and(|s| s.token == game.token && s.quit);
             let (sent, leaves) = &mut *relayed;
-            relay(&mut m, &game, local, &here, &records(&net, EVENTS_KEY, Events::decode), &scores, sent, leaves, f64::from(now));
+            relay(&mut m, &game, local, &here, &records(&net, EVENTS_KEY, Events::decode), &scores, sent, leaves, f64::from(now), host_link);
             m.inbox.clear(); // no mode reads it any more
             if !sent.items.is_empty() {
                 net.publish_events(sent);
@@ -1076,8 +1163,14 @@ fn sync(
         }
         return;
     };
+    // Audit 11-24 (L-6): the slots this console marked gone stay out of the match, their actors back or not ([`relay`]).
+    let gone: BTreeSet<usize> = if relayed.1.token == game.token { relayed.1.gone.keys().copied().collect() } else { BTreeSet::new() };
+    let mut in_match = names.clone();
+    for a in gone.iter().filter_map(|&k| game.slots.get(k)) {
+        in_match.remove(a);
+    }
     let shown = if m.order.is_empty() {
-        standings(&game, &scores, &names, local, mode.lower_wins())
+        standings(&game, &scores, &in_match, local, mode.lower_wins())
     } else {
         ordered(&m.order, &game, &scores, &known.1, local)
     };
@@ -1087,18 +1180,28 @@ fn sync(
     let round = m.round;
     // Gone: out of the session, or its mode quit the match (Match::quit).
     let here = |a: u64| names.contains_key(&a) && !scores.get(&a).is_some_and(|s| s.token == game.token && s.quit);
-    m.rounds = (game.slots.iter())
-        .map(|a| match scores.get(a).filter(|s| s.token == game.token) {
+    m.rounds = (game.slots.iter().enumerate())
+        .map(|(k, a)| match scores.get(a).filter(|s| s.token == game.token) {
             _ if *a == local => round,
-            _ if !here(*a) => u32::MAX,
+            _ if !here(*a) || gone.contains(&k) => u32::MAX,
             Some(s) => s.round,
             None => 0,
         })
         .collect();
     let (sent, leaves) = &mut *relayed;
-    relay(&mut m, &game, local, &here, &records(&net, EVENTS_KEY, Events::decode), &scores, sent, leaves, f64::from(now));
+    relay(&mut m, &game, local, &here, &records(&net, EVENTS_KEY, Events::decode), &scores, sent, leaves, f64::from(now), host_link);
     if !sent.items.is_empty() {
         net.publish_events(sent);
+    }
+    // Audit 11-24 (L-6): our mode has every other player's leave (all went quiet for us at once) yet one is here again:
+    // we were the one cut off (the others gave their modes our leave), so we watch the rest of the match rather than
+    // play a ghost of it. One slot gone and back (a host's hitch, its quit) leaves the others playing without it.
+    let slot = m.slot;
+    let others: Vec<usize> = (0..game.slots.len()).filter(|&k| k != slot).collect();
+    if others.iter().all(|k| m.left.contains(k)) && others.iter().any(|&k| here(game.slots[k])) {
+        warn!("Match {:x}: every other player dropped us and is back; watching the rest", game.token);
+        *m = Match { token: game.token, observer: true, ..default() };
+        return;
     }
     // online_hud shows the results, after the mode's own ending (`outro`) when the run was under way.
     if game.results && matches!(m.phase, Phase::Intro { .. } | Phase::Countdown { .. } | Phase::Running { .. }) {
@@ -1155,9 +1258,11 @@ fn referee(
     // Review 10-29: a Skate 1 row's script ends the host's mode as it finishes (step, GAP-1): still in it, finished.
     let playing = m.token == game.token && (m.mode.is_some() || m.finished);
     // A host that is not playing (its spawn failed) does not hold the others up.
-    let finished: Vec<bool> = (game.slots.iter())
-        .filter(|&&a| roster.members.iter().any(|p| p.actor == a) && (a != local || playing))
-        .map(|a| scores.get(a).is_some_and(|s| s.token == game.token && s.finished))
+    // Audit 11-24 (L-6): a player whose leave our mode has (`Match::left`) stays out, its actor back or not.
+    let left = |k: usize| m.token == game.token && m.left.contains(&k);
+    let finished: Vec<bool> = (game.slots.iter().enumerate())
+        .filter(|&(k, &a)| roster.members.iter().any(|p| p.actor == a) && (a != local || playing) && !left(k))
+        .map(|(_, a)| scores.get(a).is_some_and(|s| s.token == game.token && s.finished))
         .collect();
     // The straggler clock restarts whenever another player finishes.
     let count = finished.iter().filter(|f| **f).count();
@@ -2058,31 +2163,39 @@ mod tests {
         let all = |_: u64| true;
         let none = BTreeMap::new();
         m.outbox = vec!["a".into(), "b".into()];
-        relay(&mut m, &game, 2, &all, &BTreeMap::new(), &none, &mut sent, &mut leaves, 0.);
+        relay(&mut m, &game, 2, &all, &BTreeMap::new(), &none, &mut sent, &mut leaves, 0., Some(1));
         assert_eq!((sent.token, sent.first, bodies(&sent), m.outbox.len()), (5, 0, vec!["a".to_string(), "b".into()], 0));
         assert!(sent.items[0].starts_with(KEY) && sent.items.len() == 3, "behind our key, each signed");
         let ev = |token, first, items: &[&str]| Events { token, first, items: items.iter().map(|s| s.to_string()).collect() };
         let records = BTreeMap::from([(1, ev(5, 0, &["x", "y"])), (2, sent.clone()), (3, ev(4, 0, &["old match"]))]);
-        relay(&mut m, &game, 2, &all, &records, &none, &mut sent, &mut leaves, 0.);
+        relay(&mut m, &game, 2, &all, &records, &none, &mut sent, &mut leaves, 0., Some(1));
         assert_eq!(m.inbox, [(0, "x".to_string()), (0, "y".into())], "not our own, not another match's");
         m.inbox.clear();
         // Slot 0 has dropped "x" (we took it) and sends one more.
         let records = BTreeMap::from([(1, ev(5, 1, &["y", "z"]))]);
-        relay(&mut m, &game, 2, &all, &records, &none, &mut sent, &mut leaves, 0.);
+        relay(&mut m, &game, 2, &all, &records, &none, &mut sent, &mut leaves, 0., Some(1));
         assert_eq!(m.inbox, [(0, "z".to_string())]);
         assert_eq!(leaves.taken(&game.slots), [(1, 3)], "what our @score tells slot 0 we have taken");
         // C5: ours (our key, "a", "b") stay until both others have taken them.
         let taken = |a, n| Score { token: 5, taken: vec![(a, n)], ..default() };
         let scores = BTreeMap::from([(1, taken(2, 3)), (3, taken(2, 2))]);
-        relay(&mut m, &game, 2, &all, &BTreeMap::new(), &scores, &mut sent, &mut leaves, 0.);
+        relay(&mut m, &game, 2, &all, &BTreeMap::new(), &scores, &mut sent, &mut leaves, 0., Some(1));
         assert_eq!((sent.first, bodies(&sent)), (2, vec!["b".to_string()]), "slot 2 has not taken \"b\"");
         let gone = |a: u64| a != 3;
-        relay(&mut m, &game, 2, &gone, &BTreeMap::new(), &scores, &mut sent, &mut leaves, 0.);
+        relay(&mut m, &game, 2, &gone, &BTreeMap::new(), &scores, &mut sent, &mut leaves, 0., Some(1));
         assert_eq!((sent.first, bodies(&sent)), (3, vec!["@gone 2".to_string()]), "a player who left holds nothing back; our mark that it went (Leaves)");
+        // Audit 11-09: slot 0 never takes "c"; slot 2 does. It holds "d" back ACK_STALL at most.
+        let (mut m2, mut sent2, mut leaves2) = (Match::default(), Events::default(), Leaves::default());
+        m2.outbox = vec!["c".into(), "d".into()];
+        let stuck = BTreeMap::from([(1, taken(2, 0)), (3, taken(2, 3))]);
+        relay(&mut m2, &game, 2, &all, &BTreeMap::new(), &stuck, &mut sent2, &mut leaves2, 0., Some(1));
+        assert_eq!(sent2.first, 0, "held for slot 0 at first");
+        relay(&mut m2, &game, 2, &all, &BTreeMap::new(), &stuck, &mut sent2, &mut leaves2, ACK_STALL, Some(1));
+        assert_eq!((sent2.first, sent2.items.len()), (3, 0), "then no longer");
         // An older match's acknowledgement is not one.
         m.outbox = vec!["c".into()];
         let old = BTreeMap::from([(1, Score { token: 4, taken: vec![(2, 9)], ..default() })]);
-        relay(&mut m, &game, 2, &all, &BTreeMap::new(), &old, &mut sent, &mut leaves, 0.);
+        relay(&mut m, &game, 2, &all, &BTreeMap::new(), &old, &mut sent, &mut leaves, 0., Some(1));
         assert_eq!((sent.first, sent.items.len()), (3, 2));
     }
 
@@ -2105,7 +2218,7 @@ mod tests {
         let mut c: [Console; 3] = Default::default();
         let step = |c: &mut Console, local: u64, now: f64, here: &dyn Fn(u64) -> bool, records: BTreeMap<u64, Events>| {
             c.m.players = ["A", "B", "C"].map(String::from).to_vec();
-            relay(&mut c.m, &game, local, here, &records, &BTreeMap::new(), &mut c.sent, &mut c.leaves, now);
+            relay(&mut c.m, &game, local, here, &records, &BTreeMap::new(), &mut c.sent, &mut c.leaves, now, Some(10));
             (c.m.players[0].clone(), std::mem::take(&mut c.m.inbox))
         };
         let all = |_: u64| true;
@@ -2139,7 +2252,7 @@ mod tests {
         type Console = (Match, Events, Leaves);
         let step = |c: &mut Console, local: u64, now: f64, here: &[u64], records: BTreeMap<u64, Events>| {
             c.0.players = ["A", "B", "X", "Y"].map(String::from).to_vec();
-            relay(&mut c.0, &game, local, &|a: u64| here.contains(&a), &records, &BTreeMap::new(), &mut c.1, &mut c.2, now);
+            relay(&mut c.0, &game, local, &|a: u64| here.contains(&a), &records, &BTreeMap::new(), &mut c.1, &mut c.2, now, Some(10));
             c.0.left.clone()
         };
         let (mut a, mut b) = <(Console, Console)>::default();
@@ -2200,7 +2313,7 @@ mod tests {
                 let records: BTreeMap<u64, Events> = read(EVENTS_KEY).into_iter().filter_map(|(a, v)| Some((a, Events::decode(&v)?))).collect();
                 let scores: BTreeMap<u64, Score> = read(SCORE_KEY).into_iter().filter_map(|(a, v)| Some((a, Score::decode(&v)?))).collect();
                 let local = [10, 20][i];
-                relay(&mut m[i], &game, local, &|_| true, &records, &scores, &mut sent[i], &mut leaves[i], 0.);
+                relay(&mut m[i], &game, local, &|_| true, &records, &scores, &mut sent[i], &mut leaves[i], 0., Some(10));
                 got[i].extend(m[i].inbox.drain(..).map(|(_, text)| text));
                 let taken = leaves[i].taken(&game.slots);
                 session.publish_application(EVENTS_KEY, sent[i].encode(), now);
@@ -2466,5 +2579,375 @@ mod tests {
         assert!(matches!(skate.phase, Phase::Running { .. }));
         let r = Match { phase: Phase::Results { until: 10. }, ..default() };
         assert_eq!((r.results_left(4.), Match::default().results_left(4.)), (Some(6.), None));
+    }
+
+    /// Audit 11-24: a console that moves its count of our events down and up again (a modified build toggling its
+    /// `taken` between two low values) still meets ACK_STALL: only taking more of them restarts its clock.
+    #[test]
+    fn a_count_that_only_goes_back_and_forth_still_stalls() {
+        let game = Game { token: 5, mode: "skate".into(), slots: vec![1, 2, 3], results: false, teams: vec![] };
+        let (mut m, mut sent, mut leaves) = (Match::default(), Events::default(), Leaves::default());
+        m.outbox = vec!["c".into(), "d".into()];
+        let taken = |a, n| Score { token: 5, taken: vec![(a, n)], ..default() };
+        for second in 0..=ACK_STALL as u32 + 1 {
+            let scores = BTreeMap::from([(1, taken(2, second % 2)), (3, taken(2, 3))]);
+            relay(&mut m, &game, 2, &|_| true, &BTreeMap::new(), &scores, &mut sent, &mut leaves, f64::from(second), Some(1));
+        }
+        assert_eq!((sent.first, sent.items.len()), (3, 0), "slot 0 held ours back ACK_STALL at most");
+    }
+
+    /// Audit 11-24 (L-1): the host drops hard. Records go through the host, so nobody's count of our events moves until
+    /// a host links us again: that time is no player's stall, and the old host back or a new one restarts every clock,
+    /// so what we sent meanwhile still reaches everyone. A real stall still meets ACK_STALL after.
+    #[test]
+    fn a_lost_host_holds_no_player_to_ack_stall() {
+        let game = Game { token: 5, mode: "skate".into(), slots: vec![1, 2, 3], results: false, teams: vec![] };
+        let none = Score { token: 5, taken: vec![(2, 0)], ..default() };
+        let scores = BTreeMap::from([(1, none.clone()), (3, none)]);
+        for back in [1, 3] {
+            let (mut m, mut sent, mut leaves) = (Match::default(), Events::default(), Leaves::default());
+            m.outbox = vec!["c".into()];
+            let mut at = |now: f64, host: Option<u64>| {
+                relay(&mut m, &game, 2, &|_| true, &BTreeMap::new(), &scores, &mut sent, &mut leaves, now, host);
+                sent.first
+            };
+            assert_eq!(at(0., Some(1)), 0);
+            assert_eq!(at(4., None), 0, "the host's link timed out");
+            assert_eq!(at(4. + ACK_STALL, None), 0, "no host links us: nobody stalls");
+            assert_eq!(at(30., Some(back)), 0, "host {back}: every clock restarts");
+            assert_eq!(at(30. + ACK_STALL - 0.5, Some(back)), 0);
+            assert_eq!(at(30. + ACK_STALL, Some(back)), 2, "then a real stall still meets ACK_STALL");
+        }
+    }
+
+    /// Audit 11-24 (L-6): a player silent past the link timeout is dropped by the host and comes back under the same
+    /// actor. Once this console marked it gone it stays gone for the match: its leave is given as any leaver's (blank
+    /// name, in `left`), none of its events are taken, and ours never wait for it.
+    #[test]
+    fn a_player_given_as_gone_stays_gone_when_it_comes_back() {
+        let game = Game { token: 5, mode: "spot_battle".into(), slots: vec![10, 20, 30], results: false, teams: vec![] };
+        let (mut m, mut sent, mut leaves) = (Match::default(), Events::default(), Leaves::default());
+        let (all, gone) = (|_: u64| true, |a: u64| a != 30);
+        let (none, no_scores) = (BTreeMap::<u64, Events>::new(), BTreeMap::<u64, Score>::new());
+        let names = || ["A", "B", "C"].map(String::from).to_vec();
+        m.players = names();
+        relay(&mut m, &game, 10, &all, &none, &no_scores, &mut sent, &mut leaves, 0., Some(10));
+        m.players = names();
+        relay(&mut m, &game, 10, &gone, &none, &no_scores, &mut sent, &mut leaves, 0.1, Some(10));
+        assert_eq!(m.players[2], "C", "marked; its leave waits for slot 1's mark");
+        m.players = names();
+        relay(&mut m, &game, 10, &gone, &none, &no_scores, &mut sent, &mut leaves, 0.2 + LEAVE_HOLD, Some(10));
+        assert_eq!((m.players[2].as_str(), m.left.as_slice()), ("", &[2][..]), "its leave, given");
+        // Back, with a record of its own and a count of ours that never moved; slot 1 has taken all of ours.
+        m.outbox = vec!["ours".into()];
+        let back = BTreeMap::from([(30, Events { token: 5, first: 0, items: vec!["back".into()] })]);
+        let taken = |n| Score { token: 5, taken: vec![(10, n)], ..default() };
+        let scores = BTreeMap::from([(20, taken(3)), (30, taken(0))]);
+        m.players = names();
+        relay(&mut m, &game, 10, &all, &back, &scores, &mut sent, &mut leaves, 0.3 + LEAVE_HOLD, Some(10));
+        assert_eq!((m.players[2].as_str(), m.left.as_slice()), ("", &[2][..]), "still gone: no mode gets it back");
+        assert!(m.inbox.is_empty(), "none of its events: {:?}", m.inbox);
+        assert_eq!((sent.first, bodies(&sent)), (3, vec![]), "ours wait for slot 1 only");
+    }
+
+    /// An app running `sync` as the console of actor `local` in `net`, in the match `slots` (a mode name `sync` cannot
+    /// start, so a Match inserted plays on as set), the roster naming `members`.
+    fn sync_app(net: Multiplayer, local: u64, slots: Vec<u64>, members: &[u64]) -> App {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Owned>()
+            .init_resource::<Playable>()
+            .insert_resource(crate::graphics_menu::test_menu())
+            .insert_resource(net)
+            .add_systems(Update, sync);
+        let mut roster = OnlineRoster::default();
+        roster.state.game = Some(Game { token: 5, mode: "-".into(), slots, results: false, teams: vec![] });
+        (roster.local_actor, roster.members) = (local, members.iter().map(|&a| member(a)).collect());
+        app.insert_resource(roster);
+        app
+    }
+    fn member(actor: u64) -> skate_net::roster::Member {
+        skate_net::roster::Member { actor, name: format!("P{actor}"), steam: 0, host: actor == 10 }
+    }
+    fn frame(app: &mut App, secs: f32) {
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(secs));
+        app.update();
+    }
+    /// `ms` more of both sessions' service, from `now`, 33 ms a frame (host endpoint 1, guest endpoint 2).
+    fn pump(sessions: &mut [skate_net::lobby::Session; 2], now: &mut u64, ms: u64) {
+        let end = *now + ms;
+        while *now < end {
+            *now += 33;
+            for p in sessions[0].service(*now) {
+                if p.peer == 2 {
+                    sessions[1].receive(1, &p.data, *now);
+                }
+            }
+            for p in sessions[1].service(*now) {
+                if p.peer == 1 {
+                    sessions[0].receive(2, &p.data, *now);
+                }
+            }
+        }
+    }
+    /// A host (actor 10) and its guest (actor 20), linked over the real lobby protocol, and the session clock. The
+    /// handshake (HELLO, COOKIE, HELLO with it, ROSTER at once: ROSTER_COALESCE waits only after the first) takes a few
+    /// frames; 3 s is ten times that and still short of every 5 s timeout, with HELLOs (500 ms) and PINGs (1 s) going.
+    fn linked_pair() -> ([skate_net::lobby::Session; 2], u64) {
+        use skate_net::lobby::{Info, Session};
+        let info = |id| Info { id, map: 1, rig: 2, physics: 3, appearance: 4 };
+        let mut sessions = [Session::new(7, info(10), None), Session::new(7, info(20), Some(1))];
+        let mut now = 0;
+        pump(&mut sessions, &mut now, 3_000);
+        let guest = &sessions[1];
+        assert!(guest.connected() && guest.linked(10) && guest.host_actor() == Some(10), "the guest is in");
+        (sessions, now)
+    }
+    fn linked_guest() -> skate_net::lobby::Session {
+        let ([_, guest], _) = linked_pair();
+        guest
+    }
+
+    /// Audit 11-24 (L-6, C-F6, K-F8): the same, as the modes and the host see it: the slot keeps its blank name and
+    /// `left` entry, its round holds no one up (Spot Battle's sync point waited 30 s for it each turn) and the
+    /// standings leave it out. A console that still has its host plays on.
+    #[test]
+    fn a_player_given_as_gone_stays_out_of_the_match_when_it_comes_back() {
+        let info = skate_net::lobby::Info { id: 10, map: 1, rig: 2, physics: 3, appearance: 4 };
+        let net = Multiplayer::for_test(skate_net::lobby::Session::new(7, info, None));
+        let mut app = sync_app(net, 10, vec![10, 11, 12], &[10, 11, 12]);
+        let mut m = Match::default();
+        m.start(Mode::SpotBattle, "ots_dwtn_01_ol", 0.);
+        (m.token, m.phase) = (5, Phase::Running { started: 0., ends: None });
+        app.insert_resource(m);
+        frame(&mut app, 0.);
+        app.world_mut().resource_mut::<OnlineRoster>().members.retain(|p| p.actor != 12);
+        frame(&mut app, 0.1);
+        frame(&mut app, LEAVE_HOLD as f32 + 0.5);
+        assert_eq!(app.world().resource::<Match>().players[2], "", "its leave is given");
+        app.world_mut().resource_mut::<OnlineRoster>().members.push(member(12));
+        frame(&mut app, 0.1);
+        let m = app.world().resource::<Match>();
+        assert_eq!((m.players[2].as_str(), m.left.as_slice(), m.rounds[2]), ("", &[2][..], u32::MAX), "still gone");
+        assert!(m.standings.iter().all(|s| s.name != "P12"), "{:?}", m.standings);
+        assert!(!m.observer && m.mode.is_some(), "the host plays on");
+    }
+
+    /// Audit 11-24 (L-6): the host's referee leaves out a player whose leave was given and who came back: the run ends
+    /// once everyone still in it has finished, not a STRAGGLER later.
+    #[test]
+    fn the_referee_leaves_out_a_player_given_as_gone_who_came_back() {
+        let info = skate_net::lobby::Info { id: 10, map: 1, rig: 2, physics: 3, appearance: 4 };
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .insert_resource(Multiplayer::for_test(skate_net::lobby::Session::new(7, info, None)))
+            .add_systems(Update, referee);
+        let mut roster = OnlineRoster::default();
+        roster.state.game = Some(Game { token: 5, mode: "-".into(), slots: vec![10, 11], results: false, teams: vec![] });
+        roster.members = vec![member(10), member(11)];
+        app.insert_resource(roster);
+        app.world_mut().resource_mut::<Multiplayer>().publish_score(&Score { token: 5, finished: true, ..default() });
+        let mut m = Match::default();
+        (m.token, m.finished, m.players, m.left) = (5, true, vec!["P10".into(), String::new()], vec![1]);
+        app.insert_resource(m);
+        app.update();
+        let game = app.world().resource::<OnlineRoster>().state.game.clone().expect("the game");
+        assert!(game.results, "slot 1 is gone for this match: everyone in it has finished");
+    }
+
+    /// A playing Match in slot `slot` of the test match (token 5).
+    fn playing(slot: usize) -> Match {
+        let mut m = Match::default();
+        m.start(Mode::SpotBattle, "ots_dwtn_01_ol", 0.);
+        (m.token, m.slot, m.phase) = (5, slot, Phase::Running { started: 0., ends: None });
+        m
+    }
+
+    /// Audit 11-24 (L-6): every other player went quiet for this console at once (its own connection dropped past the
+    /// link timeout) and its mode got all their leaves; they dropped it too (its slot is gone on every other console).
+    /// Once one of them is back it watches the match rather than playing a ghost of it.
+    #[test]
+    fn a_console_cut_off_from_every_other_player_watches_once_they_are_back() {
+        let info = skate_net::lobby::Info { id: 20, map: 1, rig: 2, physics: 3, appearance: 4 };
+        let net = Multiplayer::for_test(skate_net::lobby::Session::new(7, info, None));
+        let mut app = sync_app(net, 20, vec![10, 20, 30], &[10, 20, 30]);
+        app.insert_resource(playing(1));
+        frame(&mut app, 0.);
+        app.world_mut().resource_mut::<OnlineRoster>().members.retain(|p| p.actor == 20);
+        frame(&mut app, 0.1);
+        let m = app.world().resource::<Match>();
+        assert_eq!((m.players[0].as_str(), m.players[2].as_str(), m.observer), ("", "", false), "both leaves given, at once");
+        app.world_mut().resource_mut::<OnlineRoster>().members = vec![member(10), member(20), member(30)];
+        frame(&mut app, 0.1);
+        let m = app.world().resource::<Match>();
+        assert!(m.observer && m.mode.is_none() && m.token == 5, "observer {}, mode {:?}", m.observer, m.mode);
+    }
+
+    /// Audit 11-24 (L-6): one player of three (here the host) hitches past the link timeout: its leave stands on this
+    /// console when it is back, and the others play on without it (one hitching player never ends the match for all).
+    #[test]
+    fn one_player_of_three_gone_and_back_leaves_the_others_playing() {
+        let mut app = sync_app(Multiplayer::for_test(linked_guest()), 20, vec![10, 20, 30], &[10, 20, 30]);
+        app.insert_resource(playing(1));
+        frame(&mut app, 0.);
+        app.world_mut().resource_mut::<OnlineRoster>().members.retain(|p| p.actor != 10);
+        frame(&mut app, 0.1);
+        frame(&mut app, LEAVE_HOLD as f32 + 0.5);
+        assert_eq!(app.world().resource::<Match>().players[0], "", "the host's leave, given (slot 2 never marked it)");
+        app.world_mut().resource_mut::<OnlineRoster>().members.insert(0, member(10));
+        frame(&mut app, 0.1);
+        let m = app.world().resource::<Match>();
+        assert_eq!(m.host_slot, Some(0));
+        assert!(!m.observer && m.mode.is_some(), "observer {}, mode {:?}", m.observer, m.mode);
+        assert_eq!(m.players[0], "", "and the host stays gone for this match");
+    }
+
+    /// Audit 11-24 (L-6): the host's mode quit (a Skate 1 script error, `Score::quit`) while it stays in the session:
+    /// the others get its leave and play on; still in the roster, it is no sign that they dropped us.
+    #[test]
+    fn the_hosts_quit_leaves_the_others_playing() {
+        let (mut sessions, mut now) = linked_pair();
+        let quit = Score { token: 5, quit: true, ..default() };
+        sessions[0].publish_application(SCORE_KEY, quit.encode(), now);
+        pump(&mut sessions, &mut now, 1_000);
+        let [_, guest] = sessions;
+        let mut app = sync_app(Multiplayer::for_test(guest), 20, vec![10, 20], &[10, 20]);
+        assert!(scores(app.world().resource::<Multiplayer>()).get(&10).is_some_and(|s| s.quit), "the host's @score reached us");
+        app.insert_resource(playing(1));
+        frame(&mut app, 0.);
+        frame(&mut app, 0.1);
+        let m = app.world().resource::<Match>();
+        assert_eq!(m.players[0], "", "its leave, given");
+        assert!(!m.observer && m.mode.is_some(), "observer {}, mode {:?}", m.observer, m.mode);
+    }
+
+    /// Audit 11-24 (L-2): a player leaves the session during a match and joins again while it is still on (as a new
+    /// actor: actor ids are per session); it watches the match, as any player who joined under way does.
+    #[test]
+    fn a_player_who_rejoins_during_its_match_watches_it() {
+        use skate_net::lobby::{Info, Session};
+        let info = |id| Info { id, map: 1, rig: 2, physics: 3, appearance: 4 };
+        let mut app = sync_app(Multiplayer::for_test(Session::new(7, info(11), None)), 11, vec![10, 11], &[10, 11]);
+        app.init_resource::<Match>();
+        app.world_mut().resource_mut::<OnlineRoster>().state.game.as_mut().unwrap().mode = "spot_battle".into();
+        app.update();
+        assert_eq!(app.world().resource::<Match>().mode, Some(Mode::SpotBattle), "in its slot");
+        app.world_mut().resource_mut::<Multiplayer>().leave();
+        app.update();
+        assert_eq!(app.world().resource::<Match>().token, 0, "out of the session: single player");
+        app.insert_resource(Multiplayer::for_test(Session::new(8, info(12), None)));
+        app.world_mut().resource_mut::<OnlineRoster>().members.push(member(12));
+        app.update();
+        let m = app.world().resource::<Match>();
+        assert!(m.observer && m.token == 5, "observer {}, token {}", m.observer, m.token);
+    }
+
+    /// Audit 11-24: a mode that never drains `inbox` (Skate 2 Death Race; a Skate 3 mode before its run begins) doesn't
+    /// let a peer's events pile up there without end: past INBOX_MAX the oldest go. An honest backlog (a Skate 1 console
+    /// still loading: no start sync) is kept whole.
+    #[test]
+    fn the_inbox_no_mode_drains_stays_bounded() {
+        let game = Game { token: 5, mode: "death_race".into(), slots: vec![1, 2], results: false, teams: vec![] };
+        let (mut m, mut sent, mut leaves) = (Match::default(), Events::default(), Leaves::default());
+        let half = INBOX_MAX as u32 / 2;
+        for burst in 0..3u32 {
+            let items = (0..half).map(|i| format!("e{}", burst * half + i)).collect();
+            let records = BTreeMap::from([(1, Events { token: 5, first: burst * half, items })]);
+            relay(&mut m, &game, 2, &|_| true, &records, &BTreeMap::new(), &mut sent, &mut leaves, 0., Some(1));
+            if burst == 0 {
+                assert_eq!(m.inbox.len(), half as usize, "9 peers x 30 s of a Skate 1 load is far less: kept whole");
+            }
+        }
+        assert_eq!(m.inbox.len(), INBOX_MAX);
+        assert_eq!(m.inbox.last(), Some(&(0, format!("e{}", 3 * half - 1))), "the newest kept");
+    }
+
+    /// Audit 11-24: a peer's made-up marks ("@gone" for slots no match has) can't fill the marks heard, so another
+    /// console's real mark still counts and the leave is given at once, not LEAVE_HOLD later.
+    #[test]
+    fn made_up_marks_never_crowd_out_a_real_one() {
+        let (mut leaves, mut out) = (Leaves::new(5), vec![]);
+        let flood: Vec<String> = (0..10_000).map(|i| format!("@gone {i}")).collect();
+        leaves.take(1, 0, &flood, &mut out);
+        leaves.take(2, 0, &["@gone 0".into()], &mut out);
+        let _ = leaves.left(3, 0, 1.);
+        assert!(leaves.released(0, [2], 1.), "console 2's mark is in");
+    }
+
+    /// Audit 11-24 (K-F1): a mode that sets its time limit after the run began (Skate 1's 30 min cap, set once its
+    /// script is up; Skate 2 Hall of Meat's, behind its start's trip) still gets it, from when it was set; a limit
+    /// already in force is not moved.
+    #[test]
+    fn a_time_limit_set_after_the_run_began_still_ends_it() {
+        let mut m = Match::default();
+        m.start(Mode::DeathRace, "ol_deathrace_oldtown_spillway", 0.);
+        (m.owned, m.token) = (true, 7);
+        advance(&mut m, INTRO_MIN);
+        assert_eq!(m.phase, Phase::Running { started: INTRO_MIN, ends: None });
+        m.time_limit = Some(1800.);
+        advance(&mut m, 2.);
+        assert_eq!(m.phase, Phase::Running { started: INTRO_MIN, ends: Some(1802.) });
+        m.time_limit = Some(5.);
+        advance(&mut m, 3.);
+        assert_eq!(m.phase, Phase::Running { started: INTRO_MIN, ends: Some(1802.) }, "set once");
+        advance(&mut m, 1802.);
+        assert!(m.finished, "online, time up finishes this player (the host ends the run)");
+    }
+
+    /// Audit 11-24 (spectating 6, 10): Spectate lists no hidden or blocked player (its skater isn't drawn here: the
+    /// camera would follow an invisible one), and names each player as the Player List does, a copied name "Name #2".
+    #[test]
+    fn spectate_lists_the_players_drawn_here_by_their_shown_names() {
+        let named = |actor: u64, name: &str| skate_net::roster::Member { actor, name: name.into(), steam: 0, host: actor == 1 };
+        let mut roster = OnlineRoster::default();
+        (roster.local_actor, roster.members) = (2, vec![named(1, "Ann"), named(2, "Bo"), named(3, "Ann"), named(4, "Cy")]);
+        assert_eq!(spectatable_with(&roster, |a| a == 4), [(1, "Ann".to_string()), (2, "Bo".into()), (3, "Ann #2".into())]);
+    }
+
+    /// Audit 11-24 (spectating 4, 6): a match observer is shown the first player still in it who has not finished (a
+    /// finished racer's skater stands parked) and whose skater is drawn here (not hidden or blocked); with every one of
+    /// them finished, the first still in it.
+    #[test]
+    fn an_observer_watches_the_first_unfinished_player_drawn_here() {
+        let game = Game { token: 5, mode: "death_race".into(), slots: vec![10, 11, 12], results: false, teams: vec![] };
+        let players = ["A", "B", "C"].map(String::from);
+        let done = |a: &[u64]| -> BTreeMap<u64, Score> { a.iter().map(|&a| (a, Score { token: 5, finished: true, ..default() })).collect() };
+        let drawn = |_: u64| false;
+        assert_eq!(observed(&game, &players, &done(&[]), drawn), Some(0));
+        assert_eq!(observed(&game, &players, &done(&[10]), drawn), Some(1), "slot 0 finished: its skater is parked");
+        assert_eq!(observed(&game, &players, &done(&[]), |a| a == 10), Some(1), "slot 0 is hidden here");
+        assert_eq!(observed(&game, &players, &done(&[10, 11, 12]), drawn), Some(0), "every one finished");
+        let stale = BTreeMap::from([(10, Score { token: 4, finished: true, ..default() })]);
+        assert_eq!(observed(&game, &players, &stale, drawn), Some(0), "an older match's finish");
+        let left = [String::new(), "B".into(), "C".into()];
+        assert_eq!(observed(&game, &left, &done(&[]), drawn), Some(1), "a player who left");
+        assert_eq!(observed(&game, &players, &done(&[]), |_| true), None, "none drawn here");
+    }
+
+    /// Audit 11-24 (spectating 7): the watched player's link to us goes silent (the host still lists it), so its
+    /// skater is no longer drawn here: about a second later Spectate ends rather than holding us on our own skater
+    /// until the roster drops it. A player whose link answers is watched on.
+    #[test]
+    fn spectating_ends_a_second_after_the_watched_skater_stops_being_drawn() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Match>()
+            .insert_resource(Spectate(Some(30)))
+            .insert_resource(Multiplayer::for_test(linked_guest()))
+            .add_systems(Update, end_spectate);
+        let mut roster = OnlineRoster::default();
+        (roster.local_actor, roster.members) = (20, vec![member(10), member(20), member(30)]);
+        app.insert_resource(roster);
+        let watched = |app: &mut App, secs: f32| {
+            frame(app, secs);
+            app.world().resource::<Spectate>().0
+        };
+        assert_eq!(watched(&mut app, 0.), Some(30), "30's link to us is silent; the host still lists it");
+        assert_eq!(watched(&mut app, 0.5), Some(30), "half a second");
+        assert_eq!(watched(&mut app, 0.6), None, "past a second: our own camera again");
+        app.world_mut().resource_mut::<Spectate>().0 = Some(10);
+        for _ in 0..10 {
+            assert_eq!(watched(&mut app, 0.5), Some(10), "a player whose link answers is watched on");
+        }
     }
 }

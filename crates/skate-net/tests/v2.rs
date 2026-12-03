@@ -141,7 +141,8 @@ fn admission_full_lobby_mismatch_departure_and_rejoin() {
     assert!(extra.connected());
     assert_eq!(host.actors.len() as u64, m);
     let mut restarted = Session::new(1, info(m + 12), Some(1));
-    exchange(&mut host, &mut restarted, 3, 1800);
+    // Audit 11-09: an endpoint's new actor is taken once its last one is 3 s old (guest 3 joined at 300).
+    exchange(&mut host, &mut restarted, 3, 3400);
     assert!(!host.actors.contains_key(&3));
     assert!(host.actors.contains_key(&(m + 12)));
 }

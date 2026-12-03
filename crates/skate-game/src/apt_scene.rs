@@ -135,6 +135,7 @@ pub fn draw_key(movie: &Movie, vm: &Vm) -> u64 {
     for (name, c) in &movie.colours {
         (name, c.map(f32::to_bits)).hash(&mut h);
     }
+    movie.components.hash(&mut h);
     let ps = PS_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
     (ps, PS_GLYPHS.get().is_some(), crate::text_fallback::generation()).hash(&mut h);
     // User 10-26: a movie that has shown the creator tag redraws at each step of its rainbow sweep (20 a second).
@@ -180,7 +181,7 @@ fn visit(
     parent: [f32; 6],
     pm: [f32; 4],
     pa: [f32; 4],
-    inherited: Option<(&Texture, bool)>,
+    inherited: Option<(&Texture, Option<&str>)>,
     tinted: Option<[f32; 4]>,
     out: &mut Vec<Draw>,
 ) -> Result<(), String> {
@@ -213,17 +214,28 @@ fn visit(
     if multiply[3] <= 0. && add[3] <= 0. {
         return Ok(());
     }
+    // A native component's placeholder (research-minimap 1.3: the APT dispatcher 0x825D4828 renders the component when it
+    // reaches it, with its world matrix 0x825D4390 and colour transform 0x825D4138): the component's draws, in its units,
+    // here at its depth instead of its editor shape, so later depths (hudminimap's gloss) cover them.
+    if let Some(Value::Text(kind)) = vm.get_ref(id, "_type")
+        && let Some(component) = movie.components.get(kind.as_str())
+    {
+        out.extend(component.iter().map(|d| Draw {
+            vertices: d.vertices.iter().map(|v| transform(matrix, v)).collect(),
+            multiply: std::array::from_fn(|i| d.multiply[i] * multiply[i]),
+            add: std::array::from_fn(|i| d.add[i] * multiply[i] + add[i]),
+            ..d.clone()
+        }));
+        return Ok(());
+    }
     // Native image slots: image_renderer quads renamed to their slot index, and
     // button_item2 clips whose `_test` names a controller glyph.
-    // The flag marks a controller glyph: drawn 1:1 (centred) in its slot, not stretched to it.
+    // A controller glyph carries its name: drawn at its size in its slot (glyph_frame), not stretched to it.
     let name = vm.get_ref(id, "_name");
     let own = match (name, vm.get_ref(id, "_test")) {
-        (_, Some(Value::Text(button))) => {
-            // Direction variants (DPad_Up) share their pad's glyph on the disc.
-            let button = button.trim_end_matches("_hud");
-            glyph(movie, button).or_else(|| button.rsplit_once('_').and_then(|(pad, _)| glyph(movie, pad))).map(|t| (t, true))
-        }
-        (Some(Value::Text(name)), _) => movie.images.get(name).map(|t| (t, false)),
+        // Direction variants (DPad_Up, Stick_Right_Up_down) share their pad's glyph on the disc.
+        (_, Some(Value::Text(button))) => pad_glyph(movie, button.trim_end_matches("_hud")).map(|t| (t, Some(button.as_str()))),
+        (Some(Value::Text(name)), _) => movie.images.get(name).map(|t| (t, None)),
         _ => None,
     };
     let colour = match name {
@@ -246,7 +258,7 @@ fn visit(
                 .is_some_and(|units| units.iter().all(|u| u.texture.width == 1 && u.texture.height == 1));
             if solid
                 && inherited.is_none()
-                && matches!(vm.get_ref(parent, "_type"), Some(Value::Text(kind)) if kind == "MovieComponent" || kind == "ImageRenderComponent")
+                && matches!(vm.get_ref(parent, "_type"), Some(Value::Text(kind)) if kind == "MovieComponent" || kind == "ImageRenderComponent" || kind == crate::skate3_minimap::COMPONENT)
             {
                 return Ok(());
             }
@@ -271,7 +283,7 @@ fn visit(
                         let uv = [(p[0] - min[0]) / size[0], (p[1] - min[1]) / size[1]];
                         let mut position = *p;
                         // A framed image fills the quad with its frame, the rest of it drawn past at that scale.
-                        if let Some(f) = image.frame.or_else(|| glyph.then(|| glyph_frame([image.width, image.height], size))) {
+                        if let Some(f) = image.frame.or_else(|| glyph.map(|name| glyph_frame(name, [image.width, image.height], size))) {
                             let texels = [image.width as f32, image.height as f32];
                             for i in 0..2 {
                                 position[i] = min[i] + (uv[i] * texels[i] - f[i]) * size[i] / (f[i + 2] - f[i]);
@@ -329,7 +341,8 @@ fn visit(
             let wrap = crate::apt_text::wrap_width(text, bounds, &vm.get(id, "wordWrap"));
             let lines = font.lines(&value, height, wrap);
             // An inline controller glyph (`<B:A>`) draws 1:1, as button_item2's glyphs do, centred on the line.
-            let image = |c: char| inline.get((c as u32).wrapping_sub(INLINE_GLYPH) as usize).and_then(|name| tag_glyph(movie, name));
+            let tag = |c: char| inline.get((c as u32).wrapping_sub(INLINE_GLYPH) as usize);
+            let image = |c: char| tag(c).and_then(|name| tag_glyph(movie, name));
             // Not retail (user 10-27): a fit field's one line shrinks into its room, centred on its old line.
             let (scale, lines) = match fit_room(movie, vm, id, bounds).filter(|_| wrap.is_none() && lines.len() == 1) {
                 Some(room) => {
@@ -362,7 +375,13 @@ fn visit(
                         if !shadow {
                             let [w, h] = [t.width as f32, t.height as f32];
                             let y0 = bounds[1] + (row as f32 + 0.5) * height * crate::apt_text::LINE_PITCH - h * 0.5;
-                            let points = [[x, y0], [x + w, y0], [x + w, y0 + h], [x, y0 + h]];
+                            // P13b-GLYPHS: at retail's per-glyph size in a 32-unit slot centred in its box, as button_item2's
+                            // (the box and the advance unchanged; a glyph the bank lacks stays 1:1).
+                            let f = glyph_frame(tag(c).map_or("", |n| n.trim_start_matches('~')), [t.width, t.height], [32., 32.]);
+                            let k = 32. / (f[2] - f[0]);
+                            let (x0, y0) = (x + (w - 32.) / 2. - f[0] * k, y0 + (h - 32.) / 2. - f[1] * k);
+                            let (w, h) = (w * k, h * k);
+                            let points = [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]];
                             let uvs = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
                             out.push(Draw {
                                 texture: t.rgba.clone(),
@@ -500,19 +519,28 @@ fn glyph<'a>(movie: &'a Movie, name: &str) -> Option<&'a Texture> {
 }
 
 /// User 10-25: Edit Style's gesture rows (createskater mButtonImage `DPad_Up` .. `DPad_Down`) and the `<B:DPad_Up_hud>`
-/// tags show their direction lit (our DPadUp .. art) where the disc has one plain pad; `DPad_UpDown`, `DPad_Arrows`
-/// keep it.
+/// tags show their direction lit (our DPadUp .. art) where the disc has one plain pad; P13b-GLYPHS (lead 11-09): the
+/// pairs `DPad_UpDown` and `DPad_Arrows` (photoselect's Brightness / Contrast) both arms of the pair.
 fn lit_arm(name: &str) -> Option<String> {
-    let arm = name.strip_prefix("DPad_")?;
-    ["Up", "Down", "Left", "Right"].contains(&arm).then(|| format!("DPad{arm}"))
+    match name.strip_prefix("DPad_")? {
+        arm @ ("Up" | "Down" | "Left" | "Right") => Some(format!("DPad{arm}")),
+        "UpDown" => Some("DPadUpDown".into()),
+        "Arrows" => Some("DPadLeftRight".into()),
+        _ => None,
+    }
 }
 
 /// The glyph a `<B:Name>` tag names, resolved as button_item2's `_test` is: the string table's tags carry a `_hud`
 /// suffix (`<B:L_Bumper_hud>`), a leading `~` (`<B:~A_hud>`) and direction variants (`<B:DPad_Right>`) that share
 /// their pad's art on the disc.
 pub(crate) fn tag_glyph<'a>(movie: &'a Movie, name: &str) -> Option<&'a Texture> {
-    let name = name.trim_start_matches('~').trim_end_matches("_hud");
-    glyph(movie, name).or_else(|| name.rsplit_once('_').and_then(|(pad, _)| glyph(movie, pad)))
+    pad_glyph(movie, name.trim_start_matches('~').trim_end_matches("_hud"))
+}
+
+/// A glyph by name, else the nearest pad it is a direction variant of: `DPad_Right` -> `DPad`, and two levels down
+/// photoselect's (89) zoom prompt `Stick_Right_Up_down` -> `Stick_Right` (one level drew its white placeholder).
+fn pad_glyph<'a>(movie: &'a Movie, name: &str) -> Option<&'a Texture> {
+    std::iter::successors(Some(name), |n| n.rsplit_once('_').map(|(pad, _)| pad)).find_map(|n| glyph(movie, n))
 }
 
 /// First private-use code point standing for an inline glyph while a line is laid out.
@@ -539,12 +567,28 @@ fn inline_glyphs(text: &str, has: impl Fn(&str) -> bool) -> (String, Vec<String>
     (out, names)
 }
 
-/// The texel rect a frameless controller glyph stands for in a `quad`-sized slot: the slot's size centred
-/// on the image, so the glyph draws at one texel per stage unit. Skate 3's glyphs are 40x30 and its Button
-/// Item slot 32x32; stretching one to the other turned the round A/B buttons into ovals.
-fn glyph_frame([w, h]: [u32; 2], quad: [f32; 2]) -> [f32; 4] {
+/// The texel rect a frameless controller glyph `name` (as the movie names it, `_hud` or plain) stands for in a
+/// `quad`-sized slot. P13b-GLYPHS (lead 11-09): our 40x30 art (its extent button_icons::art_box) scaled uniformly until
+/// its width is retail's box's for the glyph (button_icons::retail_box, in units of a 32-unit slot), its edges on the
+/// box's and centred on it vertically: the label sits where retail puts it and the art keeps its shape. A direction
+/// variant's art is its pad's (no arrows), so it takes the pad's box. Other art, or a glyph the bank lacks, draws one
+/// texel per stage unit, centred (stretching the 40x30 art to the 32x32 Button Item slot turned the round A/B buttons
+/// into ovals).
+fn glyph_frame(name: &str, [w, h]: [u32; 2], quad: [f32; 2]) -> [f32; 4] {
     let (w, h) = (w as f32, h as f32);
-    [(w - quad[0]) / 2., (h - quad[1]) / 2., (w + quad[0]) / 2., (h + quad[1]) / 2.]
+    let base = name.trim_end_matches("_hud");
+    let pad = ["DPad", "Stick_Left", "Stick_Right"].into_iter().find(|p| base.starts_with(p)).unwrap_or(base);
+    let key = if name.ends_with("_hud") { format!("{pad}_hud") } else { pad.to_owned() };
+    let Some(b) = crate::button_icons::retail_box(&key).filter(|_| (w, h) == (40., 30.)) else {
+        return [(w - quad[0]) / 2., (h - quad[1]) / 2., (w + quad[0]) / 2., (h + quad[1]) / 2.];
+    };
+    let art = crate::button_icons::art_box(name);
+    let (sx, sy) = (quad[0] / 32., quad[1] / 32.);
+    // Stage units per texel (from the width alone), and the texel at the slot's origin.
+    let k = (b[2] - b[0]) * sx / (art[2] - art[0]);
+    let x0 = (art[0] + art[2] - (b[0] + b[2]) * sx / k) / 2.;
+    let y0 = (art[1] + art[3] - (b[1] + b[3]) * sy / k) / 2.;
+    [x0, y0, x0 + quad[0] / k, y0 + quad[1] / k]
 }
 
 /// Triangles (a flat list) clipped to an axis-aligned rect [x0, y0, x1, y1], uvs interpolated.
@@ -580,9 +624,55 @@ fn clip_rect(vertices: &[Vertex], rect: [f32; 4]) -> Vec<Vertex> {
     out
 }
 
+/// The offline rasters' coverage (test shots and snapshots): pixel centre `q`'s barycentric weights in triangle `p`, or
+/// None outside it. A centre on an edge belongs to one triangle only, the top-left rule wgpu rasterises with, so two
+/// triangles sharing an edge never blend it twice, as the GPU path draws them (Msaa off).
+#[cfg(test)]
+pub(crate) fn coverage(p: [[f32; 2]; 3], q: [f32; 2]) -> Option<[f32; 3]> {
+    // Each edge is evaluated from its lesser end, so the two triangles sharing it get one value with opposite signs.
+    let edge = |a: [f32; 2], b: [f32; 2]| {
+        let (s, a, b) = if a < b { (1., a, b) } else { (-1., b, a) };
+        s * ((b[0] - a[0]) * (q[1] - a[1]) - (b[1] - a[1]) * (q[0] - a[0]))
+    };
+    let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+    if area.abs() < 1e-6 {
+        return None;
+    }
+    let s = area.signum();
+    let mut w = [0.; 3];
+    for i in 0..3 {
+        let (a, b) = (p[(i + 1) % 3], p[(i + 2) % 3]);
+        let e = edge(a, b) * s;
+        // y down, the triangle turned to a positive area: a top edge runs +x, a left edge runs -y.
+        let (dx, dy) = ((b[0] - a[0]) * s, (b[1] - a[1]) * s);
+        if e < 0. || (e == 0. && !(dy < 0. || (dy == 0. && dx > 0.))) {
+            return None;
+        }
+        w[i] = e / area.abs();
+    }
+    Some(w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offline rasters' rule: a quad's two triangles cover each pixel centre once, the centres on their shared
+    /// diagonal included, whichever way the quad is split or wound.
+    #[test]
+    fn a_shared_edge_is_covered_once() {
+        let (a, b, c, d) = ([0., 0.], [8., 0.], [8., 8.], [0., 8.]);
+        for (t1, t2) in [([a, b, c], [a, c, d]), ([a, c, b], [d, c, a]), ([b, d, a], [b, c, d]), ([d, b, c], [a, b, d])] {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let q = [x as f32 + 0.5, y as f32 + 0.5];
+                    assert_eq!(u8::from(coverage(t1, q).is_some()) + u8::from(coverage(t2, q).is_some()), 1, "{t1:?} {t2:?} {q:?}");
+                }
+            }
+        }
+        let w = coverage([a, b, d], [2., 2.]).unwrap();
+        assert!((w.iter().sum::<f32>() - 1.).abs() < 1e-6 && (w[1] - 0.25).abs() < 1e-6 && (w[2] - 0.25).abs() < 1e-6);
+    }
 
     /// perf 10-18: hosts keep last frame's draws while the draw key repeats; a repeated key must mean the same draws.
     #[test]
@@ -671,7 +761,39 @@ mod tests {
 
     #[test]
     fn glyphs_draw_one_to_one_in_their_slot() {
-        assert_eq!(glyph_frame([40, 30], [32., 32.]), [4., -1., 36., 31.]);
+        assert_eq!(glyph_frame("MicOn", [40, 30], [32., 32.]), [4., -1., 36., 31.], "a glyph retail's bank lacks");
+    }
+
+    /// P13b-GLYPHS (lead 11-09): our art drawn at retail's per-glyph width (buttons.rx2's extent of the same name, `_hud`
+    /// or plain, in the slot's units): scaled uniformly until its width is the box's, its edges on the box's, centred
+    /// on the box vertically, so every label sits where retail puts it: RB_hud 34 wide in its 32-unit slot (our pill was
+    /// 39), Back a 25-unit circle in retail's pill box, L3 the click box's 26, in any slot size. A direction variant's
+    /// art is its pad's (the lit arms, no arrows): it takes the pad's box.
+    #[test]
+    fn glyphs_draw_at_retails_width() {
+        // Where `name`'s art lands in a `quad` slot: its texel extent through the frame.
+        let drawn = |name: &str, quad: [f32; 2]| {
+            let (f, art) = (glyph_frame(name, [40, 30], quad), crate::button_icons::art_box(name));
+            let k = [quad[0] / (f[2] - f[0]), quad[1] / (f[3] - f[1])];
+            [(art[0] - f[0]) * k[0], (art[1] - f[1]) * k[1], (art[2] - f[0]) * k[0], (art[3] - f[1]) * k[1]]
+        };
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+        // (name, retail's box): the bumper, the pill box, the tall click box, the pad.
+        for (name, b) in [("R_Bumper_hud", [-1., 5., 33., 27.]), ("Back", [4., 8., 29., 25.]), ("Start_hud", [3., 7., 30., 27.]),
+                          ("L3_Click", [3., -1., 29., 33.]), ("R3_Click_hud", [1., -3., 32., 34.]), ("DPad_hud", [1., 1., 31., 31.])]
+        {
+            let d = drawn(name, [32., 32.]);
+            assert!((d[0] - b[0]).abs() < 0.01 && (d[2] - b[2]).abs() < 0.01, "{name}: retail's width: {d:?}");
+            assert!(((d[1] + d[3]) / 2. - (b[1] + b[3]) / 2.).abs() < 0.01, "{name}: centred on retail's box: {d:?}");
+            let (w, h) = (d[2] - d[0], d[3] - d[1]);
+            let art = crate::button_icons::art_box(name);
+            assert!((w / h - (art[2] - art[0]) / (art[3] - art[1])).abs() < 0.01, "{name}: our art's shape kept: {d:?}");
+        }
+        let rb = drawn("R_Bumper_hud", [32., 32.]);
+        assert!(near(drawn("R_Bumper_hud", [16., 16.]), rb.map(|v| v / 2.)), "the slot's units scale");
+        for variant in ["DPad_UpDown_hud", "DPad_Arrows_hud", "DPad_Up_hud"] {
+            assert!(near(drawn(variant, [32., 32.]), drawn("DPad_hud", [32., 32.])), "{variant}: the pad's box");
+        }
     }
 
     #[test]
@@ -680,9 +802,19 @@ mod tests {
             let lit = lit_arm(&format!("DPad_{arm}")).unwrap();
             assert!(crate::button_icons::EXTRA_GLYPHS.contains(&lit.as_str()), "{lit}");
         }
-        assert_eq!(lit_arm("DPad_UpDown"), None, "two arms keep the plain pad");
-        assert_eq!(lit_arm("DPad_Arrows"), None);
         assert_eq!(lit_arm("DPad"), None);
+    }
+
+    /// P13b-GLYPHS (lead 11-09): retail's pair prompts (photoselect's Brightness DPad_UpDown_hud, Contrast DPad_Arrows_hud)
+    /// get the user's pad with both arms of the pair lit, as the one-arm names get theirs.
+    #[test]
+    fn a_dpad_pair_lights_both_its_arms() {
+        for (name, lit) in [("DPad_UpDown", "DPadUpDown"), ("DPad_Arrows", "DPadLeftRight")] {
+            assert_eq!(lit_arm(name).as_deref(), Some(lit), "{name}");
+            assert!(crate::button_icons::EXTRA_GLYPHS.contains(&lit), "{lit}");
+            let art = crate::button_icons::replace(&format!("runtime/buttons/{lit}.rgba"), [40, 30]);
+            assert_eq!(art.map(<[u8]>::len), Some(40 * 30 * 4), "{lit}: our art");
+        }
     }
 
     #[test]

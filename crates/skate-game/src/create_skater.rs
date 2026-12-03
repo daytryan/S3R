@@ -9,6 +9,7 @@ use crate::{
     core_menu_runtime::{Key, SOUND_A_BUTTON, SOUND_B_BUTTON},
     cas_menu::{self, Act, Node as Page_},
     create_skater_runtime::{Mode, Outcome, Page, Runtime},
+    custom_models::{CustomModels, MenuEntry},
     customiser::Customiser,
     customiser_parts::{Library, Parts},
     graphics_menu::Menu,
@@ -291,14 +292,23 @@ enum Ask {
     Creator,
     /// A Custom Graphic's share code went to the clipboard (or did not): OK.
     Copied,
+    /// Delete the Custom Model whose page is open (its Delete row says which): Yes deletes it.
+    DeleteModel,
 }
 impl Popup {
     fn ask(&mut self, asking: Ask, description: &str, options: &[&str], cancelable: bool) -> Result<(), String> {
-        self.runtime = Some(crate::popup_runtime::Runtime::load(&self.source, description, options, cancelable)?);
+        let mut runtime = crate::popup_runtime::Runtime::load(&self.source, description, options, cancelable)?;
+        runtime.hold(popup_hold(asking));
+        self.runtime = Some(runtime);
         self.accumulated = 0.;
         self.asking = asking;
         Ok(())
     }
+}
+/// Authored frames `asking`'s popup ignores A for once open ([`crate::popup_runtime::Runtime::hold`]): a Delete opens on
+/// YES, so a double-tapped A would answer it during its intro. Half a second, as C9's online popups.
+fn popup_hold(asking: Ask) -> u32 {
+    if matches!(asking, Ask::Delete(..) | Ask::DeleteModel) { 30 } else { 0 }
 }
 #[derive(Component)]
 struct PopupOverlay;
@@ -348,6 +358,17 @@ struct Screen {
     wheel_art: bool,
     /// The screen failed to load or stopped: the classic customiser panel stands in for the rest of the session.
     broken: bool,
+    /// Custom Models (user 11-04): its rows and the import's line, as custom_models had them this frame.
+    models: Vec<MenuEntry>,
+    models_status: String,
+    /// The models too big to go online (ids): their pages say so.
+    models_offline: Vec<String>,
+    /// The rows or the line changed while the grid could not show it (a popup, the keyboard, a model's page).
+    models_stale: bool,
+    /// The model worn when Custom Models opened (None: the player's own skater): B puts it back.
+    models_entered: Option<String>,
+    /// The on-screen keyboard names this model (Rename, or an import just made), not a grid search.
+    renaming: Option<String>,
 }
 
 pub(crate) struct CreateSkaterPlugin;
@@ -469,6 +490,12 @@ fn setup(
         keyboard: None,
         wheel_art: false,
         broken: false,
+        models: Vec::new(),
+        models_status: String::new(),
+        models_offline: Vec::new(),
+        models_stale: false,
+        models_entered: None,
+        renaming: None,
     });
     info!("Original Create-a-Skater screen loaded from {}", root.display());
 }
@@ -477,7 +504,11 @@ fn empty_page() -> Page {
 }
 
 /// A level's page, a grid's narrowed to its search (and the search, for the screen: grids only).
-fn build(level: &Level, customiser: &Customiser, parts: &Parts, art: &Art) -> (cas_menu::Built, Option<String>) {
+fn build(level: &Level, models: (&[MenuEntry], &str, &[String]), customiser: &Customiser, parts: &Parts, art: &Art) -> (cas_menu::Built, Option<String>) {
+    // Custom Models' pages list the player's models (the screen's copy of them).
+    if matches!(level.node, Page_::Models | Page_::Model(_)) {
+        return (models_page(level.node, models.0, models.1, models.2), None);
+    }
     let mut built = cas_menu::build(level.node, customiser, parts, art);
     if !level.node.is_grid() {
         return (built, None);
@@ -488,12 +519,23 @@ fn build(level: &Level, customiser: &Customiser, parts: &Parts, art: &Art) -> (c
     let filter = [cas_menu::GAMES[level.game], level.search.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
     (built, Some(filter))
 }
+/// Custom Models' pages (cas_menu::build_models); a model too big to go online (`offline`: their ids) says so on its own.
+fn models_page(node: Page_, models: &[MenuEntry], status: &str, offline: &[String]) -> cas_menu::Built {
+    let mut built = cas_menu::build_models(node, models, status);
+    let too_big = matches!(node, Page_::Model(i) if cas_menu::model_at(models, i).is_some_and(|m| offline.contains(&m.id)));
+    // On its Wear row, the one the page opens on: seen before it is worn.
+    if let Some(wear) = built.page.rows.first_mut().filter(|_| too_big) {
+        wear.description = "#Too big to use online. Others see the default skater.".into();
+    }
+    built
+}
 /// Present the top page (after opening, backing out or a choice that changes it).
 fn show(screen: &mut Screen, customiser: &mut Customiser, parts: &Parts) -> Result<(), String> {
     let art = screen.art.as_ref().ok_or("Create-a-Skater art missing")?;
     let level = screen.stack.last_mut().ok_or("Create-a-Skater page missing")?;
-    let (mut built, search) = build(level, customiser, parts, art);
-    if !level.node.is_grid() {
+    let (mut built, search) = build(level, (screen.models.as_slice(), screen.models_status.as_str(), screen.models_offline.as_slice()), customiser, parts, art);
+    // Grids, and Custom Models' (user 11-04), open on what is worn.
+    if !level.node.is_grid() && level.node != Page_::Models {
         built.page.index = level.row.min(built.page.rows.len().saturating_sub(1));
     }
     level.row = built.page.index;
@@ -521,7 +563,7 @@ fn reshow_grid(screen: &mut Screen, customiser: &Customiser, parts: &Parts) -> R
     let art = screen.art.as_ref().ok_or("Create-a-Skater art missing")?;
     let level = screen.stack.last_mut().ok_or("Create-a-Skater page missing")?;
     let runtime = screen.runtime.as_mut().ok_or("Create-a-Skater closed")?;
-    let (mut built, search) = build(level, customiser, parts, art);
+    let (mut built, search) = build(level, (screen.models.as_slice(), screen.models_status.as_str(), screen.models_offline.as_slice()), customiser, parts, art);
     built.page.index = runtime.bindings.page.index.min(built.page.rows.len().saturating_sub(1));
     level.row = built.page.index;
     level.acts = built.acts;
@@ -543,7 +585,7 @@ fn delete_saved(screen: &mut Screen, customiser: &mut Customiser, parts: &Parts,
 fn refresh(screen: &mut Screen, customiser: &Customiser, parts: &Parts) -> Result<(), String> {
     let art = screen.art.as_ref().ok_or("Create-a-Skater art missing")?;
     let Some(level) = screen.stack.last_mut() else { return Ok(()) };
-    let (built, _) = build(level, customiser, parts, art);
+    let (built, _) = build(level, (screen.models.as_slice(), screen.models_status.as_str(), screen.models_offline.as_slice()), customiser, parts, art);
     let Some(runtime) = screen.runtime.as_mut() else { return Ok(()) };
     let index = runtime.bindings.page.index;
     level.acts = built.acts;
@@ -737,12 +779,15 @@ fn interact(
     parts: Res<Parts>,
     config: Res<Config>,
     mut pause: ResMut<Menu>,
-    (keys, mut typing, mouse, windows, mut colour): (
+    (keys, mut typing, mouse, windows, mut colour, mut custom_models, manifest, mut images): (
         Res<ButtonInput<KeyCode>>,
         MessageReader<bevy::input::keyboard::KeyboardInput>,
         Option<Res<ButtonInput<MouseButton>>>,
         Query<&Window, With<PrimaryWindow>>,
         ResMut<crate::colour_wheel::ColourWheel>,
+        ResMut<CustomModels>,
+        Res<crate::assets::AssetManifest>,
+        ResMut<Assets<Image>>,
     ),
     nav: Res<crate::customiser::Navigation>,
     mut pose: ResMut<crate::cas_pose::CasPose>,
@@ -770,6 +815,11 @@ fn interact(
         customiser.fallback = screen.broken;
         customiser.redraw = true;
     }
+    // Custom Models was up when the screen broke: its old panel takes over (Edit Skater's classic panel stays shut).
+    if screen.broken && customiser.open && custom_models.open {
+        customiser.close_without_saving();
+        custom_models.begin();
+    }
     if screen.runtime.is_none() {
         if !customiser.open || customiser.original || screen.closing.is_some() || screen.broken {
             return;
@@ -795,7 +845,14 @@ fn interact(
                     Some(root) if creator.is_open() => root.entered.clone(),
                     _ => customiser.draft.clone(),
                 };
-                screen.stack = vec![Level { node: Page_::Root, acts: Vec::new(), entered, row: 0, search: String::new(), game: 0 }];
+                let node = opening_page(custom_models.open);
+                screen.stack = vec![Level { node, acts: Vec::new(), entered, row: 0, search: String::new(), game: 0 }];
+                screen.models_entered = custom_models.wearing().map(str::to_owned);
+                if custom_models.open {
+                    // Import Model's + (user 11-05), before the grid first asks for its tiles.
+                    add_picture(screen, &mut images, cas_menu::IMPORT_TILE, cas_menu::import_tile_rgba(), cas_menu::IMPORT_TILE_SIZE);
+                }
+                take_models(screen, &custom_models);
                 colour.0 = None;
                 customiser.original = true;
             }
@@ -812,6 +869,8 @@ fn interact(
         // Closed (saved at the root, or elsewhere): play the outro.
         if screen.closing.is_none() {
             screen.closing = Some(0.);
+            // Custom Models is up only while this screen shows it.
+            custom_models.open = false;
             customiser.view = None;
             customiser.skate2 = None;
             customiser.grip = false;
@@ -859,6 +918,24 @@ fn interact(
         }
         return;
     }
+    // Custom Models (user 11-04): an import just made is named first; a new list or import line shows at once.
+    if screen.stack.first().is_some_and(|l| l.node == Page_::Models) {
+        let before = (std::mem::take(&mut screen.models), std::mem::take(&mut screen.models_status));
+        take_models(screen, &custom_models);
+        screen.models_stale |= before.1 != screen.models_status || !same_models(&before.0, &screen.models);
+        let idle = screen.keyboard.is_none() && screen.popup.as_ref().is_none_or(|p| p.runtime.is_none());
+        if idle && screen.stack.len() == 1 {
+            if let Some(id) = custom_models.take_imported() {
+                let name = screen.models.iter().find(|m| m.id == id).map_or(String::new(), |m| m.name.clone());
+                screen.keyboard = Some(crate::text_entry::TextEntry::new(&name, crate::custom_models::NAME_MAX));
+                screen.renaming = Some(id);
+            } else if std::mem::take(&mut screen.models_stale) {
+                if let Err(error) = reshow_grid(screen, &customiser, &parts) {
+                    error!("Custom Models: {error}");
+                }
+            }
+        }
+    }
     // An open popup takes every press until the player answers.
     if let Some(popup) = screen.popup.as_mut().filter(|p| p.runtime.is_some()) {
         let keys_down = [
@@ -879,6 +956,7 @@ fn interact(
                     let result = match (asking, choice) {
                         (Ask::Gender, 0) => switch_gender(screen, &mut customiser, &parts),
                         (Ask::Delete(zone, n), 0) => delete_saved(screen, &mut customiser, &parts, &mut pause, zone, n),
+                        (Ask::DeleteModel, 0) => delete_model(screen, &mut customiser, &parts, &mut pause, &mut custom_models),
                         (Ask::Exit, 0) => pop(screen, &mut customiser, &parts, &mut pause),
                         (Ask::Exit, 1) => {
                             // Back to the skater as Edit Skater found it; nothing is written.
@@ -952,7 +1030,7 @@ fn interact(
     // (Backspace erases, Escape clears); a controller opens the on-screen keyboard with X; Y (Home) goes to the
     // first tile. B clears a search before it leaves, as the classic panel's does.
     let grid = screen.stack.last().is_some_and(|l| l.node.is_grid());
-    if !grid {
+    if !grid && screen.renaming.is_none() {
         screen.keyboard = None;
     }
     if let Some(entry) = screen.keyboard.as_mut() {
@@ -971,14 +1049,31 @@ fn interact(
         match answer {
             Some(Typed::Done) => {
                 screen.keyboard = None;
-                if let Some(level) = screen.stack.last_mut() {
-                    level.search = text;
-                }
-                if let Err(error) = show(screen, &mut customiser, &parts) {
+                let result = if let Some(id) = screen.renaming.take() {
+                    // Custom Models: the model's new name (a blank one keeps the old).
+                    if let Err(error) = custom_models.rename(&id, &text) {
+                        warn!("Custom Models rename: {error}");
+                    }
+                    reshow_models(screen, &mut customiser, &parts, &custom_models)
+                } else {
+                    if let Some(level) = screen.stack.last_mut() {
+                        level.search = text;
+                    }
+                    show(screen, &mut customiser, &parts)
+                };
+                if let Err(error) = result {
                     error!("Edit Skater search: {error}");
                 }
             }
-            Some(Typed::Cancel) => screen.keyboard = None,
+            Some(Typed::Cancel) => {
+                screen.keyboard = None;
+                // Naming a new import: the page shows the list it joined.
+                if screen.renaming.take().is_some() {
+                    if let Err(error) = reshow_models(screen, &mut customiser, &parts, &custom_models) {
+                        error!("Custom Models: {error}");
+                    }
+                }
+            }
             None => {}
         }
         return;
@@ -1081,6 +1176,10 @@ fn interact(
                 if node.is_grid() {
                     preview(screen, &mut customiser, &parts, row);
                 }
+                // Custom Models (user 11-04): the highlighted model shows on the skater, not saved (Wear keeps it).
+                if let Some(id) = screen.stack.last().and_then(|l| preview_model(&l.acts, &screen.models, row)) {
+                    custom_models.wear(id);
+                }
                 Ok(())
             }
             Ok(Some(Outcome::Adjust(row, direction))) => match act(screen, row) {
@@ -1156,6 +1255,28 @@ fn interact(
                     // Without the popup art nothing is thrown away unasked.
                     None => Ok(()),
                 },
+                // Custom Models (user 11-04): A on a model wears it, saved as the player's choice, and leaves.
+                Some(Act::WearModel(id)) => {
+                    custom_models.choose(id);
+                    close_models(&mut screen.stack, &mut customiser, &mut custom_models, &mut pause, None);
+                    Ok(())
+                }
+                Some(Act::RenameModel(id)) => {
+                    let name = screen.models.iter().find(|m| m.id == id).map_or(String::new(), |m| m.name.clone());
+                    screen.keyboard = Some(crate::text_entry::TextEntry::new(&name, crate::custom_models::NAME_MAX));
+                    screen.renaming = Some(id);
+                    Ok(())
+                }
+                Some(Act::DeleteModel(_)) => match screen.popup.as_mut() {
+                    Some(popup) => popup.ask(Ask::DeleteModel, "#Delete this model?", &["ID_COMMON_YES", "ID_COMMON_NO"], true),
+                    // Without the popup art nothing is thrown away unasked.
+                    None => Ok(()),
+                },
+                Some(Act::ImportModel) => {
+                    custom_models.import_file(None, None, &crate::custom_models::reference(&config, &manifest));
+                    take_models(screen, &custom_models);
+                    reshow_grid(screen, &customiser, &parts)
+                }
                 // Graphic Adjust's A keeps the graphic and leaves the flow.
                 _ if node.is_adjust() => leave_flow(screen, &mut customiser, &parts),
                 // A on an edit page accepts its changes and returns; Edit Clothing
@@ -1174,15 +1295,20 @@ fn interact(
             // Only pages with a shown B get here (Runtime::input): edit pages and graphic
             // location/categories hide it and retail ignores B there; the tattoo categories show it (user
             // 10-30). (Graphic Adjust's B is Change Graphic: a plain pop, below.)
-            Ok(Some(Outcome::Back)) => {
-                if let (1, Some(popup)) = (screen.stack.len(), screen.popup.as_mut()) {
-                    // Leaving Edit Skater asks first, as the original does.
+            Ok(Some(Outcome::Back)) => match on_back(node, screen.stack.len(), screen.popup.is_some()) {
+                // Leaving Edit Skater asks first, as the original does.
+                OnBack::AskExit => screen.popup.as_mut().map_or(Ok(()), |popup| {
                     popup.ask(Ask::Exit, "ID_CAC_EXIT_CAC_CONFIRMATION_NO_SAVE", &["ID_COMMON_SAVE_CONTINUE", "ID_COMMON_CONTINUE_NO_SAVE"], true)
-                } else if matches!(node, Page_::Garment(..)) {
-                    // Item 31: Edit Clothing shows B when its colour row's A opens the colour wheel; B leaves as A
-                    // does on its other rows, past the grid to Merchandise.
-                    back_to_shop(screen, &mut customiser, &parts, &mut pause)
-                } else {
+                }),
+                OnBack::CloseModels => {
+                    let entered = screen.models_entered.clone();
+                    close_models(&mut screen.stack, &mut customiser, &mut custom_models, &mut pause, Some(entered));
+                    Ok(())
+                }
+                // Item 31: Edit Clothing shows B when its colour row's A opens the colour wheel; B leaves as A
+                // does on its other rows, past the grid to Merchandise.
+                OnBack::Shop => back_to_shop(screen, &mut customiser, &parts, &mut pause),
+                OnBack::Pop => {
                     // A grid, or a graphic's location / kind list: B leaves with nothing chosen.
                     if node.is_grid() || matches!(node, Page_::GraphicKind(_) | Page_::GraphicLocation) {
                         if let Some(level) = screen.stack.last() {
@@ -1191,7 +1317,7 @@ fn interact(
                     }
                     pop(screen, &mut customiser, &parts, &mut pause)
                 }
-            }
+            },
         };
         if let Err(error) = result {
             // Never strand the player: continue in the classic customiser panel.
@@ -1224,6 +1350,105 @@ fn preview(screen: &Screen, customiser: &mut Customiser, parts: &Parts, row: usi
         }
         _ => {}
     }
+}
+/// The page Edit Skater opens on: Custom Models' own (user 11-04) while that menu is what opened it.
+fn opening_page(models: bool) -> Page_ {
+    if models { Page_::Models } else { Page_::Root }
+}
+/// What B does on a page (`depth` pages open; `popup`: the retail popup can ask).
+#[derive(Debug, PartialEq)]
+enum OnBack {
+    /// Leaving Edit Skater asks first (Save and Exit / Continue without saving).
+    AskExit,
+    /// Custom Models closes with nothing to save, the model worn when it opened back on.
+    CloseModels,
+    /// Edit Clothing: past the grid to Merchandise.
+    Shop,
+    Pop,
+}
+fn on_back(node: Page_, depth: usize, popup: bool) -> OnBack {
+    if node == Page_::Models {
+        OnBack::CloseModels
+    } else if depth == 1 && popup {
+        OnBack::AskExit
+    } else if matches!(node, Page_::Garment(..)) {
+        OnBack::Shop
+    } else {
+        OnBack::Pop
+    }
+}
+/// The model a highlighted Custom Models row shows on the skater (Some(None): the player's own); None: no change.
+fn preview_model(acts: &[Act], models: &[MenuEntry], row: usize) -> Option<Option<String>> {
+    match acts.get(row)? {
+        Act::WearModel(id) => Some(id.clone()),
+        Act::Open(Page_::Model(i)) => Some(Some(cas_menu::model_at(models, *i)?.id.clone())),
+        _ => None,
+    }
+}
+/// A model's page (Node::Model: its place among the imports) follows its model when the list moves under it (a rename
+/// re-sorts it, an import lands before it), so Wear, Rename and Delete keep meaning that model.
+fn follow_model(level: &mut Level, models: &[MenuEntry]) {
+    let Some(id) = level.acts.iter().find_map(|a| match a {
+        Act::RenameModel(id) => Some(id),
+        _ => None,
+    }) else {
+        return;
+    };
+    if let Some(i) = models.iter().filter(|m| m.imported).position(|m| m.id == *id) {
+        level.node = Page_::Model(i as u16);
+    }
+}
+/// The same Custom Models rows (the worn mark aside: it moves with every highlight).
+fn same_models(a: &[MenuEntry], b: &[MenuEntry]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.id == b.id && a.name == b.name)
+}
+/// Custom Models: the rows and the import's line as custom_models has them now.
+fn take_models(screen: &mut Screen, models: &CustomModels) {
+    screen.models = models.entries_for_menu();
+    screen.models_status = models.status().to_owned();
+    screen.models_offline = screen.models.iter().filter(|m| models.too_big_online(&m.id)).map(|m| m.id.clone()).collect();
+}
+/// Custom Models: the top page again from the rows as they are now (a model's page following its model).
+fn reshow_models(screen: &mut Screen, customiser: &mut Customiser, parts: &Parts, models: &CustomModels) -> Result<(), String> {
+    take_models(screen, models);
+    if let Some(level) = screen.stack.last_mut() {
+        follow_model(level, &screen.models);
+    }
+    show(screen, customiser, parts)
+}
+/// Delete the model whose page is on top (its own Delete row says which: the list may have moved under the popup), and
+/// go back to the grid.
+fn delete_model(screen: &mut Screen, customiser: &mut Customiser, parts: &Parts, pause: &mut Menu, models: &mut CustomModels) -> Result<(), String> {
+    let id = screen.stack.last().and_then(|l| {
+        l.acts.iter().find_map(|a| match a {
+            Act::DeleteModel(id) => Some(id.clone()),
+            _ => None,
+        })
+    });
+    if let Some(id) = id {
+        match models.delete(&id) {
+            Ok(()) => screen.models_entered = entered_after_delete(screen.models_entered.take(), &id),
+            Err(error) => warn!("Custom Models delete: {error}"),
+        }
+    }
+    take_models(screen, models);
+    pop(screen, customiser, parts, pause)
+}
+/// What B puts back once model `deleted` is gone: no model in place of it (review 11-07, m9: B wore the deleted one,
+/// which did nothing, so the browsed model stayed on and went online).
+fn entered_after_delete(entered: Option<String>, deleted: &str) -> Option<String> {
+    entered.filter(|id| id != deleted)
+}
+/// Leave Custom Models: the screen closes with nothing to save; `put_back` (B) wears the model it opened with again.
+fn close_models(stack: &mut Vec<Level>, customiser: &mut Customiser, models: &mut CustomModels, pause: &mut Menu, put_back: Option<Option<String>>) {
+    stack.clear();
+    if let Some(id) = put_back {
+        models.wear(id);
+    }
+    models.open = false;
+    models.imported_now = None;
+    customiser.close_without_saving();
+    pause.cas_closed();
 }
 /// Item 11: the highlight to the grid's first tile, previewed as a move there is.
 fn top(screen: &mut Screen, customiser: &mut Customiser, parts: &Parts) -> Result<(), String> {
@@ -1363,19 +1588,21 @@ fn animate(
     if let (Some(entry), Some(runtime)) = (screen.keyboard.as_ref(), screen.runtime.as_ref()) {
         let text = &runtime.bindings.movie.text_assets;
         if let Some(font) = text.font_named("Futura Std Medium").and_then(|id| text.fonts.get(&id)) {
-            draws.extend(crate::boot::keyboard_panel(font, entry, &text.localize("ID_COMMON_SEARCH"), &screen.source["buttons"]));
+            // Custom Models' name entry (user 11-04), else the grid search.
+            let header = if screen.renaming.is_some() { "#Model Name" } else { "ID_COMMON_SEARCH" };
+            draws.extend(crate::boot::keyboard_panel(font, entry, &text.localize(header), &screen.source["buttons"]));
         }
     }
     screen.canvas.draw(&draws, &mut commands, &mut images, &mut meshes, &mut materials);
 }
 
-/// A picture for the screen: no mips, on the GPU alone.
+/// A picture for the screen (its canvas's format): no mips, on the GPU alone.
 fn screen_image(rgba: Vec<u8>, [w, h]: [u32; 2]) -> Image {
     use bevy::{
         asset::RenderAssetUsages,
-        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+        render::render_resource::{Extent3d, TextureDimension},
     };
-    Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, rgba, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::RENDER_WORLD)
+    Image::new(Extent3d { width: w, height: h, depth_or_array_layers: 1 }, TextureDimension::D2, rgba, crate::apt_canvas::FORMAT, RenderAssetUsages::RENDER_WORLD)
 }
 /// A picture the screen made, under `key`, for the movie's pages (thumbnails) and the creator's draws.
 fn add_picture(screen: &mut Screen, images: &mut Assets<Image>, key: &str, rgba: Vec<u8>, size: [u32; 2]) {
@@ -1747,6 +1974,81 @@ mod tests {
         let mut root = vec![level(Page_::Root, "root")];
         commit_look(&mut root, &json!("x"));
         assert_eq!(root[0].entered, json!("root"));
+    }
+
+    /// Custom Models (user 11-04): its own first page, and B there leaves with no Save and Exit question.
+    #[test]
+    fn the_models_menu_opens_on_its_own_root_and_b_closes_without_the_exit_popup() {
+        assert_eq!(opening_page(true), Page_::Models);
+        assert_eq!(opening_page(false), Page_::Root);
+        assert_eq!(on_back(Page_::Models, 1, true), OnBack::CloseModels, "nothing to save");
+        assert_eq!(on_back(Page_::Models, 1, false), OnBack::CloseModels);
+        assert_eq!(on_back(Page_::Root, 1, true), OnBack::AskExit);
+        assert_eq!(on_back(Page_::Root, 1, false), OnBack::Pop, "without the popup art");
+        assert_eq!(on_back(Page_::Model(0), 2, true), OnBack::Pop, "a model's page goes back to the grid");
+        assert_eq!(on_back(Page_::Garment("Hats", false, 0, 0), 4, true), OnBack::Shop);
+        assert_eq!(on_back(Page_::Clothes("Hats"), 3, true), OnBack::Pop);
+    }
+    #[test]
+    fn highlighting_a_model_previews_it_and_import_keeps_the_skater() {
+        let entry = |id: &str, imported| crate::custom_models::MenuEntry { id: id.into(), name: id.into(), thumbnail: String::new(), imported, worn: false };
+        let models = vec![entry("pro", false), entry("mine", true)];
+        let acts = vec![Act::ImportModel, Act::WearModel(None), Act::Open(Page_::Model(0)), Act::WearModel(Some("pro".into()))];
+        assert_eq!(preview_model(&acts, &models, 0), None, "Import Model: the skater stays as it is");
+        assert_eq!(preview_model(&acts, &models, 1), Some(None), "Default Skater: the player's own");
+        assert_eq!(preview_model(&acts, &models, 2), Some(Some("mine".into())), "the first import");
+        assert_eq!(preview_model(&acts, &models, 3), Some(Some("pro".into())));
+        assert_eq!(preview_model(&acts, &models, 9), None);
+    }
+    /// Data safety: after a rename re-sorts the list, the open model page's Delete still means that model.
+    #[test]
+    fn a_models_page_follows_its_model_when_the_list_moves() {
+        let entry = |id: &str| crate::custom_models::MenuEntry { id: id.into(), name: id.into(), thumbnail: String::new(), imported: true, worn: false };
+        let acts = vec![Act::WearModel(Some("alien".into())), Act::RenameModel("alien".into()), Act::DeleteModel("alien".into())];
+        let mut level = Level { node: Page_::Model(0), acts, entered: json!({}), row: 2, search: String::new(), game: 0 };
+        follow_model(&mut level, &[entry("aardvark"), entry("alien"), entry("zebra")]);
+        assert_eq!(level.node, Page_::Model(1), "an import landed before it");
+        follow_model(&mut level, &[entry("aardvark"), entry("zebra")]);
+        assert_eq!(level.node, Page_::Model(1), "gone: the page stays as it is");
+    }
+    #[test]
+    fn leaving_the_models_menu_puts_the_entry_model_back() {
+        let mut parts = Parts::default();
+        parts.library.defaults.insert("male".into(), json!({}));
+        let mut customiser = Customiser::for_test(&parts, Vec::new(), "male");
+        let mut pause = crate::graphics_menu::test_menu();
+        let mut models = crate::custom_models::CustomModels::default();
+        models.open = true;
+        models.active = Some("browsed".into());
+        let mut stack = vec![Level { node: Page_::Models, acts: Vec::new(), entered: json!({}), row: 0, search: String::new(), game: 0 }];
+        close_models(&mut stack, &mut customiser, &mut models, &mut pause, Some(Some("entry".into())));
+        assert!(stack.is_empty() && !customiser.open && !models.open);
+        assert_eq!(models.requested(), Some(Some("entry".into())), "the model worn when the menu opened goes back on");
+    }
+    /// Review 11-07 (m9): delete the model the menu opened with, browse another, then B: the player's own skater goes
+    /// back on (B wore the deleted one, which did nothing, so the browsed model stayed on and went online).
+    #[test]
+    fn b_after_deleting_the_entry_model_puts_no_model_back() {
+        assert_eq!(entered_after_delete(Some("gone".into()), "gone"), None);
+        assert_eq!(entered_after_delete(Some("kept".into()), "gone"), Some("kept".into()), "another model deleted");
+        assert_eq!(entered_after_delete(None, "gone"), None);
+    }
+    /// Menu audit (11-07): a Delete popup opens on YES, so A is held for half a second (C9's hold, as the online popups'):
+    /// a double-tapped A can't answer it during its intro. Custom Graphics' Delete the same.
+    #[test]
+    fn a_double_tapped_a_does_not_answer_a_delete_popup() {
+        for asking in [Ask::DeleteModel, Ask::Delete("front", 0)] {
+            assert!(popup_hold(asking) >= 30, "half a second at 60 authored frames a second");
+        }
+    }
+    /// Menu audit (11-07): a model too big to go online says so on its page, on the Wear row the page opens on.
+    #[test]
+    fn a_model_too_big_for_online_says_so_on_its_page() {
+        let entry = |id: &str| MenuEntry { id: id.into(), name: id.into(), thumbnail: String::new(), imported: true, worn: false };
+        let models = [entry("big"), entry("small")];
+        let says = |i| models_page(Page_::Model(i), &models, "", &["big".to_owned()]).page.rows[0].description.contains("Too big to use online");
+        assert!(says(0));
+        assert!(!says(1), "a model that goes online says nothing");
     }
 
     /// The tattoo grid's tiles are the retail logo_object tiles (10-11: they were the decals, squashed).

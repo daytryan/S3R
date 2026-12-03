@@ -1302,22 +1302,27 @@ fn observing_states(screen: &mut Screen, text: Option<&str>) -> Result<(), Strin
     }
 }
 
+/// The name "Observing" shows, if any: the camera follows another player's skater (`shown`, match_core::Watching), of
+/// the session's `members`.
+fn observed_name(m: &Match, shown: Option<u64>, members: &[Member]) -> Option<String> {
+    let watching = m.token != 0 && (m.observer || m.phase != Phase::Idle);
+    m.watch.filter(|&w| watching && (m.observer || w != m.slot))?;
+    // Audit 11-24: the skater shown, not the slot asked for (an observer's camera follows that player's `@watch`).
+    crate::player_list::shown_name(members, shown?)
+}
+
 /// "Observing: <name>" (retail onlineobserving, OnlineObservingSetObservingPlayerName 0x821933f8) while the camera
 /// follows another player's skater: a turn-based mode's waiting players, or a player who joined mid-match.
 fn observing(
     mut shown: Local<Option<(u8, String)>>,
     m: Res<Match>,
+    (watching, roster): (Res<crate::match_core::Watching>, Res<OnlineRoster>),
     menu: Res<Menu>,
     map: Res<CurrentMap>,
     screens: Option<ResMut<Screens>>,
 ) {
     let Some(mut screens) = screens else { return };
-    let watching = m.token != 0 && (m.observer || m.phase != Phase::Idle);
-    let name = (m.watch.filter(|&w| watching && (m.observer || w != m.slot)))
-        .and_then(|w| m.players.get(w))
-        .filter(|n| !n.is_empty())
-        .cloned();
-    let want = name.map(|n| (layer_of(hud_game(Some(&menu), &map)), n));
+    let want = observed_name(&m, watching.shown, &roster.members).map(|n| (layer_of(hud_game(Some(&menu), &map)), n));
     if *shown == want {
         return;
     }
@@ -1824,6 +1829,24 @@ pub(crate) mod tests {
             s.advance().unwrap();
         }
         assert!(s.draws().unwrap().is_empty(), "hidden: {:?}", shown_texts(&s));
+    }
+
+    /// Audit 11-24 (spectating 1): "Observing" names the skater the camera shows: an observer's follows the first
+    /// slot's `@watch` to the player up; a waiting player's is its mode's pick. Named as the Player List names them,
+    /// and none until the camera has cut to that player.
+    #[test]
+    fn observing_names_the_skater_the_camera_shows() {
+        let member = |actor: u64, name: &str| Member { actor, name: name.into(), steam: 0, host: false };
+        let members = [member(10, "Ann"), member(20, "Bo"), member(30, "Ann")];
+        let names = vec!["Ann".to_string(), "Bo".into(), "Ann".into()];
+        let observer = Match { token: 5, observer: true, watch: Some(0), players: names.clone(), ..default() };
+        assert_eq!(observed_name(&observer, Some(20), &members).as_deref(), Some("Bo"), "slot 0 waits; the camera is on the player up");
+        assert_eq!(observed_name(&observer, Some(30), &members).as_deref(), Some("Ann #2"));
+        assert_eq!(observed_name(&observer, None, &members), None, "the cut has not come yet");
+        let phase = Phase::Running { started: 0., ends: None };
+        let waiting = Match { token: 5, slot: 1, watch: Some(2), phase, players: names, ..default() };
+        assert_eq!(observed_name(&waiting, Some(30), &members).as_deref(), Some("Ann #2"), "a waiting player's turn view");
+        assert_eq!(observed_name(&Match { watch: None, ..waiting }, Some(30), &members), None, "its own camera");
     }
 
     fn shown_texts(s: &Screen) -> Vec<String> {

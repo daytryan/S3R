@@ -38,8 +38,8 @@ const LAST_SCORABLE: u16 = 268;
 /// the trick events (`begun`, `converted`, `ended`) of every frame, in order, and the rest from the last frame, the
 /// state the tick ended in (`active` too, which is a state, not an event). No frame gives the default. The port
 /// publishes one frame per completed tick. A trick id outside 0..=268 is left out, never wrapped, with a line in
-/// `logs`.
-pub(crate) fn tricks(frames: &[PhysicsFrame], tick: u32, logs: &mut Vec<String>) -> Tricks {
+/// `logs`. `landed_fall` is the last frame's that finished an air (the HUD's landing jolt).
+pub fn tricks(frames: &[PhysicsFrame], tick: u32, logs: &mut Vec<String>) -> Tricks {
     let mut scorable = |id: i32, list: &str| -> Option<u16> {
         let kept = u16::try_from(id).ok().filter(|id| *id <= LAST_SCORABLE);
         if kept.is_none() {
@@ -76,6 +76,8 @@ pub(crate) fn tricks(frames: &[PhysicsFrame], tick: u32, logs: &mut Vec<String>)
         flips: last.flips,
         just_landed: last.just_landed,
         sketchy: last.sketchy,
+        // The value the port's own trick display jolts on (trick_backend.rs 234-238: AirFinished).
+        landed_fall: frames.iter().rev().find(|frame| frame.air_finished).map(|frame| frame.landed_height + frame.landed_drop),
         ..tricks
     }
 }

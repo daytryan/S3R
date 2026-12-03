@@ -1709,8 +1709,6 @@ dependencies = [
 [[package]]
 name = "bevy_ui_render"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2c35402d8a052f512e3fec1f36b26e83eee713fcca57f965c244ee795e1fcb0"
 dependencies = [
  "bevy_app",
  "bevy_asset",
@@ -6735,6 +6733,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 name = "skate-audio-core"
 version = "0.1.0"
 dependencies = [
+ "memmap2",
  "skate-audio-formats",
 ]
 
@@ -6792,6 +6791,7 @@ dependencies = [
  "skate-net",
  "skate-vehicles",
  "skate-voice",
+ "skate2-core",
  "skate2-physics-host",
  "skate2-physics-protocol",
  "tiny-skia",

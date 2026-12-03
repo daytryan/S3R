@@ -10,7 +10,8 @@ const KEY_SELECT: u32 = NIN_SELECT | NINF_KEY;  // Enter or Space on the icon
 const OPEN: usize = 1;
 const QUIT: usize = 2;
 
-struct Tray { window: HWND, explorer_restarted: u32, shown: Cell<bool>, on: Box<dyn Fn(&'static str)> }
+/// `temporary`: the icon is there only for a notification (notify), not because the launcher is in the tray.
+struct Tray { window: HWND, explorer_restarted: u32, shown: Cell<bool>, temporary: Cell<bool>, on: Box<dyn Fn(&'static str)> }
 
 thread_local! { static TRAY: OnceCell<Tray> = const { OnceCell::new() }; }
 
@@ -27,20 +28,73 @@ pub fn init(on: impl Fn(&'static str) + 'static) {
                                      instance, std::ptr::null());
         if window.is_null() { return; }
         let explorer_restarted = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
-        TRAY.with(|t| { let _ = t.set(Tray { window, explorer_restarted, shown: Cell::new(false), on: Box::new(on) }); });
+        TRAY.with(|t| { let _ = t.set(Tray { window, explorer_restarted, shown: Cell::new(false), temporary: Cell::new(false), on: Box::new(on) }); });
     }
 }
 
 /// Puts the icon by the clock. False when Windows has no tray for it (Explorer not running): stay on the taskbar.
 pub fn show() -> bool {
-    TRAY.with(|t| t.get().is_some_and(|tray| tray.shown.get() || { tray.shown.set(add(tray.window)); tray.shown.get() }))
+    TRAY.with(|t| t.get().is_some_and(|tray| {
+        tray.temporary.set(false);  // the launcher is in the tray now: the icon stays until it comes back
+        tray.shown.get() || { tray.shown.set(add(tray.window)); tray.shown.get() }
+    }))
 }
 
 /// Takes the icon away: the launcher is back, or closing.
 pub fn hide() {
     TRAY.with(|t| if let Some(tray) = t.get() && tray.shown.replace(false) {
+        tray.temporary.set(false);
         unsafe { Shell_NotifyIconW(NIM_DELETE, &icon(tray.window)) };
     });
+}
+
+/// User 11-12: a Windows notification from the icon: a build or an update ended while the launcher was out of sight.
+/// A click on it opens the launcher. Not in the tray, the icon comes with the notification and stays until the launcher
+/// is in front again (dismiss): taking it away sooner would take the notification out of Windows' list with it.
+pub fn notify(title: &str, text: &str) {
+    TRAY.with(|t| if let Some(tray) = t.get() {
+        if !tray.shown.get() {
+            if !add(tray.window) { return; }
+            tray.shown.set(true);
+            tray.temporary.set(true);
+        }
+        let mut data = icon(tray.window);
+        info(&mut data, title, text);
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    });
+}
+
+/// Whether the launcher is the window the player has in front. Asked of Windows: tao's own is_focused goes false while
+/// the keyboard focus is inside the WebView2 child, so it can say "not focused" to a player looking at the launcher.
+pub fn in_front(window: &tao::window::Window) -> bool {
+    use tao::platform::windows::WindowExtWindows;
+    foreground(window.hwnd() as HWND, window.is_minimized())
+}
+fn foreground(window: HWND, minimized: bool) -> bool {
+    !minimized && !window.is_null() && unsafe { GetForegroundWindow() } == window
+}
+
+/// The launcher is the window in front again: an icon that came only for a notification goes.
+pub fn dismiss() {
+    if TRAY.with(|t| t.get().is_some_and(|tray| tray.temporary.get())) { hide(); }
+}
+
+/// The notification's title and text, each cut at a whole character to what Windows takes (63 and 255 UTF-16 units).
+fn info(data: &mut NOTIFYICONDATAW, title: &str, text: &str) {
+    fn fill(to: &mut [u16], from: &str) {
+        to.fill(0);
+        let mut at = 0;
+        for c in from.chars() {
+            let end = at + c.len_utf16();
+            if end >= to.len() { break; }  // the last unit stays 0
+            c.encode_utf16(&mut to[at..end]);
+            at = end;
+        }
+    }
+    data.uFlags |= NIF_INFO;
+    data.dwInfoFlags = NIIF_USER;  // S3R's own icon beside the text
+    fill(&mut data.szInfoTitle, title);
+    fill(&mut data.szInfo, text);
 }
 
 /// Out of the tray (or off the taskbar) and in front. Windows' own restore, as the taskbar button does it: tao's
@@ -101,7 +155,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
         let Some(tray) = t.get() else { return unsafe { DefWindowProcW(window, message, wparam, lparam) } };
         match message {
             CALLBACK => match (lparam & 0xffff) as u32 {
-                NIN_SELECT | KEY_SELECT => (tray.on)("open"),
+                NIN_SELECT | KEY_SELECT | NIN_BALLOONUSERCLICK => (tray.on)("open"),  // the icon, or its notification
                 WM_CONTEXTMENU => if let Some(action) = menu(window, wparam) { (tray.on)(action) },
                 _ => {}
             },
@@ -116,6 +170,30 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Final review 11-12: "in front" is Windows' foreground window, never a minimized one. (tao's own is_focused goes
+    /// false while the keyboard focus is inside the WebView2 child, so it would notify a player looking at the launcher.)
+    #[test]
+    fn only_windows_foreground_window_counts_as_in_front() {
+        let front = unsafe { GetForegroundWindow() };
+        assert!(!foreground(std::ptr::null_mut(), false), "no window");
+        assert!(!foreground(front, true), "a minimized window is never in front");
+        assert!(!foreground(unsafe { GetDesktopWindow() }, false), "some other window");
+        if !front.is_null() { assert!(foreground(front, false)); }
+    }
+
+    /// A build error can be a long line: Windows' two fields take 63 and 255 UTF-16 units, and never half a character.
+    #[test]
+    fn a_long_notification_is_cut_to_fit_windows_fields() {
+        let mut data = icon(std::ptr::null_mut());
+        info(&mut data, &"T".repeat(100), &"x".repeat(1000));
+        assert!(data.uFlags & NIF_INFO != 0);
+        assert_eq!(data.szInfoTitle.iter().position(|&c| c == 0), Some(63));
+        assert_eq!(data.szInfo.iter().position(|&c| c == 0), Some(255));
+        info(&mut data, "t", &"\u{1F6F9}".repeat(200));  // two units each
+        assert_eq!(data.szInfo.iter().position(|&c| c == 0), Some(254));
+        assert_eq!(data.szInfoTitle[..2], ['t' as u16, 0], "a shorter title leaves nothing of the longer one");
+    }
 
     /// Puts a real icon in this PC's tray for a moment, so it is left out of the normal run (`--ignored`): it shows
     /// once, a click on it says "open", and it goes again.

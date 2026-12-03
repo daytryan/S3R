@@ -46,6 +46,48 @@ const START: &str = "StartLocation";
 /// The pointers Objectives.MakeObjectivesFromGroup hands the Lua: Owned group i at 100 + i, Killed It at 200 + i.
 const OWNED_BASE: u32 = 100;
 const KILLED_BASE: u32 = 200;
+/// NIS.GetPhotoNISCount (0x828496C8 -> 0x8285F220) counts the photo scene's FREEZE_CMD 4 keys: 8 for photo_generic_mid
+/// (photoselect's kMaxNumPhotos). A career row's photo scene gives its own count ([`FilmGame::scene_ended`]); this one is the
+/// online rows', whose scene is not played.
+pub(crate) const PHOTO_FRAMES: usize = 8;
+
+/// P13b: an objective's highlight as the career export gives it (rows/<row>.json `highlight`, `auto_highlight`): its
+/// HighlightDefinition's pre / post roll (seconds), its scenes' highlights/tutorial.json entries (A; B for a Killed It) and
+/// AllowAutoHighlightTiming.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HighlightDef {
+    pub pre: f64,
+    pub post: f64,
+    pub a: String,
+    pub b: String,
+    pub auto: bool,
+}
+
+/// P13b: a highlight HighlightReel.AddHighlightUsingDefinition (0x82BCCEB0) added: the scene entry it plays and its replay
+/// window (recording seconds: ChallengeReplay.GetLastFrameNumberWritten's frames / 60).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Highlight {
+    pub scene: String,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// P13b: the graph's highlights: a career row's definitions by (objective group pointer, index), with which the career plays
+/// the photo scene (film_run); SequenceBeginTime (sequencebegin 939); this tick's RequiresHighlight completions (group, index,
+/// recording seconds: objectivecomplete 720); the highlights added (Killed It's or Owned's: the Lua's KilledItHighlightIDs /
+/// OwnedHighlightIDs); the reel's still to play (PlayHighlightReel's order, 0x82BCDDE8); the one playing (until its
+/// niscomplete, a photo's until NIS.KillNIS).
+#[derive(Default)]
+pub(crate) struct Highlights {
+    pub defs: Vec<((u32, usize), HighlightDef)>,
+    begin: f64,
+    offers: Vec<(u32, usize, f64)>,
+    added: Vec<(bool, Highlight)>,
+    reel: Vec<Highlight>,
+    pub playing: Option<Highlight>,
+    /// FILM-REEL: counts the highlights started, so film_run tells two plays of one window apart.
+    pub serial: usize,
+}
 
 // ---------------------------------------------------------------- data
 #[derive(Deserialize, Clone, Debug)]
@@ -106,6 +148,9 @@ pub(crate) struct Row {
     /// G7: the row's VisualIndicators with their look (tools/skate3_online.py chevrons; none in an older export).
     #[serde(default)]
     pub visual_indicators: Vec<crate::skate3_race::Chevron>,
+    /// The row's own PointRequirement, which [restarted] (1248) hands HUD2.DPOSetParams.
+    #[serde(rename = "PointRequirement")]
+    pub point_requirement: Option<i64>,
 }
 
 impl Row {
@@ -116,9 +161,13 @@ impl Row {
     /// Playable: online, Film or SpotPhoto, a start, flow type 0 (activate all, 0x82c6d168), every group whole and
     /// ported (skate3_objectives with [`Sense`]'s natives), every volume its snippets name placed, on a known map.
     pub fn playable(&self, id: &str, points: &ObjectiveDef) -> bool {
+        self.online && self.playable_solo(id, points)
+    }
+    /// [`Row::playable`] without the online gate: an offline row (film_univ_05, photo_univ_08) the career launches in
+    /// single player (Task 33, spec 13.1). The online lists (Playable, Owned) keep `playable`.
+    pub fn playable_solo(&self, id: &str, points: &ObjectiveDef) -> bool {
         let groups = self.groups.owned.iter().chain(&self.groups.killed);
-        self.online
-            && matches!(self.challenge_type, Some(FILM | SPOT_PHOTO))
+        matches!(self.challenge_type, Some(FILM | SPOT_PHOTO))
             && self.start.is_some()
             && self.flow.is_none_or(|f| f[0] == 0)
             && !self.groups.owned.is_empty()
@@ -201,6 +250,7 @@ pub(crate) enum St {
     EndOptions,
     Complete,
     DisplayPhoto,
+    Restarted,
 }
 
 /// Challenge.eChallengeFlow (0x8283e1d0): Win 2, Lose 3, Kill 4.
@@ -224,6 +274,17 @@ pub(crate) enum Cmd {
     Delete(u32),
     /// AddLastUniqueTrickToList.
     AddUnique(u32),
+}
+
+/// A ChallengeSpeech call (SI5): the row attribute it names, whether it is the override form
+/// (PlayNPCSpeechUsingOverrideAttribute 0x828438c8: an Unknown 0x27 speaker becomes the row's AudioCharacterOverride,
+/// 0x828437d0; PlayNPCSpeechUsingAttribute 0x82843860 keeps it), and its third argument (0x82843748: the speech request's
+/// last word, -1 when the Lua gives none). The career says it (film_run, speech.rs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Said {
+    pub attr: &'static str,
+    pub over: bool,
+    pub arg: i32,
 }
 
 pub(crate) struct Film {
@@ -266,10 +327,34 @@ pub(crate) struct Film {
     pub scene: Option<String>,
     /// G7: the row's VisualIndicators are up ([countdown] AddIndicator until [complete]'s teardown).
     pub indicators: bool,
+    /// SimulPlay.IsInSimulPlay ([pin_player] 14): the online Career tab and a SKATE_MODE launch play SimulPlay; a career
+    /// row plays single player (Task 33).
+    simul: bool,
+    /// NIS.GetPhotoNISCount of the photo scene (photo_skate2 [display_photo] nischallengenotify, 1407-1408): the
+    /// frames photoselect offers.
+    pub nis_photos: usize,
+    /// FrontEnd.OpenPhotoSelection(num) (photo_skate2 1413): the glue's photoselect (89) with `num` frames.
+    pub photos: Option<usize>,
+    /// Challenge.CompleteChallenge's ChallengeCompleteResult ([complete] 1327).
+    pub done: Option<i64>,
+    /// HUD2.SetupObjectiveHUDData's group ([prefilm_display] hudloaded 167-189): the objective HUD lists it.
+    pub hud_group: Option<u32>,
+    /// P13b: the highlights (HighlightReel).
+    pub hl: Highlights,
+    /// SI5: the ChallengeSpeech calls since the glue took them.
+    pub speech: Vec<Said>,
+    /// vars.ChallengeRestarted (false at prefilm_display 159, true at restarted 1245): the countdown's setup or restart line.
+    restarted: bool,
+    /// vars.ObjectiveFail and vars.CompletedOneObjective (false at setup 1341 / 1391; objectivefailed 925, objectivecomplete
+    /// 811): end_options' line (1173-1191).
+    objective_fail: bool,
+    completed_one: bool,
+    /// Objectives.GetCurrentNumCompletedObjectives by group pointer, for objectivecomplete's line (684-688).
+    completed: HashMap<u32, usize>,
 }
 
 impl Film {
-    pub fn new(row: Row, intro_len: f64, players: usize, me: usize, stored: i64) -> Self {
+    pub fn new(row: Row, intro_len: f64, players: usize, me: usize, stored: i64, simul: bool) -> Self {
         let photo = row.challenge_type == Some(SPOT_PHOTO);
         Film {
             row,
@@ -308,11 +393,45 @@ impl Film {
             intro_len,
             scene: None,
             indicators: false,
+            simul,
+            nis_photos: PHOTO_FRAMES,
+            photos: None,
+            done: None,
+            hud_group: None,
+            hl: Highlights::default(),
+            speech: Vec::new(),
+            restarted: false,
+            objective_fail: false,
+            completed_one: false,
+            completed: HashMap::new(),
         }
     }
 
     pub fn groups(&self) -> impl Iterator<Item = u32> + '_ {
         self.owned.iter().chain(&self.killed).copied()
+    }
+
+    /// [global] abandonchallenge (1279-1284): Abandoned, then [complete] (skate3_modes has no Msg for it).
+    pub fn abandon(&mut self, rt: &mut Rt<St>) {
+        self.say("AudioPlayerQuitChallenge", true, -1);
+        self.complete_result = ABANDONED;
+        rt.change(St::Complete);
+        skate3_modes::settle(self, rt);
+    }
+
+    /// MapChallengeCompleteResult (116-131): Owned for a win, Killed for a kill, Abandoned for a loss (the SimulPlay
+    /// tier at cleanup, 999-1006, is the same mapping).
+    fn completion(&self) -> i64 {
+        match self.result {
+            Flow::Win => OWNED,
+            Flow::Kill => KILLED,
+            Flow::Lose => ABANDONED,
+        }
+    }
+
+    /// end_options' challengeWon (1152-1153): won or killed.
+    pub fn won(&self) -> bool {
+        matches!(self.result, Flow::Win | Flow::Kill)
     }
 
     fn cmd(&mut self, rt: &mut Rt<St>, c: Cmd) {
@@ -325,7 +444,39 @@ impl Film {
             Cmd::Delete(g) => format!("delete {g}"),
             Cmd::AddUnique(g) => format!("addunique {g}"),
         });
+        // A made or reset group has none of its objectives completed.
+        if let Cmd::Make(g) | Cmd::Reset(g) = &c {
+            self.completed.remove(g);
+        }
         self.cmds.push(c);
+    }
+    /// ChallengeSpeech.PlayNPCSpeechUsing(Override)Attribute(self.<attr>, -1, arg).
+    fn say(&mut self, attr: &'static str, over: bool, arg: i32) {
+        self.speech.push(Said { attr, over, arg });
+    }
+    /// Objectives.GetTotalNumObjectives of a group pointer: its row group's objectives.
+    fn total(&self, group: u32) -> usize {
+        let (list, base) = match self.which(group) {
+            Some(true) => (&self.row.groups.killed, KILLED_BASE),
+            Some(false) => (&self.row.groups.owned, OWNED_BASE),
+            None => return 0,
+        };
+        let i = group.saturating_sub(base + 1) as usize;
+        list.get(i).and_then(Option::as_ref).map_or(0, |g| g.objectives.iter().flatten().count())
+    }
+    /// end_options' line for the result (1173-1191, the plain form): Won for a win or a kill; for a loss the objective
+    /// failure's (one objective done or none), else the wipeout's, the film timer's, one objective done, or none done.
+    fn end_line(&mut self) {
+        let attr = match self.result {
+            Flow::Win | Flow::Kill => "AudioPlayerWonChallenge",
+            Flow::Lose if self.objective_fail && self.completed_one => "AudioPlayerFailedAttemptOneObj",
+            Flow::Lose if self.objective_fail => "AudioPlayerFailedChallenge",
+            Flow::Lose if self.wipe_out => "AudioPlayerBailed",
+            Flow::Lose if self.film_expired => "AudioLoseTimerExpired",
+            Flow::Lose if self.completed_one => "AudioPlayerFailedAttemptOneObj",
+            Flow::Lose => "AudioPlayerFailedChallenge",
+        };
+        self.say(attr, false, -1);
     }
     /// The same call on every Owned group, then every Killed It group (the Lua's paired loops).
     fn each(&mut self, rt: &mut Rt<St>, c: impl Fn(u32) -> Cmd) {
@@ -387,11 +538,7 @@ impl Film {
 
     /// SimulPlay.SimulPlayPlayerComplete(time, tier) (0x82838d48): this skater's slot, and the others told.
     fn player_complete(&mut self, rt: &mut Rt<St>, time: f64) {
-        let tier = match self.result {
-            Flow::Win => OWNED,
-            Flow::Kill => KILLED,
-            Flow::Lose => ABANDONED,
-        };
+        let tier = self.completion();
         rt.note(format!("playercomplete {time:.2} {tier}"));
         self.sp.record(self.me, time, tier);
         self.sp.sent.push(Relay::Done { time, tier });
@@ -415,6 +562,7 @@ impl Film {
         let is = |t: Option<u32>| t == Some(id);
         if is(self.film_timer) && !self.locked_out {
             modified(rt, &self.row.time_up);
+            self.say("AudioLoseTimerExpired", true, -1);
             self.result = Flow::Lose;
             self.film_expired = true;
             rt.change(St::ChallengeCleanup);
@@ -432,11 +580,13 @@ impl Film {
                 rt.reposition_marked(self.me, place, 1.);
             }
         } else if is(self.warning_timer) {
-            // ChallengeSpeech only.
+            // 403-404: its only effect.
+            self.say("AudioTimeLimitLowSpeech", true, -1);
         } else if is(self.not_enough_timer) {
             self.each(rt, Cmd::FailAll);
             modified(rt, &self.row.scored_low);
             if !self.photo {
+                self.say("AudioPlayerNotEnoughPoint", true, -1);
                 self.result = Flow::Lose;
                 for g in self.groups().collect::<Vec<_>>() {
                     self.cmd(rt, Cmd::Reset(g));
@@ -469,6 +619,7 @@ impl Film {
             }
         } else if is(self.owned_pending) {
             self.owned_pending = None;
+            self.say("AudioPlayerSucceedChallenge", true, 2);
             rt.show(Component::OwnedItHUD, true);
             rt.change(St::ChallengeCleanup);
         } else if is(self.session_reset_timer) {
@@ -505,6 +656,7 @@ impl Film {
         }
         if self.selector(rt) {
             if killed {
+                self.say("AudioPlayerSucceedChallenge", true, 1);
                 rt.show(Component::KilledItHUD, true);
                 rt.change(St::ChallengeCleanup);
             } else {
@@ -513,15 +665,23 @@ impl Film {
         }
     }
 
-    /// [challenge_running] objectivecomplete (657-813). ponytail: the highlight reel keeps no replay here
-    /// (HighlightReel.* only builds the reel the graph plays), and no online row gives an objective BonusTime.
-    fn objective(&mut self, rt: &mut Rt<St>, group: u32, points: bool, accumulated: i64) {
+    /// [challenge_running] objectivecomplete (657-813). ponytail: no online row gives an objective BonusTime.
+    fn objective(&mut self, rt: &mut Rt<St>, group: u32, index: usize, points: bool, accumulated: i64) {
+        let end = self.hl.offers.iter().position(|o| (o.0, o.1) == (group, index)).map(|i| self.hl.offers.remove(i).2);
         if self.locked_out && self.owned_pending.is_none() {
             return;
         }
         if self.which(group).is_none() || points {
             return;
         }
+        // 684-688: a line for each objective but the group's last; 811: one objective done.
+        let done = self.completed.entry(group).or_insert(0);
+        *done += 1;
+        let done = *done;
+        if self.total(group) > done {
+            self.say("AudioPlayerCompleteAnObjective", true, -1);
+        }
+        self.completed_one = true;
         self.score = accumulated;
         if self.row.unique_trick_group.is_some() {
             // ponytail: HUD2.ABDHUDRefreshFilmTrickList (the ABD HUD's unique trick list) is not drawn.
@@ -531,6 +691,40 @@ impl Film {
             rt.dpo_params(accumulated, Some(self.dpo_req));
             self.dpo_timer = Some(rt.add_timer(1.));
         }
+        // 715-807: a RequiresHighlight objective's highlight (AddHighlightUsingDefinition 0x82BCCEB0). The graph never sets
+        // vars.KilledIt, so scene A plays (the 3rd argument false); a photo keeps only its last (RemoveAllHighlights 718).
+        // AllowAutoHighlightTiming rolls from SequenceBeginTime, 0.25 s each side for a photo (767), 0.5 s for a film (793);
+        // without it the definition's own roll about the completion (803; INFERRED: no 5th argument begins it at the frame).
+        if let (Some(end), Some(def)) = (end, self.hl.defs.iter().find(|d| d.0 == (group, index)).map(|d| &d.1)) {
+            let (pre, post, begin) = match (def.auto, self.photo) {
+                (true, true) => (0.25, 0.25, self.hl.begin),
+                (true, false) => (0.5, 0.5, self.hl.begin),
+                (false, _) => (def.pre, def.post, end),
+            };
+            if self.photo {
+                self.hl.added.clear();
+            }
+            self.hl.added.push((self.which(group) == Some(true), Highlight { scene: def.a.clone(), from: begin - pre, to: end + post }));
+        }
+    }
+
+    /// FILM-REEL: PlayHighlightReel's next highlight (0x82BCE0D8; 0x82BCDFC0 at each one's niscomplete): none left, or this
+    /// one skipped (NISSkipped), ends the whole reel with highlightreelcomplete.
+    fn next_highlight(&mut self, rt: &mut Rt<St>, skipped: bool) {
+        self.hl.playing = None;
+        if skipped || self.hl.reel.is_empty() {
+            self.hl.reel.clear();
+            rt.post(Msg::Reel);
+        } else {
+            let h = self.hl.reel.remove(0);
+            self.play_highlight(h);
+        }
+    }
+
+    /// A highlight's scene starts over the replay (film_run), a new serial each time.
+    fn play_highlight(&mut self, h: Highlight) {
+        self.hl.serial += 1;
+        self.hl.playing = Some(h);
     }
 
     /// The group a failure / shortfall message names, as the handlers pick it (851-911): the Owned group while the
@@ -555,6 +749,8 @@ impl Film {
             self.cmd(rt, Cmd::FailAll(valid));
         }
         self.result = Flow::Lose;
+        self.say("AudioReinforcePlayerOnObjectiveOnFail", true, -1);
+        self.objective_fail = true;
         let complete = self.selector(rt);
         if self.photo {
             self.failed_timer = Some(rt.add_timer(1.5));
@@ -584,6 +780,7 @@ impl Graph for Film {
             St::EndOptions => "end_options",
             St::Complete => "complete",
             St::DisplayPhoto => "display_photo",
+            St::Restarted => "restarted",
         }
     }
 
@@ -594,6 +791,12 @@ impl Graph for Film {
                 *x = false;
             }
             self.simul_update(rt);
+        }
+        // [global] restartchallenge (1269-1277): the crossbar's Restart Challenge, in any state.
+        if matches!(msg, Msg::Restart) {
+            self.locked_out = true;
+            rt.change(St::Restarted);
+            return Ok(());
         }
         let me = self.me;
         match (rt.state, msg) {
@@ -631,6 +834,7 @@ impl Graph for Film {
             }
             // [prefilm_display] stateenter (136-164): HUD2.CreateGroup, then hudloaded.
             (St::PrefilmDisplay, Msg::Enter) => {
+                self.restarted = false;
                 rt.post(Msg::HudLoaded);
                 (self.film_expired, self.out_of_bound, self.film_timer) = (false, false, None);
             }
@@ -644,12 +848,16 @@ impl Graph for Film {
                 if let Some(g) = shown {
                     rt.note(format!("objhud {g}"));
                 }
-                rt.note("simulbegin 0");
-                rt.note(format!("registerhud {}", self.use_dpo));
-                // RegisterHUD (0x82564c10): the DPO up as Players, ID_DPO_PLAYERSFINISHED. ponytail: with the
-                // challenge's own DPO in use the manager takes the second one; no online row has one (UseDPOHUD).
-                (rt.hud.dpo.visible, rt.hud.dpo.format, rt.hud.dpo.title) = (true, DPO_PLAYERS, "ID_DPO_PLAYERSFINISHED".into());
-                (rt.hud.dpo.a, rt.hud.dpo.b) = self.sp.dpo();
+                self.hud_group = shown.copied();
+                // 184-187: SimulPlay only.
+                if self.simul {
+                    rt.note("simulbegin 0");
+                    rt.note(format!("registerhud {}", self.use_dpo));
+                    // RegisterHUD (0x82564c10): the DPO up as Players, ID_DPO_PLAYERSFINISHED. ponytail: with the
+                    // challenge's own DPO in use the manager takes the second one; no online row has one (UseDPOHUD).
+                    (rt.hud.dpo.visible, rt.hud.dpo.format, rt.hud.dpo.title) = (true, DPO_PLAYERS, "ID_DPO_PLAYERSFINISHED".into());
+                    (rt.hud.dpo.a, rt.hud.dpo.b) = self.sp.dpo();
+                }
                 rt.change(St::NisOverview);
             }
             // [nis_overview] (192-209).
@@ -672,6 +880,7 @@ impl Graph for Film {
                 self.result = Flow::Lose;
                 self.score = 0;
                 (self.wipe_out, self.film_expired, self.all_complete) = (false, false, false);
+                (self.objective_fail, self.completed_one) = (false, false);
                 self.film_timer = None;
                 self.complete_result = ABANDONED;
                 if self.row.allow_markers {
@@ -708,6 +917,9 @@ impl Graph for Film {
                 rt.show(Component::ObjectiveHUD, true);
                 rt.close_loading();
                 self.countdown_delay = Some(rt.add_timer(self.row.countdown_delay));
+                // 360-365: "Play photographer setup audio", the restart's line after a restart.
+                let line = if self.restarted { "AudioPlayerRestartChallenge" } else { "AudioPhotographerSetupPlayerSpeech" };
+                self.say(line, true, -1);
                 self.each(rt, |g| Cmd::Evaluate(g, true));
             }
             // [countdown] timerexpired (307-337).
@@ -717,7 +929,8 @@ impl Graph for Film {
                     self.countdown_timer = Some(t);
                     rt.countdown(t);
                 } else if self.countdown_timer == Some(*id) {
-                    if self.row.total > 0. {
+                    // 313: the film timer only in SimulPlay (the WarningTimer below either way).
+                    if self.simul && self.row.total > 0. {
                         let t = rt.add_timer(self.row.total);
                         self.film_timer = Some(t);
                         rt.timer(t);
@@ -739,10 +952,15 @@ impl Graph for Film {
             // [challenge_running] wipeout (503-526).
             (St::ChallengeRunning, Msg::Wipeout(p)) if *p == me && !self.locked_out && !self.film_expired && self.row.allow_bail != Some(true) => {
                 self.each(rt, Cmd::FailAll);
+                self.hl.added.clear(); // 516: RemoveAllHighlights
                 self.wipe_out = true;
                 self.result = Flow::Lose;
                 rt.pause(true);
                 self.wipeout_timer = Some(rt.add_timer(1.5));
+                // 519-522: a film's alone.
+                if !self.photo {
+                    self.say("AudioWipeout", true, -1);
+                }
             }
             // [challenge_running] triggerentercollision / triggerexitcollision (552-583): volume 0 is the
             // ChallengeBoundary.
@@ -752,11 +970,14 @@ impl Graph for Film {
                 }
             }
             (St::ChallengeRunning, Msg::Trigger { player, volume: 0, inside: false }) if *player == me && !self.locked_out => {
+                self.say("AudioPlayerLeftChallenge", true, -1);
                 self.oob_timer = Some(rt.add_timer(self.row.out_time));
                 central(rt, &self.row.return_msg);
             }
             (St::ChallengeRunning, Msg::GroupAll { group }) => self.all_objectives(rt, *group),
-            (St::ChallengeRunning, Msg::GroupObjective { group, points, accumulated, .. }) => self.objective(rt, *group, *points, *accumulated),
+            (St::ChallengeRunning, Msg::GroupObjective { group, index, points, accumulated }) => {
+                self.objective(rt, *group, *index, *points, *accumulated);
+            }
             // [challenge_running] didnotgetenoughpoints (852-883).
             (St::ChallengeRunning, Msg::GroupLow { player, group }) if *player == me && !self.locked_out => {
                 if let Some(valid) = self.failing(*group, false) {
@@ -771,6 +992,7 @@ impl Graph for Film {
             (St::ChallengeRunning, Msg::UseMarker(p)) if *p == me && !self.locked_out => {
                 if self.row.marker_resets == Some(true) {
                     self.each(rt, Cmd::FailAll);
+                    self.hl.added.clear(); // 962: RemoveAllHighlights
                     self.session_reset_timer = Some(rt.add_timer(1.));
                 }
             }
@@ -780,11 +1002,17 @@ impl Graph for Film {
                     if self.result == Flow::Lose {
                         central(rt, &self.row.failed_msg);
                     }
-                    let time = match self.film_timer.filter(|_| self.row.total > 0.) {
-                        Some(t) => self.row.total - rt.countdown_time(t),
-                        None => 0.,
-                    };
-                    self.player_complete(rt, time);
+                    if self.simul {
+                        let time = match self.film_timer.filter(|_| self.row.total > 0.) {
+                            Some(t) => self.row.total - rt.countdown_time(t),
+                            None => 0.,
+                        };
+                        self.player_complete(rt, time);
+                    } else {
+                        // photo_skate2 1451-1453: single player places no marker, then display_photo.
+                        rt.disable_set_marker(true);
+                        rt.change(St::DisplayPhoto);
+                    }
                 } else {
                     let left = self.film_timer.filter(|_| self.row.total > 0.).map_or(0., |t| rt.countdown_time(t));
                     if let Some(t) = self.film_timer {
@@ -797,7 +1025,12 @@ impl Graph for Film {
                         central(rt, &self.row.failed_msg);
                     }
                     rt.disable_set_marker(true);
-                    self.player_complete(rt, self.row.total - left);
+                    if self.simul {
+                        self.player_complete(rt, self.row.total - left);
+                    } else {
+                        // 1010-1011: single player goes straight to killed_it.
+                        rt.change(St::KilledIt);
+                    }
                 }
             }
             // [challenge_cleanup] simulplaycomplete (1015-1026; photo_skate2 1457-1471).
@@ -823,8 +1056,12 @@ impl Graph for Film {
                 if self.result == Flow::Lose {
                     rt.pause(true);
                     self.central_delay = Some(rt.add_timer(1.5));
-                } else {
+                } else if self.simul {
                     self.replay_wait = Some(rt.add_timer(self.row.owned_time.max(self.row.killed_time)));
+                } else {
+                    // 1051-1058: single player waits its own treatment's time.
+                    let wait = if self.result == Flow::Kill { self.row.killed_time } else { self.row.owned_time };
+                    self.replay_wait = Some(rt.add_timer(wait));
                 }
             }
             (St::KilledIt, Msg::Timer(id)) if self.central_delay == Some(*id) => {
@@ -833,16 +1070,52 @@ impl Graph for Film {
             }
             (St::KilledIt, Msg::Timer(id)) if self.replay_wait == Some(*id) => {
                 self.hide_treatment(rt);
+                // 1080: Pause.PauseSimulation, until hudretry / hudcontinue (1206 / 1217).
+                rt.sim_pause(true);
                 rt.change(St::HighlightReel);
             }
             // [highlight_reel] (1097-1141).
-            (St::HighlightReel, Msg::Enter) => rt.reel(),
+            (St::HighlightReel, Msg::Enter) => {
+                // 1132-1134: not for a photo.
+                if !self.photo {
+                    self.say("AudioBeginReplay", true, -1);
+                }
+                // FILM-REEL: PlayHighlightReel (0x82BCD268 -> 0x82BCDDE8) plays the kept highlights one after another over
+                // the replay (film_run), an Owned completion's without the Killed It ones and a Killed one's without the
+                // Owned (1099-1129); with none it completes at once. shortcut: without the career's definitions (online, the
+                // oracle) it completes at once.
+                if self.hl.defs.is_empty() {
+                    rt.reel();
+                } else {
+                    rt.note("reel");
+                    let current = self.current;
+                    let keep = |killed: bool| match current {
+                        OWNED => !killed,
+                        KILLED => killed,
+                        _ => true,
+                    };
+                    self.hl.reel = self.hl.added.iter().filter(|a| keep(a.0)).map(|a| a.1.clone()).collect();
+                    self.next_highlight(rt, false);
+                }
+            }
+            // 0x82BCDFC0: a highlight's niscomplete plays the next; NISSkipped, or the last one's, ends the reel.
+            (St::HighlightReel, Msg::NisDone) => self.next_highlight(rt, false),
+            (St::HighlightReel, Msg::NisSkipped) => self.next_highlight(rt, true),
             (St::HighlightReel, Msg::Reel) => rt.change(St::EndOptions),
-            // photo_skate2 [display_photo] (1355-1429). ponytail: no photo scene or photo selection is shown; the
-            // reel's nischallengenotify and niscomplete come at once.
+            // photo_skate2 [display_photo] (1355-1429). Online no photo selection is shown; in single player the career
+            // plays the photo scene and shows photoselect (film_run).
             (St::DisplayPhoto, Msg::Enter) => {
                 rt.pin(me, true);
-                self.replay_wait = Some(rt.add_timer(self.row.owned_time.max(self.row.killed_time)));
+                // photo_skate2 1361.
+                self.say("AudioPlayerSucceedChallenge", true, -1);
+                // 1362-1372: SimulPlay waits the longer treatment, single player its own (a loss none).
+                let wait = match (self.simul, self.result) {
+                    (true, _) => Some(self.row.owned_time.max(self.row.killed_time)),
+                    (false, Flow::Win) => Some(self.row.owned_time),
+                    (false, Flow::Kill) => Some(self.row.killed_time),
+                    (false, Flow::Lose) => None,
+                };
+                self.replay_wait = wait.map(|t| rt.add_timer(t));
             }
             (St::DisplayPhoto, Msg::Timer(id)) if self.central_delay == Some(*id) => rt.change(St::EndOptions),
             (St::DisplayPhoto, Msg::Timer(id)) if self.replay_wait == Some(*id) => {
@@ -851,26 +1124,115 @@ impl Graph for Film {
                 if self.use_dpo {
                     rt.show(Component::DPOHUD, false);
                 }
-                rt.show(Component::DPOHUD, false);
-                rt.show(Component::TimerHUD, false);
+                // 1389-1392: SimulPlay's own HUD.
+                if self.simul {
+                    rt.show(Component::DPOHUD, false);
+                    rt.show(Component::TimerHUD, false);
+                }
+                // 1396: Pause.PauseSimulation, until niscomplete / hudretry / hudcontinue (1426 / 1135 / 1146).
+                rt.sim_pause(true);
                 rt.reel();
-                rt.post(Msg::Nis);
-                rt.post(Msg::NisDone);
+                // P13b: a career row's photo scene plays over its highlight (film_run, skate3_career::highlight_reel), held
+                // at its end with nischallengenotify (FilmGame::scene_ended). shortcut: without one (online, the oracle) the
+                // notify and niscomplete come at once; play it there when an online photo row needs its scene.
+                match self.hl.added.last().map(|a| a.1.clone()).filter(|_| !self.hl.defs.is_empty()) {
+                    Some(h) => self.play_highlight(h),
+                    None => {
+                        rt.post(Msg::Nis);
+                        rt.post(Msg::NisDone);
+                    }
+                }
+            }
+            // [display_photo] nischallengenotify (1406-1422): FrontEnd.OpenPhotoSelection with the scene's frames;
+            // single player goes on to end_options at once (1419-1421), where the pick answers.
+            (St::DisplayPhoto, Msg::Nis) => {
+                rt.note(format!("photoselect {}", self.nis_photos));
+                // photo_skate2 1416-1418.
+                if self.nis_photos > 1 {
+                    self.say("AudioPhotoPickAShot", true, -1);
+                }
+                if !self.simul {
+                    self.photos = Some(self.nis_photos);
+                    // Tests: the oracle's pick answers at once, as its OpenContinueRetryDialog does.
+                    if let Some(answers) = rt.auto.as_mut() {
+                        let answer = answers.pop_front().unwrap_or(Msg::HudContinue);
+                        rt.post(answer);
+                    }
+                    rt.change(St::EndOptions);
+                }
             }
             (St::DisplayPhoto, Msg::NisDone) => {
+                rt.sim_pause(false);
                 rt.pause(false);
+                self.hl.playing = None; // NIS.KillNIS
                 rt.change(St::EndOptions);
             }
-            // [end_options] stateenter (1144-1200), SimulPlay.
+            // [end_options] stateenter (1144-1200).
             (St::EndOptions, Msg::Enter) => {
+                // 1146-1149: single player locks the career's presentations (Progression.LockForPresentation), not for
+                // a photo.
+                if !self.simul {
+                    rt.note(format!("lock {}", !self.photo));
+                }
                 rt.pause(false);
                 rt.note(format!("resultsmenu {PLACE_NAME_STRING_TIME}"));
-                self.complete_result = match self.result {
-                    Flow::Win => OWNED,
-                    Flow::Kill => KILLED,
-                    Flow::Lose => ABANDONED,
-                };
+                // 1173-1191: the result's line, not for a photo.
+                if !self.photo {
+                    self.end_line();
+                }
+                if self.simul {
+                    // 1196-1199.
+                    self.complete_result = self.completion();
+                    rt.change(St::Complete);
+                } else if !self.photo {
+                    // 1192-1194: OpenContinueRetryDialog(won, killed), 33 when won, 36 when lost (film_run); a photo's
+                    // pick answers instead.
+                    rt.continue_retry();
+                }
+            }
+            // [end_options] hudretry (1203-1212): the end dialog's or photoselect's Retry.
+            (St::EndOptions, Msg::HudRetry) => {
+                (rt.dialog, self.photos, self.film_expired) = (false, None, false);
+                rt.sim_pause(false);
+                self.hl.playing = None; // NIS.KillNIS
+                rt.pin(me, true);
+                rt.change(St::Restarted);
+            }
+            // [end_options] hudcontinue (1214-1229): MapChallengeCompleteResult, then complete.
+            (St::EndOptions, Msg::HudContinue) => {
+                (rt.dialog, self.photos) = (false, None);
+                rt.sim_pause(false);
+                self.hl.playing = None; // NIS.KillNIS
+                self.complete_result = self.completion();
                 rt.change(St::Complete);
+            }
+            // [restarted] (1232-1267).
+            (St::Restarted, Msg::Enter) => {
+                self.restarted = true;
+                self.hl.added.clear(); // 1244: RemoveAllHighlights
+                for t in [self.film_timer, self.warning_timer].into_iter().flatten() {
+                    rt.remove_timer(t);
+                }
+                for g in self.groups().collect::<Vec<_>>() {
+                    self.cmd(rt, Cmd::Reset(g));
+                    self.cmd(rt, Cmd::Evaluate(g, false));
+                }
+                rt.pin(me, true);
+                rt.show(Component::ObjectiveHUD, false);
+                if self.use_dpo {
+                    rt.dpo_params(0, self.row.point_requirement);
+                    rt.show(Component::DPOHUD, false);
+                }
+                if self.row.unique_trick_group.is_some() {
+                    rt.show(Component::ABDHUD, false);
+                }
+                rt.pause(true);
+                rt.disable_use_marker(true);
+                // 1262-1264: Progression.UnlockFromPresentation, single player only.
+                if !self.simul {
+                    rt.note("unlock");
+                }
+                rt.change(St::Setup);
             }
             // [complete] stateenter (1286-1327).
             (St::Complete, Msg::Enter) => {
@@ -888,12 +1250,12 @@ impl Graph for Film {
                 rt.disable_set_marker(false);
                 rt.pause(false);
                 rt.note(format!("complete {}", self.complete_result));
+                self.done = Some(self.complete_result);
                 rt.leave();
             }
-            // No [restarted] (1232-1266, its DisableUseSessionMarker included): SimulPlay never reaches it. Its way in is
-            // [end_options] hudretry (OpenContinueRetryDialog, opened only with SimulPlay false, 1193) or [global]
-            // restartchallenge (the crossbar's Restart Challenge, item 6, in none of the online lists 0x8261FF58 picks:
-            // 0x82205DEC, 0x82205E10.., 0x82205F0C).
+            // [restarted] is single player's: its ways in, end_options' hudretry (OpenContinueRetryDialog, opened only
+            // with SimulPlay false, 1193) and [global] restartchallenge (the crossbar's Restart Challenge, item 6, in
+            // none of the online lists 0x8261FF58 picks: 0x82205DEC, 0x82205E10.., 0x82205F0C), never come online.
             _ => {}
         }
         Ok(())
@@ -964,6 +1326,8 @@ pub(crate) struct Frame {
     markers: (u64, u64),
     /// The board's speed (physical skateboard +0x80).
     speed: f32,
+    /// P13b: the recording's time this tick (Replay::now): what ChallengeReplay.GetLastFrameNumberWritten reads.
+    replay: f64,
 }
 
 /// What Own the Lot's relay reads of a tick (skate3_otl).
@@ -1131,11 +1495,61 @@ struct Play {
     playing: Option<String>,
     /// G7: the row's VisualIndicators as skate3_indicators::show items (none without the install's looks).
     markers: Vec<(String, skate3_modes::Matrix)>,
+    /// P13a: a career row's own presentation (Solo's).
+    career: Option<SoloCareer>,
 }
 
 /// G7: Film's and Photo's looks (tools/skate3_online.py look_file).
 const FILM_INDICATORS: &str = "private/skate3-online/film/indicators.json";
 const PHOTO_INDICATORS: &str = "private/skate3-online/photo/indicators.json";
+
+/// A career row played in single player (Task 33): skate3_career::film_run sets it before its solo Match starts.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Solo {
+    pub row: String,
+    /// Progression.GetChallengeCompletionType ([make_objectives] 38): the row's career completion.
+    pub stored: i64,
+    /// P13a: what the play shows from the career export (None outside the career's data).
+    pub career: Option<SoloCareer>,
+}
+
+/// P13a: a career row's own presentation: its scenes (the career export's `scenes/`, whose intro NIS carries its speech
+/// and subtitles, not the online modes' camera-only file) and its objectives' HUD texts and list rule.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SoloCareer {
+    pub scenes: std::path::PathBuf,
+    pub objectives: skate3_modes::ObjectiveTexts,
+    /// P13b: the row's objectives' highlights by (group pointer, index) (rows/<row>.json).
+    pub highlights: Vec<((u32, usize), HighlightDef)>,
+}
+
+/// The career's answers for the solo play's graph: the dialogs' and photoselect's hudcontinue / hudretry, the Start
+/// menu's Restart (restartchallenge) and Abandon (abandonchallenge).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SoloInput {
+    Continue,
+    Retry,
+    Restart,
+    Abandon,
+}
+
+/// What the solo play shows the career: end_options' OpenContinueRetryDialog (won), OpenPhotoSelection (its frames),
+/// and CompleteChallenge's result with the challenge's score.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SoloReport {
+    pub dialog: Option<bool>,
+    pub photos: Option<usize>,
+    pub done: Option<i64>,
+    pub score: i64,
+    /// B3c: each objective of the play's groups as (key, status), for the career's VisualIndicators.
+    pub objectives: Vec<(String, u8)>,
+    /// P13b / FILM-REEL: the highlight playing with its serial (a photo's until NIS.KillNIS, a film reel's one after
+    /// another), and Pause.PauseSimulation's hold.
+    pub reel: Option<(usize, Highlight)>,
+    pub sim_paused: bool,
+    /// SI5: the play's ChallengeSpeech calls, kept until the career takes them.
+    pub speech: Vec<Said>,
+}
 
 #[derive(Resource, Default)]
 pub(crate) struct FilmGame {
@@ -1146,6 +1560,13 @@ pub(crate) struct FilmGame {
     boundary: Option<Volume>,
     live: bool,
     warned: String,
+    /// Task 33: the career's row, its answers, and the solo play's report (skate3_career::film_run).
+    pub(crate) solo: Option<Solo>,
+    pub(crate) inputs: Vec<SoloInput>,
+    pub(crate) report: Option<SoloReport>,
+    /// P13b / FILM-REEL: the highlight's scene reached its end (film_run): its PhotoShot count (a photo's
+    /// nischallengenotify) and NISSkipped (a film's niscomplete, 0x82BCDFC0).
+    pub(crate) scene_ended: Option<(usize, bool)>,
 }
 
 fn load(app: &App, mode: Mode, dir: &str, label: &'static str) -> Option<Set> {
@@ -1176,13 +1597,20 @@ impl Plugin for Skate3FilmPlugin {
 }
 
 /// Every physics tick while the challenge runs: this skater's [`Frame`].
-fn probe(mut game: ResMut<FilmGame>, skater: Res<SkaterRuntime>, marker: Option<Res<crate::session_marker::SessionMarker>>) {
+fn probe(
+    mut game: ResMut<FilmGame>,
+    skater: Res<SkaterRuntime>,
+    marker: Option<Res<crate::session_marker::SessionMarker>>,
+    replay: Option<Res<crate::replay::Replay>>,
+) {
     let FilmGame { probe, volumes, boundary, live, .. } = &mut *game;
     if !*live {
         probe.frames.clear();
         return;
     }
-    probe.frames.push(frame_of(&skater, marker.as_deref(), volumes, boundary.as_ref()));
+    let mut f = frame_of(&skater, marker.as_deref(), volumes, boundary.as_ref());
+    f.replay = replay.map_or(0., |r| r.now());
+    probe.frames.push(f);
 }
 
 /// This tick's [`Frame`]: the skater against a row's volumes (instance ids) and boundary.
@@ -1219,6 +1647,7 @@ pub(crate) fn frame_of(
             let v = skater.player_input.physical.skateboard.vector_80.map(f32::from_bits);
             Vec3::new(v[0], v[1], v[2]).length()
         },
+        replay: 0.,
     }
 }
 
@@ -1334,9 +1763,21 @@ pub(crate) fn feed(groups: &mut [(u32, Group)], sense: &mut Sense, f: Frame) -> 
 /// the boundary, usemarker).
 fn frame(play: &mut Play, points: &ObjectiveDef, f: Frame, now: f64) {
     let me = play.me;
-    for (group, accumulated, o) in feed(&mut play.groups, &mut play.sense, f) {
+    let replay = f.replay;
+    let outs = feed(&mut play.groups, &mut play.sense, f);
+    // P13b: the recording frames a highlight reads: SequenceBeginTime (sequencebegin 939) and each RequiresHighlight
+    // completion's GetLastFrameNumberWritten (objectivecomplete 720), for this tick's objectivecomplete.
+    if play.sense.now.open && !play.sense.was.open {
+        play.g.hl.begin = replay;
+    }
+    for (group, accumulated, o) in outs {
         play.rt.post(match o {
-            Out::Complete { index, points, .. } => Msg::GroupObjective { group, index, points, accumulated },
+            Out::Complete { index, points, requires_highlight } => {
+                if requires_highlight && !points {
+                    play.g.hl.offers.push((group, index, replay));
+                }
+                Msg::GroupObjective { group, index, points, accumulated }
+            }
             Out::Failed { index, failed } => Msg::GroupFailed { group, index, failed },
             Out::AllComplete => Msg::GroupAll { group },
             Out::NotEnoughPoints => Msg::GroupLow { player: me, group },
@@ -1344,6 +1785,7 @@ fn frame(play: &mut Play, points: &ObjectiveDef, f: Frame, now: f64) {
         });
     }
     pump(play, points, now);
+    play.g.hl.offers.clear();
     let (s, w) = (&play.sense.now, &play.sense.was);
     let mut msgs = Vec::new();
     if s.wiping && !w.wiping {
@@ -1374,8 +1816,21 @@ fn step(world: &mut World, game: &mut FilmGame) {
     let map = world.get_resource::<CurrentMap>().and_then(|m| Some(m.path.as_deref()?.file_stem()?.to_string_lossy().into_owned()));
     let on_map = row.is_some() && map.is_some() && map.as_deref() == skate3_modes::map_of(&id);
     if !on_map {
-        if game.play.is_some() {
+        let had = game.play.is_some();
+        if had {
             end(world, game);
+        }
+        // Task 33: a career row whose play left its map, or that is abandoned before its map is in, ends Abandoned, so
+        // the career never waits on it; so does one its mode's data does not have (minor, final review 11-07).
+        let mine = game.solo.as_ref().is_some_and(|s| s.row == id);
+        if mine && set.is_some() && row.is_none() && game.report.is_none() {
+            warn!("Skate 3 Film / Photo: {id} is not in its data; the career row ends Abandoned");
+            game.inputs.clear();
+            game.report = Some(SoloReport { done: Some(ABANDONED), ..SoloReport::default() });
+        }
+        if row.is_some() && mine && (had || game.inputs.contains(&SoloInput::Abandon)) {
+            game.inputs.clear();
+            game.report = Some(SoloReport { done: Some(ABANDONED), ..SoloReport::default() });
         }
         if row.is_some() && game.warned != id {
             warn!("Skate 3 Film / Photo: {id} is on {:?}, not this map ({map:?})", skate3_modes::map_of(&id));
@@ -1389,9 +1844,10 @@ fn step(world: &mut World, game: &mut FilmGame) {
             world.resource_mut::<Match>().hold = true;
             return;
         }
-        game.play = Some(begin(world, &game.sets[set], &id, row, now));
+        let solo = game.solo.as_ref().filter(|s| s.row == id);
+        game.play = Some(begin(world, &game.sets[set], &id, row, now, solo));
     }
-    let FilmGame { sets, play, probe, volumes, boundary, live, .. } = game;
+    let FilmGame { sets, play, probe, volumes, boundary, live, inputs, report, scene_ended, .. } = game;
     let set = &sets[set];
     let (data, points) = (&set.data, &set.points);
     let play = play.as_mut().expect("begun");
@@ -1407,6 +1863,33 @@ fn step(world: &mut World, game: &mut FilmGame) {
         }
     }
     pump(play, points, now);
+
+    // Task 33: the career's answers for a single-player play (its dialogs, photoselect, the Start menu).
+    if !play.g.simul {
+        // P13b / FILM-REEL: the highlight's scene reached its end (film_run): a photo's nischallengenotify
+        // (NIS.GetPhotoNISCount being its PhotoShot keys), a film's niscomplete for the reel's next highlight (0x82BCDFC0).
+        if let Some((n, skipped)) = scene_ended.take() {
+            let msg = match (play.g.photo, skipped) {
+                (true, _) => {
+                    play.g.nis_photos = n;
+                    Msg::Nis
+                }
+                (false, false) => Msg::NisDone,
+                (false, true) => Msg::NisSkipped,
+            };
+            skate3_modes::dispatch(&mut play.g, &mut play.rt, msg);
+            pump(play, points, now);
+        }
+        for input in std::mem::take(inputs) {
+            match input {
+                SoloInput::Continue => skate3_modes::dispatch(&mut play.g, &mut play.rt, Msg::HudContinue),
+                SoloInput::Retry => skate3_modes::dispatch(&mut play.g, &mut play.rt, Msg::HudRetry),
+                SoloInput::Restart => skate3_modes::dispatch(&mut play.g, &mut play.rt, Msg::Restart),
+                SoloInput::Abandon => play.g.abandon(&mut play.rt),
+            }
+            pump(play, points, now);
+        }
+    }
 
     // This console's skater through the objective groups.
     *live = !play.groups.is_empty() && !play.rt.left;
@@ -1445,11 +1928,21 @@ fn step(world: &mut World, game: &mut FilmGame) {
         }
     }
 
-    // The intro NIS.
+    // The intro NIS. NIS-SKIP-STORY: one A skipped (nis_skip) ends its presentation now, as its end would.
+    if play.playing.is_some() && world.resource::<Cutscene>().skipped() {
+        play.rt.cut_presentation();
+    }
     let want = play.rt.presenting.filter(|&end| now < end).and(play.g.scene.clone()).filter(|_| play.rt.state == St::NisOverview);
     if want != play.playing {
         if want.is_some() {
-            world.resource_mut::<Cutscene>().start(&data.root, want.as_deref().expect("some"));
+            // P13a: a career row's intro from the career's scenes (Reda's line and its subtitle with it).
+            let root = play.career.as_ref().map_or(data.root.as_path(), |c| c.scenes.as_path());
+            let mut cutscene = world.resource_mut::<Cutscene>();
+            cutscene.start(root, want.as_deref().expect("some"));
+            // NIS-SKIP-STORY: a presentation's NIS plays skippable (0x8257ACA0 -> NISPlayer vt+0x10, r7 = 1); online never (0x82820068).
+            if !play.online {
+                cutscene.allow_skip();
+            }
         } else {
             world.resource_mut::<Cutscene>().stop();
         }
@@ -1477,6 +1970,17 @@ fn step(world: &mut World, game: &mut FilmGame) {
         m.finished = play.rt.left;
         (m.pause_disabled, m.trick_display_hidden) = (play.rt.pause_disabled, play.rt.hud.trick_hidden);
         (m.marker_set_disabled, m.marker_use_disabled) = (play.rt.marker_set_disabled, play.rt.marker_use_disabled);
+    }
+    // Task 33: what a single-player play shows the career (skate3_career::film_run); SI5: its speech, kept until taken.
+    if play.g.simul {
+        // Online plays speak through no career voice.
+        play.g.speech.clear();
+    } else {
+        let objectives = (play.groups.iter()).flat_map(|(_, g)| (0..g.len()).map(|i| (g.key(i).to_owned(), g.status(i)))).collect();
+        let mut speech = report.take().map(|r| r.speech).unwrap_or_default();
+        speech.append(&mut play.g.speech);
+        *report = Some(SoloReport { dialog: play.rt.dialog.then(|| play.g.won()), photos: play.g.photos, done: play.g.done, score: play.g.score, objectives,
+                                    reel: play.g.hl.playing.clone().map(|h| (play.g.hl.serial, h)), sim_paused: play.rt.sim_paused, speech });
     }
     let view = View { names: &play.names, me: play.me, online: play.online, title: data.text(&play.row.title), label: set.label };
     // The results (end_options, 1162-1171): Rank, Skater, Completion, Time over PlaceNameStringTime. ponytail: the
@@ -1507,7 +2011,13 @@ fn step(world: &mut World, game: &mut FilmGame) {
             })
             .collect(),
     });
-    let hud = play.rt.hud.clone();
+    let mut hud = play.rt.hud.clone();
+    // P13a: a career row's ObjectiveHUD: SetupObjectiveHUDData's group through the row's list rule, the career's texts.
+    if let Some(c) = play.career.as_ref() {
+        let group = play.g.hud_group.and_then(|p| play.groups.iter().find(|g| g.0 == p)).map(|g| &g.1);
+        hud.objective_list = Some(group.map_or_else(Vec::new, |g| c.objectives.lines(g)));
+        hud.skatepark_tutorial = c.objectives.skatepark_tutorial;
+    }
     play.hud.drive(world, data, &hud, &view, results.as_ref(), now);
 }
 
@@ -1518,18 +2028,27 @@ fn results_order(sp: &Quantified) -> Vec<usize> {
     order
 }
 
-fn begin(world: &mut World, set: &Set, id: &str, row: Row, now: f64) -> Play {
+fn begin(world: &mut World, set: &Set, id: &str, row: Row, now: f64, solo: Option<&Solo>) -> Play {
     let m = world.resource::<Match>();
     let online = m.token != 0;
     let (mut names, me) = if online { (m.players.clone(), m.slot) } else { (vec!["Player 1".to_owned()], 0) };
     if names.is_empty() {
         names.push("Player 1".into());
     }
-    let intro = row.intro.as_ref().and_then(|s| set.data.intros.get(s)).map_or(0., |&l| f64::from(l));
-    info!("Skate 3 {}: {id} ({}), {} skaters, this one {me}", set.label, if online { "SimulPlay" } else { "solo" }, names.len());
-    // ponytail: GetSimulPlayCompletionType (0x82564428) is the lowest career completion of the skaters there; Skate 3's
-    // career save is not kept here, so every row reads Abandoned (the Owned groups first, as a first play).
-    let mut g = Film::new(row.clone(), intro, names.len(), me, ABANDONED);
+    // P13a: a career row's intro is the career's own scene, its length on its own clock (as the cutscene player runs it).
+    let career = solo.and_then(|s| s.career.clone());
+    let intro = match (&career, row.intro.as_ref()) {
+        (Some(c), Some(scene)) => crate::challenge::cutscene::real_length(&c.scenes, scene).map_or(0., f64::from),
+        _ => row.intro.as_ref().and_then(|s| set.data.intros.get(s)).map_or(0., |&l| f64::from(l)),
+    };
+    let how = if online { "SimulPlay" } else if solo.is_some() { "single player, career" } else { "solo" };
+    info!("Skate 3 {}: {id} ({how}), {} skaters, this one {me}", set.label, names.len());
+    // A career row (Task 33) plays single player with its career completion (Progression.GetChallengeCompletionType,
+    // make_objectives 38); anything else SimulPlay, a SKATE_MODE launch too. ponytail: GetSimulPlayCompletionType
+    // (0x82564428) is the lowest career completion of the skaters there; online every row reads Abandoned (the Owned
+    // groups first, as a first play).
+    let mut g = Film::new(row.clone(), intro, names.len(), me, solo.map_or(ABANDONED, |s| s.stored), solo.is_none());
+    g.hl.defs = career.as_ref().map_or_else(Vec::new, |c| c.highlights.clone());
     let mut rt = Rt::new(St::Initial, names.len(), now);
     rt.gone = (0..names.len()).map(|p| online && m.players.get(p).is_none_or(String::is_empty)).collect();
     g.sp.present = rt.gone.iter().map(|g| !g).collect();
@@ -1541,7 +2060,7 @@ fn begin(world: &mut World, set: &Set, id: &str, row: Row, now: f64) -> Play {
     } else {
         Vec::new()
     };
-    Play { id: id.to_owned(), mode: set.mode, row, g, rt, groups: Vec::new(), sense, names, me, online, hud: HudDriver::default(), placed: 0, playing: None, markers }
+    Play { id: id.to_owned(), mode: set.mode, row, g, rt, groups: Vec::new(), sense, names, me, online, hud: HudDriver::default(), placed: 0, playing: None, markers, career }
 }
 
 fn end(world: &mut World, game: &mut FilmGame) {
@@ -1587,6 +2106,10 @@ mod tests {
         prefilm: f64,
         /// TrackUniqueTrickGroup set.
         track: bool,
+        /// SimulPlay (the online Career tab); false: a career row in single player.
+        simul: bool,
+        /// Single player: the first end dialog (or photo pick) answers hudretry.
+        retry: bool,
     }
 
     fn lua_opt<T: std::fmt::Display>(v: Option<T>) -> String {
@@ -1632,6 +2155,8 @@ Challenge.eChallengeTypes = {Film = 7, SpotPhoto = 38, AnywherePhoto = 39, SpotF
 Challenge.GetChallengeType = function() return CTYPE end
 Challenge.eChallengeFlow = {Exit = 0, Restart = 1, Win = 2, Lose = 3, Kill = 4}
 Challenge.CompleteChallenge = function(_, r) log_line("complete " .. r); log_line("leave") end
+Pause.PauseSimulation = function() log_line("sim true") end
+Pause.UnpauseSimulation = function() log_line("sim false") end
 SessionMarker = setmetatable({DisableUseSessionMarker = function() log_line("use marker disabled true") end,
   EnableUseSessionMarker = function() log_line("use marker disabled false") end,
   DisableSetSessionMarker = function() log_line("set marker disabled true") end,
@@ -1657,6 +2182,15 @@ ChallengeAsset.IsChallengeAssetLoadComplete = function() return true end
 NIS.GetPhotoNISCount = function() return 3 end
 FrontEnd.eResultsLBType.PlaceNameStringTime = 15
 FrontEnd.Results_SetResultsMenuType = function(t) log_line("resultsmenu " .. t) end
+-- Single player (a career row): Progression's completion and presentation lock, and the photo selection (its pick
+-- answers as the end dialog does: DIALOG_ANSWERS, else hudcontinue).
+Progression = setmetatable({GetChallengeCompletionType = function() return STORED end,
+  LockForPresentation = function(b) log_line("lock " .. tostring(b)) end,
+  UnlockFromPresentation = function() log_line("unlock") end}, getmetatable(Challenge))
+FrontEnd.OpenPhotoSelection = function(n)
+  log_line("photoselect " .. n)
+  if not SIMUL then POST(table.remove(DIALOG_ANSWERS or {}, 1) or "hudcontinue") end
+end
 -- photo_skate2's display_photo: the reel, then the photo scene's notify and its end.
 if CTYPE == 38 then
   HighlightReel.PlayHighlightReel = function() log_line("reel"); POST("highlightreelcomplete"); POST("nischallengenotify"); POST("niscomplete") end
@@ -1677,7 +2211,7 @@ local function record(p, tier)
   CHECK()
 end
 SimulPlay = setmetatable({eSimulPlayType = {QuantifiedCompletion = 0},
-  IsInSimulPlay = function() return true end,
+  IsInSimulPlay = function() return SIMUL end,
   GetSimulPlayCompletionType = function() return STORED end,
   BeginSimulPlay = function(t) log_line("simulbegin " .. t) end,
   RegisterHUD = function(_, d) log_line("registerhud " .. tostring(d)) end,
@@ -1699,6 +2233,8 @@ function DELIVER(kind, v, w)
   if kind == "enter" then SEND("triggerentercollision", {PlayerID = ME, VolumeID = "boundary"}); return true end
   if kind == "done" then if not GONE[g] then record(g, v) end; return true end
   if kind == "leave" then if not GONE[v] then GONE[v] = true; log_line("left " .. v); CHECK() end; return true end
+  if kind == "restart" then SEND("restartchallenge"); return true end
+  if kind == "abandon" then SEND("abandonchallenge"); return true end
   return false
 end
 "#;
@@ -1763,7 +2299,7 @@ end
     fn oracle(src: &str, n: usize, me: usize, c: &Case, plans: &[Vec<(f64, Ev)>]) -> (Vec<String>, Vec<String>, Vec<String>) {
         let setup = format!(
             "N, ME, FIRST, CTYPE, STORED = {n}, {me}, 0, {}, {}\nOWNED_N, KILLED_N, KREQ, TOTAL, PREFILM = {}, {}, {}, {:?}, {:?}\n\
-             ROW = {{low = {}, bail = {}, failok = {}, marker = {}}}\nTRACK = {}\n{SETUP}",
+             ROW = {{low = {}, bail = {}, failok = {}, marker = {}}}\nTRACK = {}\nSIMUL = {}\nDIALOG_ANSWERS = {{{}}}\n{SETUP}",
             c.ctype,
             c.stored,
             c.owned,
@@ -1775,11 +2311,17 @@ end
             lua_opt(c.bail),
             lua_opt(c.fail_ok),
             lua_opt(c.marker),
-            c.track
+            c.track,
+            c.simul,
+            if c.retry { "\"hudretry\"" } else { "" }
         );
         let (lua, errors) = lua_log(src, &setup, "initial", "challenge_running", plans);
-        let mut g = Film::new(row(c), 0., n, me, c.stored);
+        let mut g = Film::new(row(c), 0., n, me, c.stored, c.simul);
+        g.nis_photos = 3;
         let mut rt = Rt::new(St::Initial, n, 0.);
+        if !c.simul {
+            rt.auto = Some(if c.retry { [Msg::HudRetry].into() } else { Default::default() });
+        }
         let other = |g: &mut Film, rt: &mut Rt<St>, kind: &str, v: i64, w: f64| {
             let group = w as u32;
             Some(match kind {
@@ -1790,6 +2332,11 @@ end
                 "marker" => Msg::UseMarker(me),
                 "exit" => Msg::Trigger { player: me, volume: 0, inside: false },
                 "enter" => Msg::Trigger { player: me, volume: 0, inside: true },
+                "restart" => Msg::Restart,
+                "abandon" => {
+                    g.abandon(rt);
+                    return None;
+                }
                 "done" => {
                     g.remote_done(rt, w as usize, 12.5, v);
                     return None;
@@ -1816,36 +2363,64 @@ end
             total: [20., 45.][pick(8, 2)],
             prefilm: [0., 2.][pick(9, 2)],
             track: pick(10, 2) == 1,
+            simul: true,
+            retry: false,
         }
+    }
+
+    /// Single player's runs: two of [`plan`]'s for one skater (the second after a Retry or a Restart); a first run with no
+    /// completion in it ends, seed by seed, with the crossbar's Restart or Abandon (global handlers, so only there).
+    fn solo_plans(seed: u64, c: &Case) -> Vec<Vec<(f64, Ev)>> {
+        let mut runs: Vec<Vec<(f64, Ev)>> = [seed * 131 + 1, seed * 173 + 5].iter().map(|&s| plan(s, 1, 0, c).remove(0)).collect();
+        let first = &mut runs[0];
+        if seed % 4 != 0 && !first.iter().any(|(_, e)| matches!(e, Ev::Other("all", ..))) {
+            let t = first.last().map_or(1., |e| e.0) + 1.;
+            first.push((t, Ev::Other(if seed % 2 == 0 { "restart" } else { "abandon" }, 0, 0.)));
+        }
+        runs
     }
 
     fn run_oracle(src: &str, photo: bool) {
         let (mut games, mut lines, mut errors) = (0, 0, 0);
         let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+        let keys = [
+            "OwnedItHUD true", "KilledItHUD true", "modified ID_TIMEUP", "modified ID_OOB", "modified ID_LOW", "central ID_FAILED", "failall",
+            "reset 1", "dpo ", "move 0", "move 1", "playercomplete", "left", "complete 0", "complete 1", "complete 2", "reel", "enter killed_it",
+            "enter display_photo", "enter end_options", "leave",
+            "addunique", "show ABDHUD true",
+            // Task 33, single player.
+            "lock true", "lock false", "unlock", "dialog", "photoselect", "enter restarted",
+        ];
+        let mut session = |label: String, n: usize, me: usize, c: &Case, plans: &[Vec<(f64, Ev)>]| {
+            let (lua, model, errs) = oracle(src, n, me, c, plans);
+            compare(&label, &lua, &model, &errs);
+            games += 1;
+            lines += lua.len();
+            errors += errs.len();
+            for key in keys {
+                *seen.entry(key).or_default() += lua.iter().filter(|l| l.contains(key)).count();
+            }
+        };
         for seed in 1..=60u64 {
             for n in 1..=4usize {
                 let s = seed as usize;
                 let me = s % n;
                 let c = case(s, n, photo);
                 let plans = plan(seed * 131 + n as u64, n, me, &c);
-                let (lua, model, errs) = oracle(src, n, me, &c, &plans);
-                compare(&format!("seed {seed} n {n} me {me} {c:?}"), &lua, &model, &errs);
-                games += 1;
-                lines += lua.len();
-                errors += errs.len();
-                let keys = [
-                    "OwnedItHUD true", "KilledItHUD true", "modified ID_TIMEUP", "modified ID_OOB", "modified ID_LOW", "central ID_FAILED", "failall",
-                    "reset 1", "dpo ", "move 0", "move 1", "playercomplete", "left", "complete 0", "complete 1", "complete 2", "reel", "enter killed_it",
-                    "enter display_photo", "enter end_options", "leave",
-                    "addunique", "show ABDHUD true",
-                ];
-                for key in keys {
-                    *seen.entry(key).or_default() += lua.iter().filter(|l| l.contains(key)).count();
-                }
+                session(format!("seed {seed} n {n} me {me} {c:?}"), n, me, &c, &plans);
             }
+            // Single player (a career row, Task 33): no film timer, the end dialog or the photo selection, Retry, the
+            // crossbar's Restart and Abandon.
+            let s = seed as usize;
+            let c = Case { simul: false, retry: s % 3 == 0, ..case(s, 1, photo) };
+            session(format!("seed {seed} single player {c:?}"), 1, 0, &c, &solo_plans(seed, &c));
         }
         eprintln!("covered: {seen:?}");
-        let skip: &[&str] = if photo { &["enter killed_it", "modified ID_TIMEUP"] } else { &["enter display_photo"] };
+        let skip: &[&str] = if photo {
+            &["enter killed_it", "modified ID_TIMEUP", "dialog", "lock true"]
+        } else {
+            &["enter display_photo", "photoselect", "lock false"]
+        };
         assert!(seen.iter().all(|(k, &n)| n > 0 || skip.contains(k)), "every branch exercised: {seen:?}");
         eprintln!("{} oracle: {games} sessions, {lines} log lines identical ({errors} Lua errors replayed)", if photo { "photo_skate2" } else { "objectives_shared" });
     }
@@ -1903,6 +2478,10 @@ end
                 }
             }
             assert!(!playable.is_empty());
+            // Task 33: the career's offline rows are never online-playable, only playable_solo.
+            let solo = if ctype == FILM { "film_univ_05" } else { "photo_univ_08" };
+            let r = data.row::<Row>(solo).unwrap();
+            assert!(!r.playable(solo, &rules.points_objective) && r.playable_solo(solo, &rules.points_objective), "{solo}");
             for (group, members) in &rules.trick_groups {
                 assert!(!members.is_empty(), "{group}");
             }
@@ -2035,7 +2614,7 @@ end
     #[test]
     fn the_markers_show_from_the_countdown_until_complete() {
         let c = Case { stored: ABANDONED, owned: 1, killed: 1, kreq: 0, ..case(1, 2, false) };
-        let mut g = Film::new(row(&c), 0., 2, 0, ABANDONED);
+        let mut g = Film::new(row(&c), 0., 2, 0, ABANDONED, true);
         let mut rt = Rt::new(St::Initial, 2, 0.);
         assert!(!g.indicators, "none before the start");
         skate3_modes::start(&mut g, &mut rt);
@@ -2066,7 +2645,7 @@ end
     fn owning_then_the_session_completes() {
         let c = case(1, 2, false);
         let c = Case { stored: ABANDONED, owned: 1, killed: 1, kreq: 0, ..c };
-        let mut g = Film::new(row(&c), 0., 2, 0, ABANDONED);
+        let mut g = Film::new(row(&c), 0., 2, 0, ABANDONED, true);
         let mut rt = Rt::new(St::Initial, 2, 0.);
         skate3_modes::start(&mut g, &mut rt);
         while rt.state != St::ChallengeRunning {
@@ -2114,7 +2693,7 @@ end
                     continue;
                 }
                 let (g, rt) = games[i].get_or_insert_with(|| {
-                    let mut g = Film::new(r.clone(), 0., n, i, ABANDONED);
+                    let mut g = Film::new(r.clone(), 0., n, i, ABANDONED, true);
                     let mut rt = Rt::new(St::Initial, n, t);
                     rt.online = true;
                     skate3_modes::start(&mut g, &mut rt);
@@ -2193,6 +2772,369 @@ end
         }
     }
 
+    /// A single-player case (a career row, Task 33): film_univ_05 / photo_univ_08's settings (one Owned group,
+    /// AllowPlayerBail / AllowObjectiveFailure false, ResetObjectivesOnPlayerUseSessionMarker, 180 s with
+    /// FilmTimerLowLimit 5 for the film).
+    fn solo_case(photo: bool) -> Case {
+        Case {
+            ctype: if photo { SPOT_PHOTO } else { FILM },
+            stored: ABANDONED,
+            owned: 1,
+            killed: 0,
+            kreq: 0,
+            bail: Some(false),
+            fail_ok: Some(false),
+            marker: Some(true),
+            low: (!photo).then_some(5.),
+            total: 180.,
+            prefilm: 0.,
+            track: false,
+            simul: false,
+            retry: false,
+        }
+    }
+
+    /// Delivers what is due, in order, until `stop` holds or nothing is left.
+    fn run_until(g: &mut Film, rt: &mut Rt<St>, stop: impl Fn(&Rt<St>) -> bool) {
+        for _ in 0..500 {
+            if stop(rt) {
+                return;
+            }
+            let Some(t) = rt.due() else { return };
+            skate3_modes::advance(g, rt, t);
+        }
+    }
+
+    /// The graph for `c` in single player, logging, run to challenge_running.
+    fn solo(c: &Case) -> (Film, Rt<St>) {
+        let mut g = Film::new(row(c), 0., 1, 0, c.stored, false);
+        let mut rt = Rt::new(St::Initial, 1, 0.);
+        rt.log = Some(Vec::new());
+        skate3_modes::start(&mut g, &mut rt);
+        run_until(&mut g, &mut rt, |rt| rt.state == St::ChallengeRunning);
+        assert_eq!(rt.state, St::ChallengeRunning);
+        (g, rt)
+    }
+
+    /// The log's lines without their times.
+    fn lines(rt: &Rt<St>) -> Vec<String> {
+        rt.log.iter().flatten().map(|l| l.split_once(' ').map_or(l.clone(), |(_, s)| s.to_owned())).collect()
+    }
+
+    /// NIS-SKIP-STORY (TU3, TRACED 11-09): an intro scene A skipped (a presentation's NIS: skippable) ends its group at once
+    /// ([`Rt::cut_presentation`]): nis_overview goes on to setup without waiting out the scene.
+    #[test]
+    fn a_skipped_intro_ends_its_presentation_at_once() {
+        let c = solo_case(false);
+        let mut g = Film::new(row(&c), 8., 1, 0, c.stored, false);
+        let mut rt = Rt::new(St::Initial, 1, 0.);
+        skate3_modes::start(&mut g, &mut rt);
+        run_until(&mut g, &mut rt, |rt| rt.state == St::NisOverview);
+        assert!(rt.presenting_now(), "the 8 s intro plays");
+        let at = rt.now;
+        rt.cut_presentation();
+        skate3_modes::advance(&mut g, &mut rt, at);
+        assert!(!rt.presenting_now(), "its window closed");
+        assert!(rt.state != St::NisOverview, "presentationeventgroupfinished now");
+    }
+
+    /// objectives_shared 313: no film timer in single player (no TimerHUD, no time up); the WarningTimer (318-320) is
+    /// added whatever SimulPlay is, and its only effect is AudioTimeLimitLowSpeech (403-404), a line film_univ_05's
+    /// speech has none of (rows/film_univ_05.json speech.calls), so nothing changes when it expires.
+    #[test]
+    fn single_player_has_no_timer_or_warning() {
+        let c = solo_case(false);
+        let (mut g, mut rt) = solo(&c);
+        assert!(rt.hud.timer.is_none() && g.film_timer.is_none(), "no film timer");
+        assert!(g.warning_timer.is_some(), "the WarningTimer runs (175 s)");
+        let start = rt.now;
+        skate3_modes::advance(&mut g, &mut rt, start + 400.);
+        assert_eq!(rt.state, St::ChallengeRunning, "no time up");
+        assert!(!lines(&rt).iter().any(|l| l.starts_with("timer ") || l.contains("ID_TIMEUP")), "{:?}", lines(&rt));
+        // SimulPlay (the online Career tab) keeps its film timer.
+        let mut g = Film::new(row(&c), 0., 1, 0, ABANDONED, true);
+        let mut rt = Rt::new(St::Initial, 1, 0.);
+        skate3_modes::start(&mut g, &mut rt);
+        run_until(&mut g, &mut rt, |rt| rt.state == St::ChallengeRunning);
+        assert!(rt.hud.timer.is_some());
+    }
+
+    /// objectives_shared 503-527 / 436-457 in single player: a wipeout fails the objectives, 1.5 s later resets them and
+    /// moves a film's skater back to the StartLocation (a photo only resets); ChallengeResultSelector (82-115) says not
+    /// complete, so play goes on.
+    #[test]
+    fn a_wipeout_resets_film_to_the_start_and_photo_objectives_only() {
+        for photo in [false, true] {
+            let (mut g, mut rt) = solo(&solo_case(photo));
+            let moves = |rt: &Rt<St>| lines(rt).iter().filter(|l| l.starts_with("move 0 StartLocation0")).count();
+            let (before, now) = (moves(&rt), rt.now);
+            g.cmds.clear();
+            skate3_modes::dispatch(&mut g, &mut rt, Msg::Wipeout(0));
+            assert_eq!(g.cmds, [Cmd::FailAll(OWNED_BASE + 1)], "photo {photo}");
+            skate3_modes::advance(&mut g, &mut rt, now + 1.5);
+            assert_eq!(g.cmds[1..], [Cmd::Reset(OWNED_BASE + 1)], "photo {photo}");
+            assert_eq!(moves(&rt) - before, usize::from(!photo), "photo {photo}");
+            assert_eq!(rt.state, St::ChallengeRunning, "photo {photo}: play goes on");
+        }
+    }
+
+    /// Single player owns the film (objectives_shared 997-1012, 1042-1059, 1097-1137, 1144-1201): cleanup goes straight
+    /// to killed_it (no SimulPlayPlayerComplete), which waits OwnedItHUDDisplayTime (3.1 s, not the Killed It 3.3), the
+    /// reel plays, then end_options takes the presentation lock and opens the won dialog (33) and waits; its Continue
+    /// (hudcontinue, 1214-1229) completes it Owned.
+    #[test]
+    fn owned_plays_the_reel_then_33() {
+        let (mut g, mut rt) = solo(&solo_case(false));
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+        let won = rt.now + 0.5;
+        skate3_modes::advance(&mut g, &mut rt, won);
+        assert_eq!(rt.state, St::KilledIt, "cleanup goes straight on");
+        assert!(g.sp.sent.is_empty(), "no SimulPlayPlayerComplete");
+        skate3_modes::advance(&mut g, &mut rt, won + 3.05);
+        assert_eq!(rt.state, St::KilledIt);
+        skate3_modes::advance(&mut g, &mut rt, won + 3.1);
+        assert_eq!(rt.state, St::EndOptions, "the reel, then end_options");
+        let log = lines(&rt);
+        let reel = log.iter().position(|l| l == "reel").expect("the reel");
+        let after: Vec<String> = log[reel + 1..].iter().filter(|l| !l.starts_with("enter")).cloned().collect();
+        assert_eq!(after, ["lock true", "pause false", "resultsmenu 15", "dialog"]);
+        assert!(rt.dialog && g.won() && g.done.is_none(), "33 waits");
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::HudContinue);
+        assert_eq!((rt.state, g.done, rt.dialog), (St::Complete, Some(OWNED), false));
+        assert!(rt.left);
+    }
+
+    /// A single-player loss opens the lost dialog (36). The stage-1 rows have no loss (no film timer), so it is reached
+    /// the way retail can: the boundary's OutOfBoundsTimer expiring during the Owned pending wait (392-398, with
+    /// ChallengeResultSelector true): 'Challenge Failed!', 1.5 s (1046-1048), end_options; 36's Quit (Continue's
+    /// hudcontinue) completes it Abandoned.
+    #[test]
+    fn a_loss_opens_36() {
+        let (mut g, mut rt) = solo(&solo_case(false));
+        let t0 = rt.now;
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Trigger { player: 0, volume: 0, inside: false });
+        skate3_modes::advance(&mut g, &mut rt, t0 + 4.8);
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+        skate3_modes::advance(&mut g, &mut rt, t0 + 5.);
+        assert_eq!(rt.state, St::KilledIt);
+        assert!(lines(&rt).iter().any(|l| l.starts_with("central ID_FAILED")), "{:?}", lines(&rt));
+        skate3_modes::advance(&mut g, &mut rt, t0 + 6.5);
+        assert_eq!(rt.state, St::EndOptions);
+        assert!(rt.dialog && !g.won(), "the lost dialog");
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::HudContinue);
+        assert_eq!(g.done, Some(ABANDONED));
+    }
+
+    /// photo_skate2 in single player (1432-1455, 1356-1422; objectives_shared 1144-1201): owning it disables placing
+    /// markers and goes to display_photo (no SimulPlayPlayerComplete); after OwnedItHUDDisplayTime the reel, then
+    /// OpenPhotoSelection with the scene's frames (8) and end_options at once, with no presentation lock
+    /// (LockForPresentation(false)) and no dialog 33; the pick's hudcontinue completes it Owned.
+    #[test]
+    fn the_photo_row_opens_photoselect_with_8_frames_and_no_33() {
+        let (mut g, mut rt) = solo(&solo_case(true));
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+        let won = rt.now + 0.5;
+        skate3_modes::advance(&mut g, &mut rt, won);
+        assert_eq!(rt.state, St::DisplayPhoto);
+        assert!(g.sp.sent.is_empty() && rt.marker_set_disabled);
+        skate3_modes::advance(&mut g, &mut rt, won + 3.1);
+        assert_eq!(rt.state, St::EndOptions);
+        assert_eq!((g.photos, PHOTO_FRAMES), (Some(8), 8));
+        let log = lines(&rt);
+        assert!(log.contains(&"photoselect 8".to_owned()) && log.contains(&"lock false".to_owned()), "{log:?}");
+        assert!(!rt.dialog && !log.contains(&"dialog".to_owned()), "no 33");
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::HudContinue);
+        assert_eq!((g.done, g.photos), (Some(OWNED), None));
+    }
+
+    /// P13b (photo_skate2 715-807, 939, 1375-1429, 1132-1158): a career photo row's completed RequiresHighlight objective keeps
+    /// its highlight (photo_generic_mid's placed entry, from 0.25 s before the sequence's start to 0.25 s after the completion,
+    /// AllowAutoHighlightTiming); display_photo's timer pauses the simulation and plays it; nischallengenotify waits for the
+    /// photo scene's end (the count of its shots), then the selection; hudcontinue unpauses and kills the scene (KillNIS).
+    #[test]
+    fn a_career_photo_plays_its_highlight_and_waits_for_the_photo_scene() {
+        let (mut g, mut rt) = solo(&solo_case(true));
+        let def = HighlightDef { pre: 3., post: 0., a: "photo_univ_08_0|a".into(), b: "highlight_generic_owned_right".into(), auto: true };
+        g.hl.defs = vec![((OWNED_BASE + 1, 0), def)];
+        g.hl.begin = 10.;
+        g.hl.offers.push((OWNED_BASE + 1, 0, 12.));
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupObjective { group: OWNED_BASE + 1, index: 0, points: false, accumulated: 0 });
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+        let won = rt.now + 0.5;
+        skate3_modes::advance(&mut g, &mut rt, won);
+        skate3_modes::advance(&mut g, &mut rt, won + 3.1);
+        assert_eq!((rt.state, g.photos), (St::DisplayPhoto, None), "the photo scene plays first");
+        assert!(rt.sim_paused, "PauseSimulation (1396)");
+        assert_eq!(g.hl.playing, Some(Highlight { scene: "photo_univ_08_0|a".into(), from: 9.75, to: 12.25 }));
+        g.nis_photos = 8;
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Nis);
+        assert_eq!((rt.state, g.photos), (St::EndOptions, Some(8)));
+        assert!(rt.sim_paused && g.hl.playing.is_some(), "held under the selection and the dialog");
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::HudContinue);
+        assert_eq!((g.done, rt.sim_paused, g.hl.playing.clone()), (Some(OWNED), false, None));
+    }
+
+    /// FILM-REEL (objectives_shared 715-807, 1097-1141; TU3 PlayHighlightReel 0x82BCD268 -> 0x82BCDDE8 / 0x82BCE0D8, each
+    /// highlight's niscomplete at 0x82BCDFC0): a career film row keeps each RequiresHighlight completion's highlight
+    /// (film_generic, AllowAutoHighlightTiming: 0.5 s about the sequence) and plays them one after another, each to its
+    /// niscomplete, then highlightreelcomplete into end_options (33); a skipped one (NISSkipped) ends the whole reel.
+    #[test]
+    fn a_career_films_reel_plays_each_highlight_then_33() {
+        for skip in [false, true] {
+            let (mut g, mut rt) = solo(&solo_case(false));
+            let def = HighlightDef { pre: 3., post: 0., a: "film_generic".into(), b: "highlight_generic_front".into(), auto: true };
+            g.hl.defs = vec![((OWNED_BASE + 1, 0), def.clone()), ((OWNED_BASE + 1, 1), def)];
+            g.hl.begin = 10.;
+            for (index, at) in [(0, 12.), (1, 14.)] {
+                g.hl.offers.push((OWNED_BASE + 1, index, at));
+                skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupObjective { group: OWNED_BASE + 1, index, points: false, accumulated: 0 });
+            }
+            skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+            run_until(&mut g, &mut rt, |rt| matches!(rt.state, St::HighlightReel | St::EndOptions));
+            let first = Highlight { scene: "film_generic".into(), from: 9.5, to: 12.5 };
+            assert_eq!((rt.state, g.hl.playing.clone()), (St::HighlightReel, Some(first)), "skip {skip}: the first highlight plays");
+            skate3_modes::dispatch(&mut g, &mut rt, if skip { Msg::NisSkipped } else { Msg::NisDone });
+            if !skip {
+                let second = Highlight { scene: "film_generic".into(), from: 9.5, to: 14.5 };
+                assert_eq!((rt.state, g.hl.playing.clone()), (St::HighlightReel, Some(second)), "then the next");
+                skate3_modes::dispatch(&mut g, &mut rt, Msg::NisDone);
+            }
+            run_until(&mut g, &mut rt, |rt| rt.dialog);
+            assert_eq!((rt.state, g.hl.playing.clone()), (St::EndOptions, None), "skip {skip}: highlightreelcomplete, end_options");
+            assert!(rt.dialog && g.won(), "33");
+        }
+    }
+
+    /// objectives_shared 1244 (also 516, 962): a restart drops the highlights kept so far (RemoveAllHighlights), so the reel
+    /// shows only the run that won.
+    #[test]
+    fn a_restart_drops_the_highlights_kept_so_far() {
+        let (mut g, mut rt) = solo(&solo_case(false));
+        let def = HighlightDef { pre: 3., post: 0., a: "film_generic".into(), b: "highlight_generic_front".into(), auto: true };
+        g.hl.defs = vec![((OWNED_BASE + 1, 0), def)];
+        g.hl.begin = 10.;
+        g.hl.offers.push((OWNED_BASE + 1, 0, 12.));
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupObjective { group: OWNED_BASE + 1, index: 0, points: false, accumulated: 0 });
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Restart);
+        run_until(&mut g, &mut rt, |rt| rt.state == St::ChallengeRunning);
+        g.hl.begin = 30.;
+        g.hl.offers.push((OWNED_BASE + 1, 0, 32.));
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupObjective { group: OWNED_BASE + 1, index: 0, points: false, accumulated: 0 });
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+        run_until(&mut g, &mut rt, |rt| matches!(rt.state, St::HighlightReel | St::EndOptions));
+        let won = Highlight { scene: "film_generic".into(), from: 29.5, to: 32.5 };
+        assert_eq!((rt.state, g.hl.playing.clone()), (St::HighlightReel, Some(won)));
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::NisDone);
+        run_until(&mut g, &mut rt, |rt| rt.dialog);
+        assert_eq!(rt.state, St::EndOptions, "the first run's highlight is not played");
+    }
+
+    /// objectives_shared 1071-1082, 1203-1229: the treatment's wait pauses the simulation into the highlight reel; the end
+    /// dialog's hudretry and hudcontinue unpause it.
+    #[test]
+    fn the_treatment_pauses_the_simulation_until_the_dialog_answers() {
+        for answer in [Msg::HudContinue, Msg::HudRetry] {
+            let (mut g, mut rt) = solo(&solo_case(false));
+            skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+            run_until(&mut g, &mut rt, |rt| rt.dialog);
+            assert!(rt.sim_paused && lines(&rt).contains(&"sim true".to_owned()), "{:?}", lines(&rt));
+            skate3_modes::dispatch(&mut g, &mut rt, answer.clone());
+            assert!(!rt.sim_paused, "{answer:?}");
+        }
+    }
+
+    /// [end_options] hudretry (1203-1212) and [global] restartchallenge (1269-1277): [restarted] (1232-1267) resets and
+    /// stops every group, pins the skater, hides the objective, unlocks the presentation (single player) and sets up
+    /// again, so the countdown moves the skater to the StartLocation and the run starts over.
+    #[test]
+    fn retry_and_restart_start_the_run_again() {
+        let (mut g, mut rt) = solo(&solo_case(false));
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+        run_until(&mut g, &mut rt, |rt| rt.dialog);
+        assert_eq!(rt.state, St::EndOptions);
+        g.cmds.clear();
+        let mark = lines(&rt).len();
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::HudRetry);
+        assert!(!rt.dialog);
+        assert_eq!(g.cmds, [Cmd::Reset(OWNED_BASE + 1), Cmd::Evaluate(OWNED_BASE + 1, false)]);
+        let after: Vec<String> = lines(&rt)[mark..].to_vec();
+        for want in ["pin 0", "enter restarted", "show ObjectiveHUD false", "pause true", "use marker disabled true", "unlock", "enter setup"] {
+            assert!(after.contains(&want.to_owned()), "{want}: {after:?}");
+        }
+        run_until(&mut g, &mut rt, |rt| rt.state == St::ChallengeRunning);
+        assert_eq!(rt.state, St::ChallengeRunning, "the run again");
+        // The crossbar's Restart Challenge mid-run.
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Restart);
+        assert_eq!(rt.state, St::Countdown);
+        run_until(&mut g, &mut rt, |rt| rt.state == St::ChallengeRunning);
+        assert_eq!((rt.state, g.done), (St::ChallengeRunning, None));
+    }
+
+    /// SI5 (objectives_shared 360-365, 384-416, 474-476, 503-526, 577-583, 644-647, 1132-1134, 1173-1191, 1279-1284;
+    /// photo_skate2 1361, 1417): the film and photo rows' ChallengeSpeech calls in the graph's order. A film: the
+    /// countdown's setup line; the warning timer's; leaving the boundary; Owned's line with argument 2 after its 0.5 s
+    /// pending; the reel's BeginReplay; end_options' Won line in the plain form; after a Retry the restart line; a
+    /// wipeout's line; Abandon's quit line. A photo: no wipeout line, Owned's pending line, display_photo's own win line
+    /// and, with more than one frame, PickAShot; no reel or end line.
+    #[test]
+    fn the_rows_speech_follows_the_graph() {
+        let said = |attr: &'static str, over: bool, arg: i32| Said { attr, over, arg };
+        let (mut g, mut rt) = solo(&solo_case(false));
+        assert_eq!(std::mem::take(&mut g.speech), [said("AudioPhotographerSetupPlayerSpeech", true, -1)]);
+        let now = rt.now;
+        skate3_modes::advance(&mut g, &mut rt, now + 176.);
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Trigger { player: 0, volume: 0, inside: false });
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Trigger { player: 0, volume: 0, inside: true });
+        assert_eq!(std::mem::take(&mut g.speech), [said("AudioTimeLimitLowSpeech", true, -1), said("AudioPlayerLeftChallenge", true, -1)]);
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+        run_until(&mut g, &mut rt, |rt| rt.dialog);
+        let won = [said("AudioPlayerSucceedChallenge", true, 2), said("AudioBeginReplay", true, -1), said("AudioPlayerWonChallenge", false, -1)];
+        assert_eq!(std::mem::take(&mut g.speech), won);
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::HudRetry);
+        run_until(&mut g, &mut rt, |rt| rt.state == St::ChallengeRunning);
+        assert_eq!(std::mem::take(&mut g.speech), [said("AudioPlayerRestartChallenge", true, -1)]);
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Wipeout(0));
+        assert_eq!(std::mem::take(&mut g.speech), [said("AudioWipeout", true, -1)]);
+        g.abandon(&mut rt);
+        assert_eq!(std::mem::take(&mut g.speech), [said("AudioPlayerQuitChallenge", true, -1)]);
+        let (mut g, mut rt) = solo(&solo_case(true));
+        g.speech.clear();
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::Wipeout(0));
+        assert!(g.speech.is_empty(), "a photo's wipeout says nothing");
+        let (mut g, mut rt) = solo(&solo_case(true));
+        g.speech.clear();
+        skate3_modes::dispatch(&mut g, &mut rt, Msg::GroupAll { group: OWNED_BASE + 1 });
+        run_until(&mut g, &mut rt, |rt| rt.state == St::EndOptions);
+        let photo = [said("AudioPlayerSucceedChallenge", true, 2), said("AudioPlayerSucceedChallenge", true, -1), said("AudioPhotoPickAShot", true, -1)];
+        assert_eq!(std::mem::take(&mut g.speech), photo);
+    }
+
+    /// [global] abandonchallenge (1279-1284): Abandoned, then [complete]'s teardown and CompleteChallenge(0).
+    #[test]
+    fn abandon_completes_it_abandoned() {
+        let (mut g, mut rt) = solo(&solo_case(false));
+        g.abandon(&mut rt);
+        assert_eq!((rt.state, g.done), (St::Complete, Some(ABANDONED)));
+        assert!(rt.left && !g.indicators);
+    }
+
+    /// The online gate stays: an offline row (online false, as film_univ_05 and photo_univ_08) is never `playable`, so
+    /// never in Playable / Owned (the Online Challenge Map's Career tab, match_core's lobby); the career launches it
+    /// through `playable_solo`, which keeps every other check.
+    #[test]
+    fn online_rows_still_need_online() {
+        let points: ObjectiveDef =
+            serde_json::from_value(json!({"key": "p", "activation": 0, "triggers": [], "fail_first": false, "master": false, "requires_highlight": false})).unwrap();
+        for (id, photo) in [("film_univ_05", false), ("photo_univ_08", true)] {
+            let mut r = row(&solo_case(photo));
+            assert!(r.playable(id, &points) && r.playable_solo(id, &points), "{id} online");
+            r.online = false;
+            assert!(!r.playable(id, &points) && r.playable_solo(id, &points), "{id} offline");
+            r.start = None;
+            assert!(!r.playable_solo(id, &points), "{id}: still needs a start");
+        }
+    }
+
     #[test]
     fn relays_round_trip() {
         let r = Relay::Done { time: 12.5, tier: KILLED };
@@ -2222,5 +3164,20 @@ end
         assert_eq!(ask(&mut s, "Grind.IsGrindingGUID", &[Value::Str("8".into())]), Value::Bool(true));
         assert_eq!(ask(&mut s, "Grind.IsGrindingGUID", &[Value::Str("9".into())]), Value::Bool(false));
         assert!(s.native("ObjectiveAir.GetNumBodyFlips", &[]).is_none());
+    }
+
+    /// Minor (final review 11-07): a career row its mode's data does not have ends Abandoned, so the career never waits
+    /// on it (its match would hold `challenge_running`, and with it the career's sequence, for good).
+    #[test]
+    fn a_career_row_the_data_lacks_ends_abandoned() {
+        let points: ObjectiveDef =
+            serde_json::from_value(json!({"key": "p", "activation": 0, "triggers": [], "fail_first": false, "master": false, "requires_highlight": false})).unwrap();
+        let data = ModeData { root: std::path::PathBuf::new(), rows: BTreeMap::new(), strings: HashMap::new(), intros: HashMap::new() };
+        let mut game = FilmGame { sets: vec![Set { mode: Mode::Film, label: "Film", data, points, tricks: HashMap::new() }], ..FilmGame::default() };
+        game.solo = Some(Solo { row: "film_univ_05".into(), stored: 0, career: None });
+        let mut world = World::new();
+        world.insert_resource(Match { mode: Some(Mode::Film), row: "film_univ_05".into(), phase: Phase::Intro { since: 0. }, owned: true, ..Match::default() });
+        step(&mut world, &mut game);
+        assert_eq!(game.report, Some(SoloReport { done: Some(ABANDONED), ..SoloReport::default() }));
     }
 }

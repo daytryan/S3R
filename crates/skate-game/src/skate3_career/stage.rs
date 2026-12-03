@@ -68,6 +68,13 @@ impl Built {
         })
     }
 
+    /// An item (category, key) the build cannot earn (spec 8): every reward that grants it opens early.
+    #[must_use]
+    pub fn open_early(&self, d: &CareerData, category: u32, item: &str) -> bool {
+        let mut rewards = d.rewards.iter().filter(|(_, r)| r.category == category && r.item == item).peekable();
+        rewards.peek().is_some() && rewards.all(|(name, _)| self.item_open_early(d, name))
+    }
+
     /// The step leads into what this build lacks: a teleport into an unbuilt world, or a hidden row's poster.
     #[must_use]
     pub fn leads_out(&self, d: &CareerData, step: &Step) -> bool {
@@ -103,6 +110,11 @@ impl Holder {
         let Some(kept) = kept else { return false };
         held.get_or_insert_with(|| Held { steps: Vec::new(), notice_shown: false }).steps.push(kept);
         true
+    }
+
+    /// The sequence's way out of this build came inside a presentation group (present_run::group): hold the rest.
+    pub fn start(&mut self) {
+        self.holding = true;
     }
 
     /// The sequence ended (the core went idle).
@@ -178,25 +190,21 @@ mod tests {
         assert!(!Built::stage_1().item_open_early(&data(), "reda"), "ftl_univ_03 is built");
     }
 
+    /// A top-level step that leads out holds itself and the rest of its sequence until the core goes idle (the export's
+    /// own stage stop, inside a presentation group, is glue's the_stage_one_stop_holds_the_rest_of_the_sequence).
     #[test]
-    fn the_first_step_out_holds_the_rest_of_its_sequence() {
+    fn a_step_out_holds_the_rest_until_the_sequence_ends() {
         let (b, d) = (Built::stage_1(), data());
         let mut held = None;
         let mut h = Holder::default();
-        let present = Step::Present { graph: "ftl_univ_03".into(), state: "reda".into() };
-        assert!(!h.hold(&b, &d, &present, &mut held), "Shingo's turn plays");
-        let tele = Step::Teleport { location: "tele_chan_to_start_prog_dest_locator_01".into(), world: "dist_startpark_progression".into() };
-        assert!(h.hold(&b, &d, &tele, &mut held));
-        assert!(h.hold(&b, &d, &Step::Present { graph: "g".into(), state: "s".into() }, &mut held));
-        assert!(!h.hold(&b, &d, &Step::Autosave, &mut held), "the autosave runs");
-        assert!(h.hold(&b, &d, &Step::Poster("film_univ_09".into()), &mut held));
-        let steps = &held.as_ref().unwrap().steps;
-        assert_eq!(steps.len(), 3);
-        assert_eq!(steps[2], HeldStep::Poster("film_univ_09".into()));
+        assert!(!h.hold(&b, &d, &Step::Poster("ftl_univ_03".into()), &mut held), "a built row's poster shows");
+        assert!(h.hold(&b, &d, &Step::Poster("film_univ_09".into()), &mut held), "a hidden row's poster is held");
+        assert!(h.hold(&b, &d, &Step::Poster("ftl_univ_03".into()), &mut held), "and everything after it");
+        assert_eq!(held.as_ref().unwrap().steps, [HeldStep::Poster("film_univ_09".into()), HeldStep::Poster("ftl_univ_03".into())]);
         assert!(notice_due(held.as_ref()));
         held.as_mut().unwrap().notice_shown = true;
         assert!(!notice_due(held.as_ref()));
         h.end();
-        assert!(!h.hold(&b, &d, &present, &mut held));
+        assert!(!h.hold(&b, &d, &Step::Poster("ftl_univ_03".into()), &mut held), "a new sequence plays");
     }
 }

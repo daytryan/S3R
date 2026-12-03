@@ -1,5 +1,6 @@
 //! Skate 3's Challenge Map (map/challengemap) on the shared APT runtime, showing
-//! its Locations tab. The movie asks the native `FEChallengeMap` for tabs, rows,
+//! its Locations tab, and in the career the Challenges / Completed tabs before it
+//! (Task 29, skate3_career::map). The movie asks the native `FEChallengeMap` for tabs, rows,
 //! helper text and map art, and is driven through challengemap.SetState(n) exactly
 //! as the shipped native screen does. Bevy-independent: challenge_map.rs travels.
 use crate::{
@@ -23,9 +24,13 @@ pub(crate) const REFRESH_CURSOR: f64 = 110.;
 pub(crate) const REFRESH_BUTTONS: f64 = 140.;
 /// The Port Carverton overview (fe\source\images\map\).
 pub(crate) const WORLD_MAP: &str = "map1024.rx2";
-/// Retail tabs; this engine has no challenges, so the screen stays on Locations.
+/// Retail tabs; outside the career this engine has no challenges, so the screen stays on Locations.
 const TABS: [&str; 3] = ["ID_MAP_FILTER_CHALLENGE_ACTIVE", "ID_MAP_FILTER_CHALLENGE_COMPLETED", "ID_MAP_FILTER_LOCATION"];
 const LOCATIONS_TAB: usize = 2;
+/// A career challenge's info panel options (0x82648908; text table 0x83025EA4): Sign up, Teleport.
+const CHALLENGE_OPTIONS: [&str; 2] = ["ID_COMMON_SIGNUP", "ID_COMMON_TELEPORT"];
+/// challengemap.SetState(100): mSuperTabs.SetSelectedTab(GetCurrentSuperCategoryIndex()).
+const SELECT_TAB: f64 = 100.;
 /// Stage position of the world map's top-left corner on the native screen.
 pub(crate) const MAP_ORIGIN: [f64; 2] = [289., -101.];
 /// A place's own map (skate.School) shows in mMapImage at its authored placement.
@@ -47,6 +52,8 @@ pub(crate) struct Place {
     /// None: the native renderer's centred mini_teleport.
     pub pin: Option<(String, [f32; 2])>,
     pub rows: Vec<Row>,
+    /// A line between places that holds no rows (the career's team spacer category).
+    pub header: bool,
 }
 /// A location, or a section header (skate.Park groups parks by name).
 #[derive(Clone, Debug, Default)]
@@ -61,16 +68,28 @@ pub(crate) struct Row {
     /// Location details (photo file, "#description"): A opens the info panel
     /// (challenge_info map-screen mode) with a Teleport button, as retail.
     pub info: Option<(String, String)>,
+    /// A career challenge row's key: its info panel offers Sign up and Teleport (Task 29).
+    pub challenge: Option<String>,
+    /// GetStuffMenuItems' iconState for the row ('new', 'none', 'owned', 'killed': 0x826481B8); None: "none".
+    pub icon: Option<&'static str>,
 }
 impl Place {
     fn locations(&self) -> usize {
         self.rows.iter().filter(|r| !r.header).count()
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A tab (a super category): its name (string ID) and its top-level rows.
+#[derive(Clone, Debug)]
+pub(crate) struct Tab {
+    pub name: String,
+    pub places: Vec<Place>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// (place, spot) indices.
     Travel(usize, usize),
+    /// A career row's option: 0 Sign up, 1 Teleport.
+    Challenge { row: String, option: usize },
     Close,
 }
 
@@ -78,7 +97,12 @@ pub(crate) enum Outcome {
 pub(crate) struct Bindings {
     pub movie: Movie,
     pub shapes: Shapes,
-    places: Vec<Place>,
+    tabs: Vec<Tab>,
+    tab: usize,
+    /// The career's map: its tabs step (Task 29).
+    career: bool,
+    /// The info panel's highlighted option.
+    option: usize,
     /// None: the place list; Some(p): the spots of place p.
     open: Option<usize>,
     highlighted: usize,
@@ -93,15 +117,30 @@ pub(crate) struct Bindings {
 }
 impl Bindings {
     /// (name, is header) per list row.
+    /// The open tab's places.
+    fn places(&self) -> &[Place] {
+        self.tabs.get(self.tab).map_or(&[], |t| &t.places)
+    }
     fn rows(&self) -> Vec<(String, bool)> {
         let localize = |s: &str| self.movie.text_assets.localize(s);
         match self.open {
-            Some(p) => self.places[p].rows.iter().map(|r| (format!("#{}", localize(&r.name)), r.header)).collect(),
-            None => self.places.iter().map(|p| (format!("#{} ({})", localize(&p.name), p.locations()), false)).collect(),
+            Some(p) => self.places()[p].rows.iter().map(|r| (format!("#{}", localize(&r.name)), r.header)).collect(),
+            None => self
+                .places()
+                .iter()
+                .map(|p| match p.header {
+                    true => (format!("#{}", localize(&p.name)), true),
+                    false => (format!("#{} ({})", localize(&p.name), p.locations()), false),
+                })
+                .collect(),
         }
     }
     fn place(&self) -> Option<&Place> {
-        self.places.get(self.open?)
+        self.places().get(self.open?)
+    }
+    /// The highlighted row's career challenge.
+    fn challenge(&self) -> Option<&str> {
+        self.row()?.challenge.as_deref()
     }
     fn row(&self) -> Option<&Row> {
         self.place()?.rows.get(self.highlighted)
@@ -148,23 +187,27 @@ impl Host for Bindings {
         };
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
         Ok(match (native.as_str(), method) {
-            ("FEChallengeMap", "GetSuperCategories") => array(vm, TABS.map(|t| Value::Text(t.into())))?,
-            ("FEChallengeMap", "GetCurrentSuperCategoryIndex") => Value::Number(LOCATIONS_TAB as f64),
+            ("FEChallengeMap", "GetSuperCategories") => array(vm, self.tabs.iter().map(|t| Value::Text(t.name.clone())))?,
+            ("FEChallengeMap", "GetCurrentSuperCategoryIndex") => Value::Number(self.tab as f64),
             // [count, selected, names, isHeader, iconState, secondIconState]
             ("FEChallengeMap", "GetStuffMenuItems") => {
                 let rows = self.rows();
                 let n = rows.len();
                 let headers = array(vm, rows.iter().map(|r| Value::Bool(r.1)))?;
                 let names = array(vm, rows.into_iter().map(|r| Value::Text(r.0)))?;
-                let icons = array(vm, (0..n).map(|_| Value::Text("none".into())))?;
+                let icons: Vec<&str> = match self.place() {
+                    Some(p) => p.rows.iter().map(|r| r.icon.unwrap_or("none")).collect(),
+                    None => vec!["none"; n],
+                };
+                let icons = array(vm, icons.into_iter().map(|i| Value::Text(i.into())))?;
                 let second = array(vm, (0..n).map(|_| Value::Text("none".into())))?;
                 array(vm, [Value::Number(n as f64), Value::Number(self.highlighted as f64), names, headers, icons, second])?
             }
-            ("FEChallengeMap", "GetStuffTitleText") => Value::Text(self.open.map_or("#".into(), |p| self.places[p].name.clone())),
+            ("FEChallengeMap", "GetStuffTitleText") => Value::Text(self.open.map_or("#".into(), |p| self.places()[p].name.clone())),
             // A place's helper text; its locations have none.
             ("FEChallengeMap", "GetMapHelperInfoString") => match self.open {
                 Some(_) => Value::Text("#".into()),
-                None => Value::Text(self.places.get(self.highlighted).map_or("#".into(), |p| p.help.clone())),
+                None => Value::Text(self.places().get(self.highlighted).map_or("#".into(), |p| p.help.clone())),
             },
             ("FEChallengeMap", "IsSelectAvailable") => Value::Bool(true),
             ("FEChallengeMap", "GetDefaultMapTexture") => Value::Text(WORLD_MAP.into()),
@@ -188,9 +231,18 @@ impl Host for Bindings {
                 Value::Text(format!("#{}", self.row().map_or(String::new(), |r| self.movie.text_assets.localize(&r.name))))
             }
             ("FEChallengeMap", "HasOnlineDifficultySelector") => Value::Bool(false),
-            ("FEChallengeMap", "GetChallengeComponentNumOptions") => Value::Number(1.),
-            ("FEChallengeMap", "GetChallengeComponentOption") => Value::Text("ID_COMMON_TELEPORT".into()),
-            ("CIC", "IsImageEnabled") | ("CIC", "IsDescriptionEnabled") => Value::Bool(self.row().is_some_and(|r| r.info.is_some())),
+            // A career challenge: Sign up, Teleport (0x82648908; Play Online needs F9A9A1DD, no career row sets it).
+            ("FEChallengeMap", "GetChallengeComponentNumOptions") => {
+                Value::Number(if self.challenge().is_some() { CHALLENGE_OPTIONS.len() as f64 } else { 1. })
+            }
+            ("FEChallengeMap", "GetChallengeComponentOption") => Value::Text(match self.challenge() {
+                Some(_) => CHALLENGE_OPTIONS.get(arg(0).number().max(0.) as usize).unwrap_or(&CHALLENGE_OPTIONS[0]).to_string(),
+                None => "ID_COMMON_TELEPORT".into(),
+            }),
+            // `Not retail (story mode stage 1)`: a career challenge shows its description only (no picture; its objective
+            // lines and rewards stay off, the Mission answers below: the export has no objective titles, Task 19).
+            ("CIC", "IsImageEnabled") => Value::Bool(self.row().is_some_and(|r| r.info.is_some() && r.challenge.is_none())),
+            ("CIC", "IsDescriptionEnabled") => Value::Bool(self.row().is_some_and(|r| r.info.is_some())),
             ("CIC", "GetImage") => Value::Text(self.row().and_then(|r| r.info.as_ref()).map_or(String::new(), |i| i.0.clone())),
             ("CIC", "GetDescription") => Value::Text(self.row().and_then(|r| r.info.as_ref()).map_or("#".into(), |i| i.1.clone())),
             ("CIC", _) => Value::Undefined,
@@ -205,8 +257,12 @@ impl Host for Bindings {
                 Value::Undefined
             }
             ("ScreenManager", _) => Value::Undefined,
-            // The info panel's Teleport menu reports too; it must not move the list row.
-            ("Game", "OnMenuHilight") | ("Game", "OnMenuSelect") if self.info => Value::Undefined,
+            // The info panel's option menu reports too; it moves the option, not the list row.
+            ("Game", "OnMenuHilight") if self.info => {
+                self.option = arg(1).number().max(0.) as usize;
+                Value::Undefined
+            }
+            ("Game", "OnMenuSelect") if self.info => Value::Undefined,
             ("Game", "OnMenuHilight") => {
                 self.highlighted = arg(1).number().max(0.) as usize;
                 Value::Undefined
@@ -254,13 +310,49 @@ impl Runtime {
         if places.is_empty() {
             return Err("Challenge map needs locations".into());
         }
+        let mut tabs: Vec<Tab> = TABS.iter().map(|name| Tab { name: (*name).into(), places: Vec::new() }).collect();
+        tabs[LOCATIONS_TAB].places = places;
+        Self::boot(json, tabs, LOCATIONS_TAB, false)
+    }
+    /// The career's map (Task 29): `tabs` (Challenges, Completed when shown), then Locations (`places`), opening on the
+    /// first; the tabs step. The movie sets its tabs up when it loads (challengemap's constructor reads
+    /// GetSuperCategories), so a copy of this load serves another career state with the same tab names ([`Self::set_tabs`]).
+    pub fn load_career(json: &serde_json::Value, tabs: Vec<Tab>, places: Vec<Place>) -> Result<Self, String> {
+        let mut all = tabs;
+        all.push(Tab { name: TABS[LOCATIONS_TAB].into(), places });
+        Self::boot(json, all, 0, true)
+    }
+    /// The career's rows, before the list shows: `tabs` must have the names the load had.
+    pub fn set_tabs(&mut self, tabs: Vec<Tab>, places: Vec<Place>) {
+        let b = &mut self.bindings;
+        b.tabs = tabs;
+        b.tabs.push(Tab { name: TABS[LOCATIONS_TAB].into(), places });
+        (b.tab, b.open, b.info, b.option) = (0, None, false, 0);
+        b.highlighted = b.places().iter().position(|p| !p.header).unwrap_or(0);
+    }
+    /// The Locations rows before the list shows (the career's Free Play filter): a copy of the load keeps the load's.
+    pub fn set_places(&mut self, places: Vec<Place>) {
+        let b = &mut self.bindings;
+        if let Some(tab) = b.tabs.last_mut() {
+            tab.places = places;
+        }
+        b.highlighted = b.places().iter().position(|p| !p.header).unwrap_or(0);
+    }
+    /// Whether this is the career's map (its tabs step).
+    pub fn career(&self) -> bool {
+        self.bindings.career
+    }
+    fn boot(json: &serde_json::Value, tabs: Vec<Tab>, tab: usize, career: bool) -> Result<Self, String> {
         let mut vm = native_vm(&["FEChallengeMap", "CIC", "Mission"])?;
         let mut bindings = Bindings {
             movie: Movie::load(json)?,
             shapes: serde::Deserialize::deserialize(&json["shapes"]).map_err(|e| e.to_string())?,
-            places,
+            highlighted: tabs.get(tab).and_then(|t| t.places.iter().position(|p| !p.header)).unwrap_or(0),
+            tabs,
+            tab,
+            career,
+            option: 0,
             open: None,
-            highlighted: 0,
             chosen: None,
             info: false,
             thumbnails: serde::Deserialize::deserialize(&json["thumbnails"]).map_err(|e| e.to_string())?,
@@ -369,12 +461,15 @@ impl Runtime {
     /// A `FE_SOUND_CORE_A_BUTTON`, B the native `core_b_button`.
     pub fn input(&mut self, key: Key) -> Result<Option<Outcome>, String> {
         use crate::core_menu_runtime::{SOUND_A_BUTTON, SOUND_B_BUTTON, SOUND_NAV_DOWN, SOUND_NAV_UP};
-        let before = self.bindings.highlighted;
+        let before = (self.bindings.highlighted, self.bindings.option, self.bindings.tab);
         let outcome = self.step(key)?;
-        let moved = self.bindings.highlighted != before;
+        let b = &self.bindings;
+        let moved = (b.highlighted, b.option) != (before.0, before.1);
         self.sounds.extend(match key {
             Key::Up if moved => Some(SOUND_NAV_UP),
             Key::Down if moved => Some(SOUND_NAV_DOWN),
+            // As the online map's tabs (online_map_runtime): the movie plays no tab sound of its own; nav-down stands in.
+            Key::Left | Key::Right if b.tab != before.2 => Some(SOUND_NAV_DOWN),
             Key::Accept => Some(SOUND_A_BUTTON),
             Key::Back => Some(SOUND_B_BUTTON),
             _ => None,
@@ -384,8 +479,16 @@ impl Runtime {
     fn step(&mut self, key: Key) -> Result<Option<Outcome>, String> {
         if self.bindings.info {
             return match key {
+                // A career challenge's panel: Sign up or Teleport.
+                Key::Up | Key::Down if self.bindings.challenge().is_some() => {
+                    self.forward(key)?;
+                    Ok(None)
+                }
                 Key::Accept => {
                     self.forward(key)?;
+                    if let Some(row) = self.bindings.challenge() {
+                        return Ok(Some(Outcome::Challenge { row: row.to_owned(), option: self.bindings.option }));
+                    }
                     Ok(self.bindings.open.map(|place| Outcome::Travel(place, self.bindings.highlighted)))
                 }
                 Key::Back => {
@@ -403,26 +506,37 @@ impl Runtime {
                 self.states(&[SHOW_HELPER, REFRESH_MAP, REFRESH_CURSOR])?;
                 Ok(None)
             }
-            // ponytail: Challenges/Completed stay empty tabs; LT/RT switch when the
-            // engine has challenges to list.
+            // The career's tabs step (as the online map's, Nav::tab); elsewhere Challenges / Completed stay empty and the
+            // screen stays on Locations.
+            Key::Left | Key::Right if self.bindings.career => {
+                let next = if key == Key::Right { self.bindings.tab + 1 } else { self.bindings.tab.wrapping_sub(1) };
+                if next < self.bindings.tabs.len() {
+                    self.bindings.tab = next;
+                    self.bindings.open = None;
+                    self.bindings.highlighted = self.bindings.places().iter().position(|p| !p.header).unwrap_or(0);
+                    self.states(&[SELECT_TAB, HIDE_HEADER, REFRESH_ITEMS, SHOW_HELPER, REFRESH_MAP, REFRESH_CURSOR, REFRESH_BUTTONS])?;
+                }
+                Ok(None)
+            }
             Key::Left | Key::Right => Ok(None),
             Key::Accept => {
                 self.bindings.chosen = None;
                 self.forward(key)?;
                 let row = self.bindings.chosen.take().unwrap_or(self.bindings.highlighted);
                 match self.bindings.open {
-                    Some(place) if self.bindings.places[place].rows.get(row).is_some_and(|r| r.info.is_some()) => {
+                    Some(place) if self.bindings.places()[place].rows.get(row).is_some_and(|r| r.info.is_some()) => {
                         self.bindings.highlighted = row;
                         self.bindings.info = true;
+                        self.bindings.option = 0;
                         self.states(&[INFO_MODE, REFRESH_BUTTONS])?;
                         Ok(None)
                     }
-                    Some(place) if self.bindings.places[place].rows.get(row).is_some_and(|r| !r.header) => {
+                    Some(place) if self.bindings.places()[place].rows.get(row).is_some_and(|r| !r.header) => {
                         Ok(Some(Outcome::Travel(place, row)))
                     }
                     Some(_) => Ok(None),
                     None => {
-                        let Some(first) = self.bindings.places.get(row).and_then(|p| p.rows.iter().position(|r| !r.header)) else {
+                        let Some(first) = self.bindings.places().get(row).and_then(|p| p.rows.iter().position(|r| !r.header)) else {
                             return Ok(None);
                         };
                         self.bindings.open = Some(row);
@@ -613,6 +727,82 @@ mod tests {
             assert!(rt.bindings.cursor().is_some(), "{map}: cursor on the location");
             rt.input(Key::Back).unwrap();
         }
+    }
+
+    /// Task 29 (stage1_teleport 3.4-3.5): the career's map opens on Challenges; a folder lists its rows under their
+    /// category header with their icons; A on a row opens its info panel with Sign up and Teleport; Down and A pick
+    /// Teleport; the tabs step to Completed and Locations (whose skate.School row still travels) and no further.
+    #[test]
+    #[ignore = "requires the prepared original challenge map"]
+    fn the_career_tabs_list_rows_and_pick_sign_up_or_teleport() {
+        let root = std::path::PathBuf::from(std::env::var("SKATE_CHALLENGE_MAP_ROOT").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("SKATE_CORE_MENU_OUT").unwrap_or_else(|_| ".".into()));
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("runtime/challengemap.json")).unwrap()).unwrap();
+        let catalog = crate::teleport_menu::load(root.parent().unwrap().parent().unwrap()).unwrap();
+        let (places, _) = crate::challenge_map::places(&catalog, &["SkateSchool".to_string()], &Default::default());
+        let lesson = |title: &str, key: &str, icon| Row {
+            name: crate::apt_text::literal(title),
+            info: Some((String::new(), crate::apt_text::literal("Coach Frank's first lesson."))),
+            challenge: Some(key.into()),
+            icon: Some(icon),
+            ..Row::default()
+        };
+        let header = Row { name: "ID_PATH_NAME_SKATESCHOOL".into(), header: true, ..Row::default() };
+        let training = |rows| Place {
+            name: "ID_PATH_NAME_TRAINING_CHALLENGES".into(),
+            help: "ID_MAP_HELPER_CHALLENGE_TRAINING".into(),
+            map: None,
+            pin: None,
+            rows,
+            header: false,
+        };
+        let tabs = vec![
+            Tab { name: "ID_MAP_FILTER_CHALLENGE_ACTIVE".into(), places: vec![training(vec![header.clone(), lesson("Ollie Timing", "tut_sksc_02", "new")])] },
+            Tab { name: "ID_MAP_FILTER_CHALLENGE_COMPLETED".into(), places: vec![training(vec![header, lesson("Riding On 4 Wheels", "tut_sksc_01", "owned")])] },
+        ];
+        let snap = |rt: &Runtime, name: &str| crate::core_menu_runtime::tests::raster_draws(&rt.draws().unwrap(), &root, &out.join(format!("{name}.png")));
+        let run = |rt: &mut Runtime, frames: usize| (0..frames).for_each(|_| rt.advance().unwrap());
+        let mut rt = Runtime::load_career(&json, tabs, places).unwrap();
+        assert!(rt.career());
+        run(&mut rt, 60);
+        rt.show().unwrap();
+        run(&mut rt, 30);
+        snap(&rt, "career-map-0-challenges");
+        assert_eq!((rt.bindings.tab, rt.bindings.tabs.len()), (0, 3));
+        assert_eq!(rt.bindings.rows(), [("#Training (1)".to_owned(), false)]);
+        assert_eq!(rt.input(Key::Accept).unwrap(), None, "A opens Training");
+        run(&mut rt, 30);
+        snap(&rt, "career-map-1-training");
+        assert_eq!(rt.bindings.highlighted, 1, "the lesson under its header");
+        assert_eq!(rt.bindings.rows()[1], ("#Ollie Timing".to_owned(), false));
+        assert_eq!(rt.input(Key::Accept).unwrap(), None, "A opens the lesson's info panel");
+        run(&mut rt, 30);
+        snap(&rt, "career-map-2-lesson-info");
+        assert!(rt.bindings.info);
+        assert_eq!(rt.input(Key::Accept).unwrap(), Some(Outcome::Challenge { row: "tut_sksc_02".into(), option: 0 }), "Sign up");
+        rt.input(Key::Down).unwrap();
+        assert_eq!(rt.bindings.option, 1);
+        assert_eq!(rt.input(Key::Accept).unwrap(), Some(Outcome::Challenge { row: "tut_sksc_02".into(), option: 1 }), "Teleport");
+        rt.input(Key::Back).unwrap();
+        rt.input(Key::Back).unwrap();
+        assert_eq!(rt.open_place(), None);
+        rt.input(Key::Right).unwrap();
+        run(&mut rt, 30);
+        snap(&rt, "career-map-3-completed");
+        assert_eq!(rt.bindings.tab, 1);
+        rt.input(Key::Accept).unwrap();
+        assert_eq!(rt.bindings.row().and_then(|r| r.icon), Some("owned"));
+        rt.input(Key::Back).unwrap();
+        rt.input(Key::Right).unwrap();
+        rt.input(Key::Right).unwrap();
+        assert_eq!(rt.bindings.tab, 2, "Locations is the last tab");
+        rt.input(Key::Accept).unwrap();
+        run(&mut rt, 30);
+        snap(&rt, "career-map-4-locations");
+        assert_eq!(rt.bindings.map_texture(), ("map_skateschool.rx2".into(), false));
+        assert_eq!(rt.input(Key::Accept).unwrap(), None, "skate.School's info panel");
+        assert_eq!(rt.bindings.option, 0);
+        assert_eq!(rt.input(Key::Accept).unwrap(), Some(Outcome::Travel(0, 0)), "skate.School: Teleport");
     }
 
     /// Ported Skate 2 / Skate 1 cities (runtime/locations-extra.json): each shows its own map

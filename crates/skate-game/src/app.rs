@@ -226,8 +226,11 @@ pub(crate) fn build(
     app.add_plugins(crate::skate1_hud::Skate1HudPlugin);
     app.add_plugins(crate::skate1_screens::Skate1ScreensPlugin);
     app.add_plugins(crate::skate1_challenge::Skate1ChallengePlugin);
+    app.add_plugins(crate::skate1_hall_of_meat::Skate1HallOfMeatPlugin);
     app.add_plugins(crate::skate1_pros::Skate1ProsPlugin);
     app.add_plugins((crate::apt_screen::ScreensPlugin, crate::intro_overlay::IntroOverlayPlugin));
+    // Skate 3's minimap (hud2/hudminimap on the career layer). Not tested in play.
+    app.add_plugins(crate::skate3_minimap::Skate3MiniMapPlugin);
     app.add_plugins((crate::online_hud::OnlineHudPlugin, crate::online_chat::OnlineChatPlugin));
     app.add_plugins(crate::online_menu::OnlineMenuPlugin);
     app.add_plugins((crate::music::MusicPlugin, crate::music_ui::MusicUiPlugin));

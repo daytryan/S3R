@@ -15,9 +15,9 @@ use bevy::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Mutex, atomic::AtomicBool},
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 use tiny_skia::{FillRule, FilterQuality, Paint, Path as Shape, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
@@ -957,7 +957,10 @@ pub(crate) fn sanitize(profile: &mut Value, stock: impl Fn(&str) -> bool) {
             if !ZONES.iter().any(|z| z.0 == zone) {
                 continue;
             }
-            let (logo, design) = (logo(entry).filter(|id| stock(id)), design(entry).filter(|t| valid(t)));
+            // Audit 11-24 (G-2): a design must also draw only library images we have (`stock` knows logos and game art),
+            // as a share code must: an unknown id was cached as missing for good, and many held up everyone's graphics.
+            let known = |t: &&str| Doc::decode_any(t).is_ok_and(|doc| doc.images().all(|id| stock(logo_id(id).as_str())));
+            let (logo, design) = (logo(entry).filter(|id| stock(id)), design(entry).filter(|t| valid(t)).filter(known));
             if logo.is_none() && design.is_none() {
                 continue;
             }
@@ -1032,23 +1035,10 @@ pub(crate) fn without_designs(profile: &mut Value) {
 
 /// Settings > Gameplay > Player Graphics: other players' creator designs.
 pub(crate) static SHOW_OTHERS: AtomicBool = AtomicBool::new(true);
-/// Session players whose designs are hidden from the Player List, by actor id.
-static HIDDEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// A session player whose designs the Player List's Hide Graphics hid (audit 11-24, G-4: kept by player_list's Shield
+/// by the proven id, so a rejoin with a new actor id keeps it).
 pub(crate) fn hidden(actor: u64) -> bool {
-    HIDDEN.lock().is_ok_and(|h| h.contains(&actor))
-}
-pub(crate) fn toggle_hidden(actor: u64) {
-    if let Ok(mut h) = HIDDEN.lock() {
-        if !h.remove(&actor) {
-            h.insert(actor);
-        }
-    }
-}
-/// Actor ids are per session.
-pub(crate) fn forget_hidden() {
-    if let Ok(mut h) = HIDDEN.lock() {
-        h.clear();
-    }
+    crate::player_list::plain(actor)
 }
 
 /// My Graphics: saved designs beside the skater profile.
@@ -1350,6 +1340,8 @@ mod tests {
             l.grouped = true;
         }
         let design = grouped.encode();
+        // Audit 11-24 (G-2): the stock ids, and the logo the design draws (a design naming an unknown image goes).
+        let stock = |id: &str| id == "aaaa" || id == logo_id(0x2c7f3817000903e4);
         assert!(valid(&design));
         let mut p = json!({
             "graphics": {
@@ -1362,7 +1354,7 @@ mod tests {
             },
             "tattoos": {"Arm": {"id": "ink", "side": 2, "angle": 999, "extra": "x"}},
         });
-        sanitize(&mut p, |id| id == "aaaa");
+        sanitize(&mut p, stock);
         // A design on every side it was on (no adjust: the side is its canvas), one stock logo.
         assert_eq!(p["graphics"], json!({"front": {"logo": "aaaa", "x": 0.5, "size": 0.5}, "back": {"design": design}, "hat": {"design": design}}));
         assert_eq!(p["tattoos"], json!({"Arm": {"id": "ink", "side": 2, "angle": 180.0}}));
@@ -1373,7 +1365,7 @@ mod tests {
             "front": {"design": design}, "back": {"design": design}, "left": {"design": design},
             "right": {"design": design, "logo": "aaaa", "x": 0.1}, "deck": {"design": design, "logo": "aaaa"},
         }});
-        sanitize(&mut four, |id| id == "aaaa");
+        sanitize(&mut four, stock);
         assert_eq!(four["graphics"].as_object().unwrap().len(), 5);
         assert_eq!(four["graphics"]["right"], json!({"design": design, "logo": "aaaa", "x": 0.1}));
         without_designs(&mut four);
@@ -1381,13 +1373,28 @@ mod tests {
         // An older profile's several stock logos: the first valid one in retail's location order; the
         // others lose the logo (and its adjust) but keep their designs.
         let mut old = json!({"graphics": {"right": {"logo": "aaaa", "design": design, "x": 0.2}, "front": {"logo": "missing"}, "left": {"logo": "aaaa", "x": 0.1}, "deck": {"logo": "aaaa"}}});
-        sanitize(&mut old, |id| id == "aaaa");
+        sanitize(&mut old, stock);
         assert_eq!(old["graphics"], json!({"left": {"logo": "aaaa", "x": 0.1}, "right": {"design": design}, "deck": {"logo": "aaaa"}}));
         // An older (version 2) design keeps its adjust until it is migrated.
         let v2 = enc(&[&[b'G', 2][..], &raw(&sample())[2..]].concat());
         let mut older = json!({"graphics": {"front": {"design": v2, "x": 0.1, "size": 2.0}}});
-        sanitize(&mut older, |_| false);
+        sanitize(&mut older, stock);
         assert_eq!(older["graphics"], json!({"front": {"design": v2, "x": 0.1, "size": 2.0}}));
+    }
+    /// Online audit 11-24 (G-2): a peer's design may name library images we lack; each was cached as missing for good
+    /// (`Designs::logos`) and a design of many held up everyone's graphics for frames. Such a design is dropped, as a
+    /// share code naming one is (`share_code::decode`).
+    #[test]
+    fn sanitize_drops_a_design_naming_images_the_library_lacks() {
+        let (logo, art) = (0x2c7f3817000903e4u64, 0x2c7f3817000100aau64);
+        let known = |id: &str| id == logo_id(logo) || id == logo_id(art);
+        let doc = |layers: Vec<Layer>| Doc { layers, ..default() }.encode();
+        let good = doc(vec![Layer::new(Art::Logo(logo), [255; 4]), Layer::new(Art::GameArt(art), [255; 4])]);
+        let fake_logo = doc(vec![Layer::new(Art::Logo(logo), [255; 4]), Layer::new(Art::Logo(0x1234), [255; 4])]);
+        let fake_art = doc(vec![Layer::new(Art::GameArt(0x5678), [255; 4])]);
+        let mut p = json!({"graphics": {"front": {"design": good}, "back": {"design": fake_logo}, "hat": {"design": fake_art}}});
+        sanitize(&mut p, known);
+        assert_eq!(p["graphics"], json!({"front": {"design": good}}));
     }
     fn to_tex([a, b]: Rows, uv: Vec2) -> Vec2 {
         Vec2::new(a.x * uv.x + a.y * uv.y + a.z, b.x * uv.x + b.y * uv.y + b.z)

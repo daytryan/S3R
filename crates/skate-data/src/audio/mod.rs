@@ -418,3 +418,14 @@ pub mod world;
 mod tests;
 #[cfg(test)]
 mod game_tests;
+
+/// Sorts after every other `audio::` test, so `--ignored audio:: --test-threads=1` ends with it:
+/// the profile of everything the run interpreted (see `game_tests::dump_profile`).
+#[cfg(test)]
+mod zz_profile {
+    #[test]
+    #[ignore = "the last of an `audio::` run, with SKATE_AUDIO_PROFILE and SKATE_AUDIO_PROFILE_OUT"]
+    fn dump() {
+        super::game_tests::dump_profile();
+    }
+}

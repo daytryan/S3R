@@ -678,6 +678,8 @@ for name, src in mission_sources.items():
     calls |= {(32, n, 0) for f in re.findall(r'PlayAnnouncerSpeech\(self\.(\w+)\[', src) for n in me.get(f, []) if n}
     calls |= {(32, n, ctx[c]) for f, c in re.findall(r'PlayContextedAnnouncerSpeech\(self\.(\w+)\[[^]]*\], vars\.(\w+)\)', src)
               for n in me.get(f, []) if n}  # an unset field (AudioAnnouncerRoundStart) plays nothing
+# The Hall of Meat card's cameraman line (0x82353F40: 0x822ab198(speech, 31, n, 0)): 816, faceplant 817, ouch 820.
+calls |= {(31, 816, 0), (31, 817, 0), (31, 820, 0)}
 speech_table = dict(kv for call in sorted(calls) for kv in speech_key(v, *call))  # None = nothing plays (kept, 4.6)
 rank_lines = sorted({l for s, l, _ in calls if len(speech_key(v, s, l, 0)) > 1})
 speech_audio = speech_files(v, {f for e in speech_table.values() if e for f in e['files']})
@@ -711,7 +713,26 @@ tutorial = {'map': 'Skate_1_San_Vanelona', 'chain': order, 'intros': INTROS, 'le
 (OUT/'subtitles.json').write_text(json.dumps(subs, indent=1), encoding='utf-8')
 (OUT/'progress.json').write_text(json.dumps(career, indent=1), encoding='utf-8')
 
+# The global teleporters (s1_teleporters.py): their rows, and their trigger boxes and destinations in the BAM stream.
+sys.path.insert(0, str(repo/'tools/pipeline/converter'))
+import s1_streams, s1_teleporters
+bam = [a.data for a in s1_streams.load_stream(s1game/'data/content/world/stream', 'BAM')
+       if a.data[:4] == b'\x89RW4' and any(True for k in (s1_teleporters.TRIGGERS, s1_teleporters.LOCATORS)
+                                          for _ in s1_teleporters.sections(a.data, k))]
+tele_rows = {n: challenge(v, n, lua=False)[0]['self'] for n in s1_teleporters.ROWS}
+tele_labels = {me[k] for me in tele_rows.values() for k in (s1_teleporters.OVERLAY, s1_teleporters.TITLE)}
+tele_labels |= {*s1_teleporters.BODIES, *s1_teleporters.MATRIX_BODIES.values(), *s1_teleporters.CHOICES}
+teleporters = s1_teleporters.export(tele_rows, s1_teleporters.triggers(bam), s1_teleporters.locators(bam),
+                                    {k: text[label_key(k)] for k in tele_labels if label_key(k) in text})
+del bam
+(OUT/'teleporters.json').write_text(json.dumps(teleporters, indent=1, ensure_ascii=False), encoding='utf-8')
+
 # ---------------------------------------------------------------- self-check
+tele = {t['name']: t for t in teleporters['teleporters']}
+door = tele['xgames_entrance']  # the city door's box holds its own spawn locator; YES lands inside the stadium
+assert [door['type'], door['icon']] == [2, 'chal_xgames'] and door['min'][0] < 458 < door['max'][0], door
+assert abs(door['to'][3][0] - 8.18) < 0.01 and abs(door['to'][3][2] - 1988.511) < 0.01 and door['to'][2][0] < -0.99, door
+assert teleporters['strings'][door['title']] == 'ENTER X GAMES', teleporters['strings']
 assert order == ['fp_u2_tutorial01', 'fp_u2_tutorial02', 'fp_u2_tutorial04', 'fp_u2_tutorial05'], order
 assert [r['name'] for r in career[100:104]] == order and career[0]['after'] == [order[-1]], 'progress.sp lessons'
 assert [r['name'] for r in career[:6]] == MISSIONS, 'progress.sp records 0-5: the window and Community Spirit'

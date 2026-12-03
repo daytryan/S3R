@@ -201,8 +201,10 @@ impl Zone {
     /// The trigger entry's `+0xC` weight: 0 in the inner `shape[0]` fraction of the box, rising
     /// to 1 at its edge.
     ///
-    /// FITTED, not the title's function: measured from the camera in two Xenia walks
-    /// (AUDIO_HANDOFF §7.8; median error 0, p90 0.18). The real function was not found.
+    /// FITTED, measured from the camera in two Xenia walks (AUDIO_HANDOFF 7.8; median error 0, p90 0.18). KEEP IT:
+    /// the title's own test (`sub_828EAA30`: the ellipsoid inside the box, height counted in its reach) was built
+    /// 11-05 and the user heard the Super Ultra Mega Park's bowl get worse ("it was better before"; ledger
+    /// .superpowers/sdd/2026-11-05-audio-1to1).
     pub fn weight(&self, p: [f32; 3]) -> f32 {
         let u = self.local(p);
         let inner = self.shape[0];
@@ -774,12 +776,21 @@ mod tests {
             g.set_u32(frame + 0xC, 1).unwrap();
             g.set_u32(frame, 1.0f32.to_bits()).unwrap();
         }
+        // World only, the player manager's sync (`sub_824F1FB0`) is skipped, so the published
+        // skater gets no per-voice node: no nearness test (`sub_824F8EF8`, which only the sync and
+        // the nodes' level updates call). Its port must not run in the skip's place (11-06).
+        let (mut syncs, mut nearness) = (0, 0);
         for _ in 0..300 {
-            rt.game_frame(1.0 / 60.0).0.unwrap();
+            let (done, trace) = rt.game_frame(1.0 / 60.0);
+            done.unwrap();
+            syncs += trace.calls.get(&0x824F_1FB0).copied().unwrap_or(0);
+            nearness += trace.calls.get(&0x824F_8EF8).copied().unwrap_or(0);
             for _ in 0..3 {
                 rt.pump_once().unwrap();
             }
         }
+        eprintln!("player sync calls {syncs}, nearness tests {nearness}");
+        assert_eq!(nearness, 0, "the player sync ran on a world-only game side");
         assert_network_matches_the_running_game(&mut rt);
     }
 

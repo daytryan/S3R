@@ -46,7 +46,8 @@ const BOOT_POLL: Duration = Duration::from_millis(5);
 /// loose `data\startup.ini` (`Host::boot` gives its empty save folder). A `boot.seed` is applied before the boot
 /// starts, so the boot's draws start from it; the answer holds the generators' state right after the seed was applied,
 /// and whether the ambient gate was closed before the boot's initial census (`Boot::ambient` off and the world already
-/// there). It gives up at its next poll once `cancel` is set, and between the stages before the polls (the collection,
+/// there). The skater starts at `boot.spawn` when its Sim cell is streamed, else at the authored spawn. It gives up at
+/// its next poll once `cancel` is set, and between the stages before the polls (the collection,
 /// the session and its start, which take most of the boot and cannot stop inside).
 pub(crate) fn boot(
     mounts: Arc<MountSet>,
@@ -58,7 +59,13 @@ pub(crate) fn boot(
     let cancelled = || -> Result<(), String> {
         if cancel.load(Ordering::Acquire) { Err("cancelled".into()) } else { Ok(()) }
     };
-    let collection = sim_collection(&mounts)?;
+    // The engine's spawn (the player's position) when its cell is in the Sim stream, else the authored F_WF_Waterfront.
+    let explicit =
+        boot.spawn.and_then(|(position, yaw)| Some((sim_collection(&mounts, position).ok()?, level(position, yaw))));
+    let (collection, spawn_policy) = match explicit {
+        Some((collection, at)) => (collection, SelectedSpawnPolicy::ExplicitHostTransform(at)),
+        None => (sim_collection(&mounts, authored_spawn(&mounts)?)?, SelectedSpawnPolicy::AuthoredSelectedLocation),
+    };
     cancelled()?;
     let terrain_spec = WorldStreamSpec::derive("BAM", None).map_err(|why| why.to_string())?;
     let mut session: Box<Session> = Box::new(SelectedLiveSession::new(mounts, data_root));
@@ -68,7 +75,7 @@ pub(crate) fn boot(
         session.diagnostic_rng_state()
     });
     let policy = SelectedControlledBootPolicy {
-        spawn_policy: SelectedSpawnPolicy::AuthoredSelectedLocation,
+        spawn_policy,
         marquee: DEFAULT_MARQUEE_ID,
         actor_flags: 1,
         capsule_resource_allocated: true,
@@ -169,16 +176,29 @@ pub(crate) fn tick(session: &mut Session, pad: &mut HostPad) -> Result<(), Strin
     }
 }
 
-/// The high-detail Sim collection around the authored spawn, which the boot streams in first.
-fn sim_collection(mounts: &MountSet) -> Result<CollectionId, String> {
-    let read = |path: &str| mounts.read_path(path).map_err(|why| format!("{path}: {why}"));
-    let locations = LocationTable::parse(&read(SIM_LOCATIONS_PATH)?).map_err(|why| why.to_string())?;
-    let position = locations
+fn read(mounts: &MountSet, path: &str) -> Result<Vec<u8>, String> {
+    mounts.read_path(path).map_err(|why| format!("{path}: {why}"))
+}
+
+/// The authored spawn's position (`selected_spawn_location`, F_WF_Waterfront).
+fn authored_spawn(mounts: &MountSet) -> Result<[f32; 3], String> {
+    let locations = LocationTable::parse(&read(mounts, SIM_LOCATIONS_PATH)?).map_err(|why| why.to_string())?;
+    Ok(locations
         .find(selected_spawn_location())
         .ok_or_else(|| format!("the spawn {} is not in BAM_Sim.loc", selected_spawn_location()))?
-        .position();
+        .position())
+}
+
+/// The port's root at `position` facing `yaw`: `diagnostic_travel`'s matrix (rows x, y, z, position).
+fn level(position: [f32; 3], yaw: f32) -> [f32; 16] {
+    let (sin, cos) = yaw.sin_cos();
+    [cos, 0.0, -sin, 0.0, 0.0, 1.0, 0.0, 0.0, sin, 0.0, cos, 0.0, position[0], position[1], position[2], 1.0]
+}
+
+/// The high-detail Sim collection around `position`, which the boot streams in first.
+fn sim_collection(mounts: &MountSet, position: [f32; 3]) -> Result<CollectionId, String> {
     let filename = high_detail_collection_filename("Sim", position);
-    let map = CollectionMap::parse(&read(SIM_COLLECTION_MAP_PATH)?).map_err(|why| why.to_string())?;
+    let map = CollectionMap::parse(&read(mounts, SIM_COLLECTION_MAP_PATH)?).map_err(|why| why.to_string())?;
     map.collections
         .iter()
         .find(|entry| entry.filename == filename)

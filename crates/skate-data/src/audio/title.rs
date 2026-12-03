@@ -325,6 +325,12 @@ pub const SKATE1_BEDS: &str = "private/skate1-audio";
 /// Marks a Skate 1 bed in [`Beds`], as [`SKATE2`] does a Skate 2 one.
 const SKATE1: u32 = 1 << 30;
 
+/// Not retail (user 12-02: "the skate 1 world ambience doesnt seem to be present"): Skate 1's beds play 4x (+12 dB).
+/// Its recordings are 12 dB under Skate 2's and 3's (median RMS -39 dB against -27 dB over the decoded beds), and the
+/// gain Skate 1's own mixer gave them is UNTRACED: standing at its spawn the city measured -57 dB at the PC's output
+/// against -40 dB at University's and New San Vanelona's, the same in build 12.
+const SKATE1_BED_LEVEL: f32 = 4.;
+
 /// The converted Skate 1 and Skate 2 cities' names (their districts in their `world-audio.json`).
 pub const SKATE1_MAP: &str = "Skate_1_San_Vanelona";
 pub const SKATE2_MAP: &str = "New_San_Vanelona";
@@ -472,7 +478,8 @@ fn ambience_streams(roots: &[PathBuf]) -> Result<(PathBuf, eb::Archive), String>
 }
 
 /// The PCM of the Skate 3 bed whose resident `.snr` header is `header`: with its `.sns` blocks from `ambience.big`,
-/// decoded whole through the PCM cache. None where the title has no blocks for it (skipped, as ever).
+/// decoded whole through the PCM cache and played from that file (catalog::decode_title_bank). None where the title has
+/// no blocks for it (skipped, as ever).
 fn skate3_bed(
     resident: &[u8],
     header: &eb::Entry,
@@ -754,7 +761,9 @@ fn old_bed(
     let own = volume(world.classes.get("aud_wp_ambiences")?, bed_key(world, bed)?).filter(|v| *v > 0.)?;
     let loudest = rows.order.iter().filter(|k| field_u32(rows, **k, BED) == Some(bed)).filter_map(|k| volume(rows, *k));
     let boost = loudest.fold(own, f32::max) / own;
-    Some((bed | flag, volume(rows, row)? / own / boost, boost))
+    // The level rides on the PCM boost only: the gain still cuts to this row's volume, now of the louder bed.
+    let level = if flag == SKATE1 { SKATE1_BED_LEVEL } else { 1. };
+    Some((bed | flag, volume(rows, row)? / own / boost, boost * level))
 }
 
 /// The thread that decodes beds off the audio worker (through the PCM cache): Skate 1's and 2's as [`Beds::old_key`]
@@ -809,19 +818,13 @@ fn loader(assets: PathBuf) -> (std::sync::mpsc::Sender<(u32, f32)>, std::sync::m
     (requests, done)
 }
 
-/// `pcm` with every sample scaled by `boost` (saturating), its loop kept.
+/// `pcm` with every sample scaled by `boost` (saturating), its loop kept: scaled as it is read when it plays from its
+/// PCM-cache file, else a scaled copy.
 fn boosted(pcm: skate_audio_core::pcm::CachedPcm, boost: f32) -> Result<skate_audio_core::pcm::CachedPcm, String> {
     if boost == 1. {
         return Ok(pcm);
     }
-    let source = &pcm.source;
-    let samples: std::sync::Arc<[i16]> =
-        source.samples().iter().map(|s| (f32::from(*s) * boost).round().clamp(-32768., 32767.) as i16).collect();
-    let mut scaled = skate_audio_core::pcm::PcmSource::new(samples, source.channels()).map_err(|e| e.to_string())?;
-    if let Some((start, end)) = source.loop_range() {
-        scaled = scaled.with_loop(start, end).map_err(|e| e.to_string())?;
-    }
-    Ok(skate_audio_core::pcm::CachedPcm { source: scaled, sample_rate: pcm.sample_rate })
+    Ok(skate_audio_core::pcm::CachedPcm { source: pcm.source.boosted(boost), sample_rate: pcm.sample_rate })
 }
 
 /// A Skate 1 or 2 bed's `.snr` name, header and `.sns` blocks in `dir`, by its `NN_` prefix.
@@ -855,7 +858,10 @@ mod tests {
             let live = super::shared_decode(name, b"bank bytes", decode).unwrap();
             let export = super::shared_decode(name, b"bank bytes", decode).unwrap();
             assert_eq!(decodes.get(), 1, "{name}: decoded once");
-            assert!(std::sync::Arc::ptr_eq(live[0].1.source.samples(), export[0].1.source.samples()), "{name}");
+            assert!(
+                std::sync::Arc::ptr_eq(live[0].1.source.samples().unwrap(), export[0].1.source.samples().unwrap()),
+                "{name}"
+            );
             // Other bytes under the same name are another bank.
             let other = super::shared_decode(name, b"other bytes", decode).unwrap();
             assert_eq!(decodes.get(), 2);
@@ -957,8 +963,9 @@ mod tests {
         };
         let skate1 = world(rows(), "Skate_1_San_Vanelona", tiles.clone());
         let at = |painter, game, x, z| super::old_bed(painter, game, &skate3, x, z);
-        close(at(&skate1, super::OldGame::Skate1, -10., -10.).unwrap(), (1 | super::SKATE1, 1.0, 1.25));
-        close(at(&skate1, super::OldGame::Skate1, -10., 10.).unwrap(), (1 | super::SKATE1, 0.7, 1.25));
+        // Skate 1's beds also play SKATE1_BED_LEVEL (4x) louder: on the PCM, the gains as Skate 2's.
+        close(at(&skate1, super::OldGame::Skate1, -10., -10.).unwrap(), (1 | super::SKATE1, 1.0, 5.0));
+        close(at(&skate1, super::OldGame::Skate1, -10., 10.).unwrap(), (1 | super::SKATE1, 0.7, 5.0));
         assert_eq!(at(&skate1, super::OldGame::Skate1, 10., 0.), None, "unpainted");
         assert_eq!(at(&skate1, super::OldGame::Skate1, 100., 0.), None, "outside every tile");
         let skate2 = world(rows(), "New_San_Vanelona", tiles);
@@ -1023,5 +1030,85 @@ mod tests {
         let seconds = pcm.source.frames() as f32 / 48_000.0;
         eprintln!("{name}: {seconds:.1}s, {} channels", header.channels());
         assert!(seconds > 60.0, "{name}: {seconds}s");
+    }
+
+    /// 11-07 memory: a bed plays from its mapped PCM-cache file instead of a copy in memory (Skate 2's city held 1.06 GB of
+    /// them). Every Skate 1 and 2 bed, mapped, reads what a fresh decode holds, boosted as the copy was (every frame at
+    /// both ends, every 101st between).
+    #[test]
+    #[ignore = "needs an installation: SKATE_ASSETS=<inst>/assets (skate2port/old_ambience.py run); fills the PCM cache"]
+    fn a_mapped_bed_reads_what_its_decoded_copy_held() {
+        let Some(assets) = std::env::var_os("SKATE_ASSETS").map(std::path::PathBuf::from) else { return };
+        let cache = super::pcm_cache();
+        let mut checked = 0;
+        for dir in [super::SKATE1_BEDS, super::SKATE2_BEDS] {
+            for bed in 0..32u32 {
+                let Some((name, head, blocks)) = super::bed_files(&assets.join(dir), &format!("{bed:02}_")) else { continue };
+                let stream = super::resident_stream(&head, &blocks);
+                let mapped = super::super::catalog::decode_title_bank(&name, &stream, cache.as_deref()).unwrap();
+                let decoded = super::super::catalog::decode_title_bank(&name, &stream, None).unwrap();
+                let ([(at, mapped)], [(decoded_at, decoded)]) = (&mapped[..], &decoded[..]) else { panic!("{name}") };
+                assert!(mapped.source.samples().is_none(), "{name}: read from the file, not copied");
+                assert_eq!(
+                    (at, mapped.sample_rate, mapped.source.frames(), mapped.source.loop_range()),
+                    (decoded_at, decoded.sample_rate, decoded.source.frames(), decoded.source.loop_range()),
+                    "{name}"
+                );
+                for boost in [1.0f32, 1.37] {
+                    let m = super::boosted(mapped.clone(), boost).unwrap().source;
+                    let d = super::boosted(decoded.clone(), boost).unwrap().source;
+                    let frames = m.frames();
+                    let ends = frames.saturating_sub(50_000);
+                    let picks = (0..frames.min(50_000)).chain((50_000..ends).step_by(101)).chain(ends..frames);
+                    for frame in picks {
+                        for channel in 0..usize::from(m.channels()) {
+                            assert_eq!(m.sample(frame, channel), d.sample(frame, channel), "{name} x{boost} {frame}/{channel}");
+                        }
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 25, "{checked} beds checked");
+    }
+
+    /// 11-07 memory: a sound bank plays from its mapped PCM-cache file too (130-180 MB of them a city). The player's
+    /// banks, mapped, play what a fresh decode holds, every sample, and so do the tails a play with a start time takes
+    /// (grain::host::seek).
+    #[test]
+    #[ignore = "needs an installation: SKATE_ASSETS=<inst>/assets; fills the PCM cache"]
+    fn a_mapped_bank_plays_what_a_fresh_decode_does() {
+        let Some(assets) = std::env::var_os("SKATE_ASSETS").map(std::path::PathBuf::from) else { return };
+        let cache = super::pcm_cache();
+        let mut files = super::files(super::roots(&assets));
+        let mut checked = 0;
+        for name in super::super::catalog::PLAYER_BANKS {
+            let Some(bytes) = (files.read)(&format!("data/audio/{name}")) else { continue };
+            let mapped = super::super::catalog::decode_title_bank(name, &bytes, cache.as_deref()).unwrap();
+            let decoded = super::super::catalog::decode_title_bank(name, &bytes, None).unwrap();
+            assert_eq!(mapped.len(), decoded.len(), "{name}");
+            if mapped.is_empty() {
+                continue; // Common.abk: nothing it holds decodes as a sample, either way
+            }
+            for ((at, m), (decoded_at, d)) in mapped.iter().zip(&decoded) {
+                let (m, d) = (&m.source, &d.source);
+                assert!(m.samples().is_none(), "{name}@{at}: read from the file, not copied");
+                assert_eq!(
+                    (at, m.frames(), m.loop_range(), m.channels()),
+                    (decoded_at, d.frames(), d.loop_range(), d.channels()),
+                    "{name}"
+                );
+                for start in [0, 1, m.frames() / 2, m.frames().saturating_sub(1)].into_iter().filter(|s| *s < m.frames()) {
+                    let (m, d) = (m.tail(start).unwrap(), d.tail(start).unwrap());
+                    for frame in 0..m.frames() {
+                        for channel in 0..usize::from(m.channels()) {
+                            assert_eq!(m.sample(frame, channel), d.sample(frame, channel), "{name}@{at}+{start}: {frame}/{channel}");
+                        }
+                    }
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked >= 10, "{checked} banks checked");
     }
 }

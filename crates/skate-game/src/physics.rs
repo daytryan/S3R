@@ -57,6 +57,7 @@ mod grind_chromosome;
 mod grind_host;
 mod grind_materials;
 mod grind_names;
+mod rail_end_lips;
 mod ground_animation;
 mod ground_exit;
 mod ground_phase;
@@ -76,6 +77,7 @@ pub(crate) mod riders;
 mod revert_state;
 mod settings;
 mod skeleton_grind_air;
+mod follow_path;
 mod skitch;
 mod slide_state;
 mod teleport_state;
@@ -143,6 +145,9 @@ pub(crate) struct GamePhysics {
     /// Unrideable (surface 6) requests the teleport: TU3 82DB80C8/82DB81CC and Skate 2's ConsiderSurface (s2.bin
     /// 82332F80, `stb 1,0x3B`), whose New San Vanelona water is surface 6. Off on Skate 1's map (s1.bin unchecked).
     pub(crate) unrideable: bool,
+    /// The Skate 1/2 maps: a grinding board climbs a low lip at the end of a rail instead of catching on it
+    /// (rail_end_lips; not retail, user bug 11-07).
+    pub(crate) lip_step: bool,
 }
 
 /// Cross-phase records for the current fixed tick. Subsystems retain their
@@ -288,6 +293,11 @@ impl GamePhysics {
         self.props.reset(&mut self.world, &mut self.offboard_grab_scene.objects.objects, inside);
     }
 
+    /// The DMOs a Skate 3 leader at `ai` weighs ([`props::Props::avoidable`]).
+    pub(crate) fn avoidable_props(&self, ai: Vec3) -> Vec<crate::skate3_avoider::Obstacle> {
+        self.props.avoidable(ai)
+    }
+
     /// G8: the running lesson's DMOs, (instance id, centre).
     pub(crate) fn tutorial_dmos(&self) -> impl Iterator<Item = (u64, Vec3)> + '_ {
         self.props.dmos()
@@ -419,7 +429,7 @@ impl GamePhysics {
         //their movable props (one query mesh, assembly and object each); never
         //infer those identities from triangle/mesh IDs.
         // G8: other maps load only the Skate 2 tutorial's own DMOs (dmos.json), props on or off.
-        let (world, props, objects, bindings) = match map {
+        let (world, mut props, objects, bindings) = match map {
             Some(map) if props::enabled() && crate::retail_render::RetailScene::for_map(map) => {
                 props::Props::load(asset_root, map, world, settings.floor_material)?
             }
@@ -431,6 +441,10 @@ impl GamePhysics {
                 Vec::new(),
             ),
         };
+        // P10r (lead 11-08 "feed drawn"): every DMO the district draws, for a Skate 3 leader's avoider, props on or off.
+        if let Some(map) = map.filter(|m| crate::retail_render::RetailScene::for_map(m)) {
+            props.set_drawn(asset_root, &map.name);
+        }
         // A trip to a spot is a game teleport (the Teleporter's cross-district command-3 job probes, 0x82597a70 ->
         // 0x82598428): grounded in the finished world, props included, as a same-map travel_to is (on its board).
         if let Some(at) = at {
@@ -453,6 +467,9 @@ impl GamePhysics {
         let processed_flags_2468 = 0x2000;
         let riding = RidingOutputs::load(&data, &board, processed_flags_2468)?;
         let (query, retention) = ground::query_settings();
+        let old_map = map.is_some_and(|m| {
+            skate_data::audio::title::OldGame::of(&m.name).is_some() || m.name.starts_with("Skate_2_")
+        });
         Ok(Self {
             network_proxies: network::Proxies::default(),
             network_active: false,
@@ -477,10 +494,9 @@ impl GamePhysics {
             board_wiping_out: false,
             trainer: Default::default(),
             camera: Default::default(),
-            water: !map.is_some_and(|m| {
-                skate_data::audio::title::OldGame::of(&m.name).is_some() || m.name.starts_with("Skate_2_")
-            }),
+            water: !old_map,
             unrideable: !map.is_some_and(|m| m.name == skate_data::audio::title::SKATE1_MAP),
+            lip_step: old_map,
         })
     }
 
@@ -591,6 +607,9 @@ mod map_startup;
 #[cfg(test)]
 #[path = "tests/mode_harness.rs"]
 pub(crate) mod mode_harness;
+#[cfg(test)]
+#[path = "tests/rail_ends.rs"]
+mod rail_ends;
 
 pub(crate) struct PhysicsPlugin;
 impl Plugin for PhysicsPlugin {
@@ -748,6 +767,15 @@ impl GamePhysics {
             grind::post(self, skater)?;
         }
         wipeout::check_after_physics(self, skater)?;
+        // PhysicsGround's and SlideGround's PostPhysics 0x82D387A8 after its wipeout check; FollowPath's 0x82D43190.
+        if matches!(
+            skater.player_state.current(),
+            skate_core::player::state::PhysicalStateId::PhysicsGround
+                | skate_core::player::state::PhysicalStateId::SlideGround
+                | skate_core::player::state::PhysicalStateId::FollowPath
+        ) {
+            follow_path::board_path(self, skater);
+        }
         offboard::post_physics::advance(self, skater)?;
         let compression = skater.skeleton_output.average_compressions(&self.board);
         render_pose::publish(self, skater, compression)?;

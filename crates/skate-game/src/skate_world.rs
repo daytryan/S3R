@@ -318,8 +318,9 @@ struct BuiltCollision {
 type ConvertedCluster = (Vec<WorldTriangle>, Vec<(usize, Bounds)>);
 
 impl BuiltCollision {
-    fn push(&mut self, cluster: &[skate_data::retail_collision::RetailTriangle], (triangles, runs): ConvertedCluster) {
-        self.packed_surfaces.extend(cluster.iter().map(|t| t.surface));
+    fn push(&mut self, (triangles, runs): ConvertedCluster) {
+        // Each kept triangle's surface (its tag): convert_cluster leaves zero-area ones out.
+        self.packed_surfaces.extend(triangles.iter().map(|t| t.tag as u16));
         let mut start = self.triangles.len();
         self.triangles.extend(triangles);
         for (len, bounds) in runs {
@@ -394,14 +395,15 @@ fn retail_collision_parts(
     let mut queued = 0;
     let flush = |built: &mut BuiltCollision, pending: &mut Vec<Vec<skate_data::retail_collision::RetailTriangle>>| -> Result<(), String> {
         let converted = on_workers(pending, |cluster: &Vec<_>| convert_cluster(cluster, material));
-        for (cluster, converted) in pending.drain(..).zip(converted) {
-            built.push(&cluster, converted?);
+        pending.clear();
+        for converted in converted {
+            built.push(converted?);
         }
         Ok(())
     };
     let visited = skate_data::retail_collision::visit_clusters(archive, |_, cluster| {
         if batch == 0 {
-            built.push(cluster, convert_cluster(cluster, material)?);
+            built.push(convert_cluster(cluster, material)?);
             return Ok(());
         }
         pending.push(cluster.to_vec());
@@ -443,18 +445,24 @@ fn convert_cluster(
                 // the unit has no edge data; the mesh sidedness is not read.
                 None => (0x1e1, [-1.; 3]),
             };
-            triangles.push(
-                WorldTriangle::from_vertices(
-                    source.points.map(|p| Vector3::new(p[0], p[1], p[2])),
-                    material,
-                    u32::from(source.surface),
-                    flags,
-                    cosines,
-                    0.,
-                )
-                .ok_or("Invalid RWCM collision triangle")?,
+            let built = WorldTriangle::from_vertices(
+                source.points.map(|p| Vector3::new(p[0], p[1], p[2])),
+                material,
+                u32::from(source.surface),
+                flags,
+                cosines,
+                0.,
             );
             cursor += 1;
+            match built {
+                Some(triangle) => triangles.push(triangle),
+                // Zero area (Skate 1 ships 42: three points on a line): nothing can touch it.
+                None if source.points.iter().flatten().all(|v| v.is_finite()) => {}
+                None => return Err("Invalid RWCM collision triangle".into()),
+            }
+        }
+        if triangles.len() == start {
+            continue;
         }
         let bounds = Bounds::from_points(triangles[start..].iter().flat_map(|t| t.vertices))
             .ok_or("Invalid RWCM cluster bounds")?;
@@ -666,7 +674,8 @@ fn fitting_spot(world: &BoardWorld, at: &[[f32; 4]; 4], face: f32) -> Option<([f
 }
 
 /// [`travel_ground`]'s spot over a hole: the flat face near `target` that costs least in metres moved plus metres up or
-/// down, probed on rings 0.5 m apart out to 10 m, each from 2 m over the target to 3 m under it. Flat: ground 0.6 m out
+/// down, probed on rings 0.5 m apart out to 20 m (Skate 1's own collision: a lobby slot 11 m past its structure's
+/// ground), each from 2 m over the target to 3 m under it. Flat: ground 0.6 m out
 /// all round, within 0.1 m of the spot's, so the board isn't left on the hole's edge (a skater put on the nearest ground
 /// teetered there and fell), and nothing over it for 2 m. A walkable face's centre (supported_spawn) can sit on a roof
 /// over the hole, which the skater rolls off and falls 70 m. Never water, Unrideable or InstantBail (physics surfaces 12,
@@ -684,7 +693,7 @@ fn nearest_ground(world: &BoardWorld, [x, y, z]: [f32; 3]) -> Option<[f32; 3]> {
         }) && world.query_thin_line(Vector3::new(px, face + 0.05, pz), Vector3::new(px, face + 2., pz)).is_ok_and(|hit| hit.is_none())
     };
     let mut best: Option<(f32, [f32; 3])> = None;
-    for ring in 0..=20u32 {
+    for ring in 0..=40u32 {
         let r = ring as f32 * 0.5;
         let points = (8 * ring).max(1);
         for k in 0..points {
@@ -876,16 +885,18 @@ fn render_groups(
     geometry: &skate_data::skate_map::Geometry,
     material_ids: &[usize],
 ) -> Vec<(usize, Vec<u32>)> {
-    let mut lookup = HashMap::new();
+    let _span = info_span!("render_groups").entered();
+    // Boot speed 11-04: a slot per material id instead of a hash lookup per triangle (8.2M on New San Vanelona).
+    let mut lookup = vec![usize::MAX; material_ids.iter().max().map_or(0, |&m| m + 1)];
     let mut groups: Vec<(usize, Vec<u32>)> = Vec::new();
     for tri in geometry.indices.chunks_exact(3) {
         let material = material_ids[geometry.vertices[tri[0] as usize].material as usize - 1];
-        let group = *lookup.entry(material).or_insert_with(|| {
-            let index = groups.len();
+        let slot = &mut lookup[material];
+        if *slot == usize::MAX {
+            *slot = groups.len();
             groups.push((material, Vec::new()));
-            index
-        });
-        groups[group].1.extend_from_slice(tri);
+        }
+        groups[*slot].1.extend_from_slice(tri);
     }
     groups
 }
@@ -1071,9 +1082,24 @@ fn consolidated_groups_with(
 /// 64-256 m cost more in draw count than they saved (New San Vanelona 60k batches).
 const CELL: f32 = 512.;
 fn split_large(map: &SkateMap, groups: Vec<RenderGroup>) -> Vec<RenderGroup> {
-    let position = |i: u32| Vec3::from_array(map.geometry.vertices[i as usize].position);
+    let _span = info_span!("split_large").entered();
+    // Boot speed 11-04: each batch splits on its own, so they split on the load workers; the order stays.
+    let pieces = on_workers(&groups, |group| split_cells(map, group));
     let mut out = Vec::with_capacity(groups.len());
-    for group in groups {
+    for (group, cells) in groups.into_iter().zip(pieces) {
+        match cells {
+            Some(cells) => out.extend(cells),
+            None => out.push(group),
+        }
+    }
+    out
+}
+/// `group` cut into CELL-wide cells in first-seen order; None when it stays whole (blended, generated tangents, or
+/// already within a cell).
+fn split_cells(map: &SkateMap, group: &RenderGroup) -> Option<Vec<RenderGroup>> {
+    let position = |i: u32| Vec3::from_array(map.geometry.vertices[i as usize].position);
+    let mut out = Vec::new();
+    {
         let m = &map.materials[group.material];
         let blended = group
             .retail
@@ -1089,8 +1115,7 @@ fn split_large(map: &SkateMap, groups: Vec<RenderGroup>) -> Vec<RenderGroup> {
                 (lo.min(position(i)), hi.max(position(i)))
             });
         if blended || generated_tangents || (max.x - min.x).max(max.z - min.z) <= CELL {
-            out.push(group);
-            continue;
+            return None;
         }
         let mut cells = HashMap::new();
         for tri in group.indices.chunks_exact(3) {
@@ -1109,7 +1134,7 @@ fn split_large(map: &SkateMap, groups: Vec<RenderGroup>) -> Vec<RenderGroup> {
             out[slot].indices.extend_from_slice(tri);
         }
     }
-    out
+    Some(out)
 }
 
 /// The reference RW mesh compiler's 1 mm vertex welding: shared positions and
@@ -1869,6 +1894,113 @@ enum Corner {
     Index(u32),
     Bits(([u32; 10], u32, Option<[u32; 2]>, Option<[u8; 4]>)),
 }
+/// One batch's mesh and bounds: its vertices reindexed (welded under SKATE_FPS_WELD), both UV sets, the decal colour and
+/// the tangents its shading reads. Only reads the map, so batches build on the load workers (boot speed 11-04).
+fn batch_mesh(map: &SkateMap, atlas: &lightmap_atlas::Atlas, group: &RenderGroup, unified_layout: bool) -> (Mesh, bevy::camera::primitives::Aabb) {
+    // Reindex each batch, preserving authored normals and both UV sets. FPS pass 10-23 (SKATE_FPS_WELD): one
+    // vertex per distinct set of attribute bits, so a corner written once per triangle (Skate 1 San Vanelona
+    // ran ~2.6 vertex shaders a triangle) is shaded once; triangle order and every corner's values stay.
+    // Generated tangents keep one vertex per source index: mikktspace's output depends on the sharing.
+    let (indices, retail, tangent_mode) = (&group.indices, &group.retail, group.tangents);
+    let m = &map.materials[group.material];
+    let weld = crate::config::perf_on("SKATE_FPS_WELD") && tangent_mode != 1;
+    let mut remap = HashMap::new();
+    let mut vertices = Vec::new();
+    let local: Vec<u32> = indices
+        .iter()
+        .map(|&index| {
+            let v = &map.geometry.vertices[index as usize];
+            let key = if weld { Corner::Bits(corner_bits(v)) } else { Corner::Index(index) };
+            *remap.entry(key).or_insert_with(|| {
+                let id = vertices.len() as u32;
+                vertices.push(v);
+                id
+            })
+        })
+        .collect();
+    // Static batches never change their mesh, so they carry their own bounds (NoAutoAabb). A per-frame mesh
+    // write elsewhere (Skate 1's minimap) then no longer has calculate_bounds and material specialization
+    // re-check every map batch (perf 10-10 B2a, ~0.85 ms a frame on Skate 1).
+    let bounds = bevy::camera::primitives::Aabb::enclosing(vertices.iter().map(|v| Vec3::from_array(v.position)))
+        .unwrap_or_default();
+    let mut mesh = Mesh::new(
+        bevy::mesh::PrimitiveTopology::TriangleList,
+        RenderAssetUsages::RENDER_WORLD,
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vertices.iter().map(|v| v.position).collect::<Vec<_>>(),
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_NORMAL,
+        vertices.iter().map(|v| v.normal).collect::<Vec<_>>(),
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_UV_0,
+        vertices.iter().map(|v| v.uv).collect::<Vec<_>>(),
+    )
+    .with_inserted_attribute(
+        Mesh::ATTRIBUTE_UV_1,
+        vertices
+            .iter()
+            .map(|v| atlas.uv((v.material as usize).saturating_sub(1), v.lightmap_uv))
+            .collect::<Vec<_>>(),
+    )
+    .with_inserted_indices(bevy::mesh::Indices::U32(local));
+    // perf 10-19 (SKATE_UNIFIED_LAYOUT): every retail batch has one vertex layout (position, normal, both UVs,
+    // tangent, colour), so the mesh allocator keeps them in one slab class and their draws multi-draw
+    // together. retail_world.wgsl reads the colour only under samples_decal_uv and takes a zero tangent's
+    // derivative frame (mesh_tangent_local_to_world passes zero through). PBR fallbacks keep theirs: Bevy's
+    // pbr_fragment.wgsl replaces base colour with a vertex colour, and its VERTEX_TANGENTS skips the
+    // back-face normal flip (pbr_functions.wgsl prepare_world_normal).
+    let unified = unified_layout && retail.is_some();
+    let zeros = || vec![[0f32; 4]; vertices.len()];
+    // Vertex colours carry retail decal coordinates, never PBR tint.
+    let decal = retail.as_ref().is_some_and(|m| m.samples_decal_uv());
+    if unified && !decal {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, zeros());
+    } else if decal {
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_COLOR,
+            vertices
+                .iter()
+                .map(|v| {
+                    let uv = v.decal_uv.unwrap_or(v.uv);
+                    [uv[0], uv[1], 0., 1.]
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    // A unified framed batch may hold frameless sources (consolidated_groups_with): zero where none.
+    if vertices.iter().all(|v| v.tangent_frame.is_some()) || (unified && tangent_mode == 0) {
+        let tangents: Vec<[f32; 4]> = vertices
+            .iter()
+            .map(|v| {
+                v.tangent_frame.map_or([0.; 4], |frame| {
+                    let frame = frame.map(|b| (b as i8 as f32 / 127.).max(-1.));
+                    let binormal = Vec3::new(frame[0], frame[1], frame[2]);
+                    let tangent = binormal.cross(Vec3::from_array(v.normal)) * frame[3];
+                    [tangent.x, tangent.y, tangent.z, frame[3]]
+                })
+            })
+            .collect();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
+    } else if m.textures[2] != 0 {
+        if let Err(error) = mesh.generate_tangents() {
+            warn!("SKATE material {} tangent generation: {error}", m.name);
+            if unified {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, zeros());
+            }
+        }
+    } else if unified {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, zeros());
+    }
+    if retail.is_some() && crate::config::perf_on("SKATE_PACK_VERTICES") {
+        pack_retail_vertices(&mut mesh);
+    }
+    (mesh, bounds)
+}
+
 fn corner_bits(v: &skate_data::skate_map::Vertex) -> ([u32; 10], u32, Option<[u32; 2]>, Option<[u8; 4]>) {
     let [p, n, uv, lm] = [&v.position[..], &v.normal[..], &v.uv[..], &v.lightmap_uv[..]];
     let mut bits = [0; 10];
@@ -1990,20 +2122,31 @@ pub(crate) fn spawn_instances(
         // perf 11-01 (SKATE_SHADOW_PROXIES=1, off by default): opaque static batches cast through 64 m position-only
         // proxies (retail_shadow_geometry.rs).
         let mut shadows = shadow_geometry::enabled().then(shadow_geometry::ShadowGeometry::default);
+        let godray = |material: usize| {
+            definitions.parsed[material].as_ref().filter(|d| d.shader == crate::retail_render::godray::SHADER)
+        };
+        // Boot speed 11-04: the batches' meshes (New San Vanelona: 17,499 of them, 8.7 s on this thread) build on the
+        // load workers, in order; handles and entities are made here as before.
+        let built = info_span!("batch_meshes").in_scope(|| {
+            on_workers(&groups, |(_, group)| godray(group.material).is_none().then(|| batch_mesh(map, &atlas, group, unified_layout)))
+        });
         for (
-            instance,
-            RenderGroup {
-                material: material_index,
-                indices,
-                retail,
-                tangents: tangent_mode,
-            },
-        ) in groups
+            (
+                instance,
+                RenderGroup {
+                    material: material_index,
+                    indices,
+                    retail,
+                    tangents: _,
+                },
+            ),
+            mesh,
+        ) in groups.into_iter().zip(built)
         {
             textures.pump();
             let m = &map.materials[material_index];
             // Bug 10-25 #36: Skate 2's godray.spotlight beams add in their own pass (retail_godray.rs), not as a batch.
-            if let Some(d) = definitions.parsed[material_index].as_ref().filter(|d| d.shader == crate::retail_render::godray::SHADER) {
+            if let Some(d) = godray(material_index) {
                 let texture = d.bindings.get("diffuse").map_or(m.textures[0], |b| b.texture);
                 // Role 3: the retail diffuse's (linear, mipped, repeating), as Definition::build fetches it.
                 if let Some(diffuse) = textures.request(texture, 3) {
@@ -2017,106 +2160,8 @@ pub(crate) fn spawn_instances(
                 }
                 continue;
             }
-            // Reindex each batch, preserving authored normals and both UV sets. FPS pass 10-23 (SKATE_FPS_WELD): one
-            // vertex per distinct set of attribute bits, so a corner written once per triangle (Skate 1 San Vanelona
-            // ran ~2.6 vertex shaders a triangle) is shaded once; triangle order and every corner's values stay.
-            // Generated tangents keep one vertex per source index: mikktspace's output depends on the sharing.
-            let weld = crate::config::perf_on("SKATE_FPS_WELD") && tangent_mode != 1;
-            let mut remap = HashMap::new();
-            let mut vertices = Vec::new();
-            let local: Vec<u32> = indices
-                .iter()
-                .map(|&index| {
-                    let v = &map.geometry.vertices[index as usize];
-                    let key = if weld { Corner::Bits(corner_bits(v)) } else { Corner::Index(index) };
-                    *remap.entry(key).or_insert_with(|| {
-                        let id = vertices.len() as u32;
-                        vertices.push(v);
-                        id
-                    })
-                })
-                .collect();
-            // Static batches never change their mesh, so they carry their own bounds (NoAutoAabb). A per-frame mesh
-            // write elsewhere (Skate 1's minimap) then no longer has calculate_bounds and material specialization
-            // re-check every map batch (perf 10-10 B2a, ~0.85 ms a frame on Skate 1).
-            let bounds = bevy::camera::primitives::Aabb::enclosing(vertices.iter().map(|v| Vec3::from_array(v.position)))
-                .unwrap_or_default();
-            let mut mesh = Mesh::new(
-                bevy::mesh::PrimitiveTopology::TriangleList,
-                RenderAssetUsages::RENDER_WORLD,
-            )
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_POSITION,
-                vertices.iter().map(|v| v.position).collect::<Vec<_>>(),
-            )
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_NORMAL,
-                vertices.iter().map(|v| v.normal).collect::<Vec<_>>(),
-            )
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_UV_0,
-                vertices.iter().map(|v| v.uv).collect::<Vec<_>>(),
-            )
-            .with_inserted_attribute(
-                Mesh::ATTRIBUTE_UV_1,
-                vertices
-                    .iter()
-                    .map(|v| atlas.uv((v.material as usize).saturating_sub(1), v.lightmap_uv))
-                    .collect::<Vec<_>>(),
-            )
-            .with_inserted_indices(bevy::mesh::Indices::U32(local));
-            // perf 10-19 (SKATE_UNIFIED_LAYOUT): every retail batch has one vertex layout (position, normal, both UVs,
-            // tangent, colour), so the mesh allocator keeps them in one slab class and their draws multi-draw
-            // together. retail_world.wgsl reads the colour only under samples_decal_uv and takes a zero tangent's
-            // derivative frame (mesh_tangent_local_to_world passes zero through). PBR fallbacks keep theirs: Bevy's
-            // pbr_fragment.wgsl replaces base colour with a vertex colour, and its VERTEX_TANGENTS skips the
-            // back-face normal flip (pbr_functions.wgsl prepare_world_normal).
-            let unified = unified_layout && retail.is_some();
-            let zeros = || vec![[0f32; 4]; vertices.len()];
-            // Vertex colours carry retail decal coordinates, never PBR tint.
-            let decal = retail.as_ref().is_some_and(|m| m.samples_decal_uv());
-            if unified && !decal {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, zeros());
-            } else if decal {
-                mesh.insert_attribute(
-                    Mesh::ATTRIBUTE_COLOR,
-                    vertices
-                        .iter()
-                        .map(|v| {
-                            let uv = v.decal_uv.unwrap_or(v.uv);
-                            [uv[0], uv[1], 0., 1.]
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-            // A unified framed batch may hold frameless sources (consolidated_groups_with): zero where none.
-            if vertices.iter().all(|v| v.tangent_frame.is_some()) || (unified && tangent_mode == 0) {
-                let tangents: Vec<[f32; 4]> = vertices
-                    .iter()
-                    .map(|v| {
-                        v.tangent_frame.map_or([0.; 4], |frame| {
-                            let frame = frame.map(|b| (b as i8 as f32 / 127.).max(-1.));
-                            let binormal = Vec3::new(frame[0], frame[1], frame[2]);
-                            let tangent = binormal.cross(Vec3::from_array(v.normal)) * frame[3];
-                            [tangent.x, tangent.y, tangent.z, frame[3]]
-                        })
-                    })
-                    .collect();
-                mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tangents);
-            } else if m.textures[2] != 0 {
-                if let Err(error) = mesh.generate_tangents() {
-                    warn!("SKATE material {} tangent generation: {error}", m.name);
-                    if unified {
-                        mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, zeros());
-                    }
-                }
-            } else if unified {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, zeros());
-            }
+            let (mesh, bounds) = mesh.expect("every batch but a godray has its mesh");
             if let Some(material) = retail {
-                if crate::config::perf_on("SKATE_PACK_VERTICES") {
-                    pack_retail_vertices(&mut mesh);
-                }
                 // Cells of one split batch (and equal merged batches) share a material; equal blended ones too, so
                 // the sorted transparent pass rebinds less.
                 let mesh = Mesh3d(meshes.add(mesh));
@@ -2866,6 +2911,27 @@ mod tests {
             restitution: 1.,
         }
     }
+    /// Skate 1's disc ships 42 zero-area collision triangles (three points on a line): nothing can touch them, so they
+    /// go at load with their surfaces, and a group left empty has no query mesh. Non-finite points stay an error.
+    #[test]
+    fn zero_area_collision_triangles_are_left_out() {
+        let tri = |points, surface, group| skate_data::retail_collision::RetailTriangle {
+            points,
+            edges: None,
+            surface,
+            group,
+            one_sided: false,
+        };
+        let ok = [[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]];
+        let line = [[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]];
+        let cluster = [tri(ok, 1, 0), tri(line, 2, 0), tri(ok, 3, 0), tri(line, 4, 1)];
+        let converted = convert_cluster(&cluster, material()).unwrap();
+        assert_eq!(converted.1.iter().map(|run| run.0).collect::<Vec<_>>(), [2]);
+        let mut built = BuiltCollision { triangles: Vec::new(), packed_surfaces: Vec::new(), meshes: Vec::new() };
+        built.push(converted);
+        assert_eq!((built.triangles.len(), built.packed_surfaces, built.meshes.len()), (2, vec![1, 3], 1));
+        assert!(convert_cluster(&[tri([[f32::NAN, 0., 0.], [1., 0., 0.], [0., 0., 1.]], 1, 0)], material()).is_err());
+    }
     #[test]
     fn native_edges_override_generated_adjacency() {
         let mut map = demo();
@@ -3163,6 +3229,25 @@ mod tests {
         let [x, y, z] = [landed[3][0], landed[3][1], landed[3][2]];
         assert!((y - 0.15).abs() < 1e-5, "on the ground, not the roof: {y}");
         assert!((2.6..=3.5).contains(&x) && z.abs() <= 1.0, "beside the hole, 0.6 m clear of its edge: {x} {z}");
+    }
+    /// A lobby slot over a hole wider than 10 m (Skate 1's own collision at ol_fp_u1_ownspot14, player 6: the ground
+    /// was 11 m on, and the fallback face a roof the skater fell 27 m from): the search reaches 20 m and finds it.
+    #[test]
+    fn a_teleport_over_a_wide_hole_lands_on_ground_up_to_20_m_away() {
+        let mut map = demo();
+        let (surface, material_id) = (map.geometry.collision[0].surface, map.geometry.collision[0].material);
+        let ground = [[14., 0., -30.], [14., 0., 30.], [40., 0., -30.]];
+        let roof = [[-1., 3.3, -1.5], [-1., 3.3, 1.5], [2.5, 3.3, -1.5]];
+        map.geometry.collision = [ground, roof]
+            .map(|points| skate_data::skate_map::Collision { points, surface, material: material_id, native_edges: None })
+            .into();
+        let world = collision_world(&map, material()).unwrap();
+        let mut at = Mat4::IDENTITY.to_cols_array_2d();
+        at[3][..3].copy_from_slice(&[0., 0., 0.]);
+        let landed = travel_ground(&world, at, true);
+        let [x, y] = [landed[3][0], landed[3][1]];
+        assert!((y - 0.15).abs() < 1e-5, "on the ground, not the roof: {y}");
+        assert!((14.6..=16.).contains(&x), "0.6 m clear of the ground's edge: {x}");
     }
     /// A teleport over a hole with water nearer than the ground (Danny Way's 1up_dwmc_01 waiting slots 4 and 5: the
     /// nearest flat face was a pool, and standing on water is a bail): it lands on the ground.

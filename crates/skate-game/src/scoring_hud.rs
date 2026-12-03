@@ -6,7 +6,6 @@ use bevy::{
     prelude::*,
     render::render_resource::{
         AsBindGroup, BlendState, Extent3d, RenderPipelineDescriptor, ShaderType, TextureDimension,
-        TextureFormat,
     },
     shader::ShaderRef,
     sprite_render::{AlphaMode2d, Material2d, Material2dPlugin},
@@ -37,13 +36,23 @@ impl Material2d for HudMaterial {
         AlphaMode2d::Blend
     }
 }
+/// A 3D HUD layer's tilt (skate2_hud): each pixel's stage point (`view`: the node's uv to stage, offset xy, size zw)
+/// goes through `inverse` back to the flat stage it shows. `on` 0: drawn flat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
+pub(crate) struct HudWarp {
+    pub inverse: Mat3,
+    pub view: Vec4,
+    pub on: u32,
+}
 /// The offscreen target already contains RGB multiplied by coverage. Applying
 /// ImageNode's straight-alpha blend again suppresses the original soft glow.
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
 pub(crate) struct HudComposite {
     #[texture(0)]
     #[sampler(1)]
     pub image: Handle<Image>,
+    #[uniform(2)]
+    pub warp: HudWarp,
 }
 impl UiMaterial for HudComposite {
     fn fragment_shader() -> ShaderRef {
@@ -82,16 +91,17 @@ fn idle_advance() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SKATE_HUD_IDLE_ADVANCE").is_ok_and(|v| v == "1"))
 }
+/// The APT materials every canvas draws with (HudMaterial, HudComposite) and their shaders.
+pub(crate) fn add_hud_materials(app: &mut App) {
+    embedded_asset!(app, "hud_render.wgsl");
+    embedded_asset!(app, "hud_composite.wgsl");
+    app.add_plugins((Material2dPlugin::<HudMaterial>::default(), UiMaterialPlugin::<HudComposite>::default()));
+}
 pub(crate) struct ScoringHudPlugin;
 impl Plugin for ScoringHudPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "hud_render.wgsl");
-        embedded_asset!(app, "hud_composite.wgsl");
-        app.add_plugins((
-            Material2dPlugin::<HudMaterial>::default(),
-            UiMaterialPlugin::<HudComposite>::default(),
-        ))
-        .add_systems(
+        add_hud_materials(app);
+        app.add_systems(
             PostStartup,
             setup.after(crate::graphics_menu::PresentationSetup),
         )
@@ -166,7 +176,7 @@ fn setup(
                 },
                 TextureDimension::D2,
                 bytes,
-                TextureFormat::Rgba8UnormSrgb,
+                crate::apt_canvas::FORMAT,
                 RenderAssetUsages::RENDER_WORLD,
             );
             textures.insert(path, images.add(image));
@@ -193,7 +203,7 @@ fn setup(
             let target = images.add(Image::new_target_texture(
                 window.physical_width().max(1),
                 window.physical_height().max(1),
-                TextureFormat::Rgba8UnormSrgb,
+                crate::apt_canvas::FORMAT,
                 None,
             ));
             hud.target = target.clone();
@@ -215,9 +225,11 @@ fn setup(
                     RenderTarget::Image(target.clone().into()),
                     RenderLayers::layer(31),
                     Msaa::Off,
+                    // APT-GAMMA, as an APT canvas's (apt_canvas::FORMAT).
+                    bevy::render::view::GammaBlend::Main,
                 ))
                 .id();
-            hud.composite = composites.add(HudComposite { image: target });
+            hud.composite = composites.add(HudComposite { image: target, ..default() });
             hud.overlay = commands
                 .spawn((
                     MaterialNode(hud.composite.clone()),
@@ -302,6 +314,7 @@ fn resize_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::render::render_resource::TextureFormat;
 
     #[test]
     fn hud_target_changes_only_on_resize_and_refreshes_composite() {
@@ -324,6 +337,7 @@ mod tests {
             .resource_mut::<Assets<HudComposite>>()
             .add(HudComposite {
                 image: target.clone(),
+                ..default()
             });
         app.update();
         app.world_mut()
@@ -491,6 +505,8 @@ fn advance(
     skater: Res<SkaterRuntime>,
     map: Res<crate::map_transition::CurrentMap>,
     menu: Option<Res<crate::graphics_menu::Menu>>,
+    lesson: Option<Res<crate::skate3_career::lesson_run::LessonRun>>,
+    mut minimal: Local<(u64, bool)>,
 ) {
     let Some(mut hud) = hud else {
         return;
@@ -512,6 +528,21 @@ fn advance(
     ) {
         error!("Original scoring HUD stopped: {error}");
         hud.failed = true;
+        return;
+    }
+    // SI7: a lesson's Activate / DeactivateMinimalScoringHUD (49 / 50), sent on a change as the trick display's update
+    // (0x82666BC0) sends its element's marked flags; a map's fresh movie starts whole, and the lesson's end puts the whole
+    // display back (the HUD provider's Reset 0x825799F8).
+    let want = lesson.as_deref().and_then(crate::skate3_career::lesson_run::LessonRun::minimal_scoring) == Some(true);
+    if minimal.0 != hud.generation {
+        *minimal = (hud.generation, false);
+    }
+    if want != minimal.1 {
+        minimal.1 = want;
+        if let Err(error) = hud.runtime.minimal_scoring(want) {
+            error!("Original scoring HUD stopped: {error}");
+            hud.failed = true;
+        }
     }
 }
 fn render(
@@ -534,7 +565,7 @@ fn render(
     // own trick display replaces it on the Skate 2 maps, and Skate 1's on its map (Settings > HUD Style). A match's
     // mode hides it while its Lua has HUD2.Show(TrickDisplayHUD, false) in force. Retail shows none over the Replay
     // Editor (user 10-27).
-    let hidden = customiser.is_some_and(|c| c.open)
+    let hidden = customiser.is_some_and(|c| c.in_room())
         || replay.is_some_and(|r| r.open())
         // A mode's intro cutscene shows none either.
         || matched.is_some_and(|m| {

@@ -59,17 +59,20 @@ def _init_order(cache: AssetCache, bundles: list[str]) -> list[str]:
 
 
 CONSTRUCT_EVENT = 0x40000
+# onClipEvent(initialize): Flash MX components' parameters (photoselect's prev / next mButtonImage). Flash runs it before
+# the clip's constructor, as construct (INFERRED for APT: the order is not traced).
+INITIALIZE_EVENT = 0x200
 
 
 def _parameters(apt: bytes, acts: Actions, offset: int) -> dict | None:
-    """{name: value} if every clip event is construct-time `name = "value"` pairs."""
+    """{name: value} if every clip event is construct- or initialize-time `name = "value"` pairs."""
     import struct
     count, pointer = struct.unpack(">II", apt[offset:offset + 8])
     result = {}
     for i in range(count):
         flags, _, actions = struct.unpack(">III", apt[pointer + 12 * i:pointer + 12 * i + 12])
         stream = [row for row in acts.stream(actions) if row["opcode"] != 0]
-        if flags != CONSTRUCT_EVENT or len(stream) % 2 or any(
+        if flags not in (CONSTRUCT_EVENT, INITIALIZE_EVENT) or len(stream) % 2 or any(
                 (a["opcode"], b["opcode"]) != (0xA1, 0xA6) for a, b in zip(stream[::2], stream[1::2])):
             return None
         result.update({a["operand"]: b["operand"] for a, b in zip(stream[::2], stream[1::2])})
@@ -128,10 +131,10 @@ def prepare(game: Path, output: Path, collections: Path, main: str = MAIN, manif
                     # Only placements that set a character (flag 0x2) carry an id; moves hold -1.
                     if control["type_name"].startswith("place_object") and control.get("flags", 0) & 2:
                         control["character_id"] = global_id(key, control["character_id"])
-                    # onClipEvent(construct) records that only assign component
-                    # parameters (button_item2's mButtonImage = "DPad_Up") become
-                    # placement init values. Any other clip event (the core menu's
-                    # hidden DLC banner) is dropped and listed: no clip-event support.
+                    # onClipEvent(construct) / (initialize) records that only assign
+                    # component parameters (button_item2's mButtonImage = "DPad_Up")
+                    # become placement init values. Any other clip event is dropped
+                    # and listed: no clip-event support.
                     if control["type_name"].startswith("place_object") and control.get("flags", 0) & 0x80:
                         init = _parameters(read_file(raw), acts, control["actions_offset"])
                         if init is None:

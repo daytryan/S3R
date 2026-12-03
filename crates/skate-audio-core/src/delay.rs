@@ -222,6 +222,40 @@ pub fn process_stable(g: &mut Guest, state: u32, owner: u32, channels: u32) -> R
             source_data.wrapping_add(source_stride.wrapping_mul(channel).wrapping_mul(4));
         let output_base =
             destination_data.wrapping_add(destination_stride.wrapping_mul(channel).wrapping_mul(4));
+        // Direct when nothing records the writes: the three windows on the host, each sample a word
+        // copy (the `lfs`/`stfs` pair below leaves the 32 bits as they were, NaN payloads and
+        // denormals included), the two wraps without a division (both indices stay below `stride`,
+        // which a window under 4 GB keeps far from overflow). 0.1 ms of a 1.2 ms block (11-06).
+        if let (Some(input), Some(output), Some(ring)) = (
+            g.raw_window(input_base, BLOCK_FRAMES as usize * 4),
+            g.raw_window(output_base, BLOCK_FRAMES as usize * 4),
+            g.raw_window(history_base, stride as usize * 4),
+        ) {
+            let word = |p: *mut u8, i: u32| unsafe { core::ptr::read_unaligned(p.add(4 * i as usize) as *const [u8; 4]) };
+            let put = |p: *mut u8, i: u32, w: [u8; 4]| unsafe {
+                core::ptr::write_unaligned(p.add(4 * i as usize) as *mut [u8; 4], w)
+            };
+            let (mut position, mut available) = (written, history);
+            for frame in 0..BLOCK_FRAMES {
+                let sample = word(input, frame);
+                let out = if delay == 0 {
+                    sample
+                } else if available < delay {
+                    [0; 4]
+                } else {
+                    let read = position + stride - delay;
+                    word(ring, if read >= stride { read - stride } else { read })
+                };
+                put(output, frame, out);
+                put(ring, position, sample);
+                position += 1;
+                if position == stride {
+                    position = 0;
+                }
+                available = available.saturating_add(1).min(stride);
+            }
+            continue;
+        }
         let mut position = written;
         let mut available = history;
         for frame in 0..BLOCK_FRAMES {
@@ -384,5 +418,49 @@ mod tests {
         assert_eq!(g.u32(STATE + HISTORY).unwrap(), 256);
         assert_eq!(g.u32(OWNER + OWNER_SOURCE).unwrap(), DEST_DESC);
         assert_eq!(g.u32(OWNER + OWNER_DESTINATION).unwrap(), SOURCE_DESC);
+    }
+
+    /// Two channels with history at every point of the ring: the direct path (nothing records the
+    /// writes) leaves every byte the checked one does, for no delay, a short and a long one, a
+    /// history still filling, a write cursor about to wrap, and the output written over the input.
+    #[test]
+    fn the_direct_stable_process_leaves_the_checked_paths_bytes() {
+        const DATA: u32 = BASE + 0x5000;
+        let cases = [
+            (0u32, 768u32, 0u32, false),
+            (2, 768, 100, false),
+            (511, 300, 760, false),
+            (300, 768, 700, true),
+            (700, 40, 5, true),
+        ];
+        for (request, history, written, in_place) in cases {
+            let run = |journal: bool| {
+                let mut g = Guest::single(BASE, 0x8000);
+                let mut x = 0x9E37_79B9u32;
+                for at in (0..0x8000u32).step_by(4) {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    g.set_u32(BASE + at, if x % 7 == 0 { x & 0x807F_FFFF } else { x }).unwrap();
+                }
+                let mut heap = heap();
+                allocate(&mut g, &mut heap, STATE, 2, 300, 256).unwrap();
+                g.set_u32(STATE + REQUEST, request).unwrap();
+                g.set_u32(STATE + HISTORY, history).unwrap();
+                g.set_u32(STATE + WRITTEN, written).unwrap();
+                g.set_u32(OWNER + OWNER_SOURCE, SOURCE_DESC).unwrap();
+                g.set_u32(OWNER + OWNER_DESTINATION, DEST_DESC).unwrap();
+                g.set_u32(SOURCE_DESC + DESCRIPTOR_DATA, DATA).unwrap();
+                g.set_u16(SOURCE_DESC + DESCRIPTOR_STRIDE, 256).unwrap();
+                g.set_u32(DEST_DESC + DESCRIPTOR_DATA, if in_place { DATA } else { DATA + 0x800 }).unwrap();
+                g.set_u16(DEST_DESC + DESCRIPTOR_STRIDE, 256).unwrap();
+                if journal {
+                    g.begin_journal();
+                }
+                assert_eq!(process_stable(&mut g, STATE, OWNER, 2).unwrap(), 1);
+                g.span(BASE, 0x8000).unwrap().to_vec()
+            };
+            assert!(run(false) == run(true), "request {request} history {history} written {written} in place {in_place}");
+        }
     }
 }

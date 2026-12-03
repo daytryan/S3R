@@ -1,1 +1,1 @@
-include!("main.rs");
+include!("main_body.rs");

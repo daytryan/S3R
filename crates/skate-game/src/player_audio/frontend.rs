@@ -66,6 +66,12 @@ pub(crate) enum FrontEndSound {
     MultiplierTwo,
     /// `multiplyer_3`: the sequence multiplier became exactly x3.
     MultiplierThree,
+    /// Review 11-08 C3: a lesson's SFX (presentation event 65; the speech handler's SFX entry 0x8257c350 makes
+    /// GlobalFEPlaySound's call): `skateschool_gate` (tut_sksc_01's gates), `tutorial_slowmo` / `tutorial_off` (the
+    /// slow-motion hints, on and off). Only the career's lessons ask them.
+    SchoolGate,
+    SlowMo,
+    SlowMoOff,
 }
 
 /// `multiplyer_2`, as `sub_82666BC0` builds it inline.
@@ -83,7 +89,7 @@ impl FrontEndSound {
             0x66b3_afe3_b602_918c => Some(Self::MarkerError),
             MULTIPLIER_TWO_ID => Some(Self::MultiplierTwo),
             MULTIPLIER_THREE_ID => Some(Self::MultiplierThree),
-            _ => None,
+            _ => [Self::SchoolGate, Self::SlowMo, Self::SlowMoOff].into_iter().find(|s| skate_data::attrib_hash::hash(s.key()) == id),
         }
     }
 
@@ -110,6 +116,7 @@ impl FrontEndSound {
             Self::MarkerError => 0x66b3_afe3_b602_918c,
             Self::MultiplierTwo => MULTIPLIER_TWO_ID,
             Self::MultiplierThree => MULTIPLIER_THREE_ID,
+            Self::SchoolGate | Self::SlowMo | Self::SlowMoOff => skate_data::attrib_hash::hash(self.key()),
         }
     }
 
@@ -120,6 +127,9 @@ impl FrontEndSound {
             Self::MarkerError => "cellphone_marker_error",
             Self::MultiplierTwo => "multiplyer_2",
             Self::MultiplierThree => "multiplyer_3",
+            Self::SchoolGate => "skateschool_gate",
+            Self::SlowMo => "tutorial_slowmo",
+            Self::SlowMoOff => "tutorial_off",
         }
     }
 }
@@ -139,6 +149,9 @@ pub(crate) struct FrontEndSounds {
     error: Option<FrontEndVoice>,
     multiplier_two: Option<FrontEndVoice>,
     multiplier_three: Option<FrontEndVoice>,
+    school_gate: Option<FrontEndVoice>,
+    slow_mo: Option<FrontEndVoice>,
+    slow_mo_off: Option<FrontEndVoice>,
 }
 
 impl FrontEndSounds {
@@ -164,6 +177,9 @@ impl FrontEndSounds {
             error: read(FrontEndSound::MarkerError),
             multiplier_two: read(FrontEndSound::MultiplierTwo),
             multiplier_three: read(FrontEndSound::MultiplierThree),
+            school_gate: read(FrontEndSound::SchoolGate),
+            slow_mo: read(FrontEndSound::SlowMo),
+            slow_mo_off: read(FrontEndSound::SlowMoOff),
         }
     }
 
@@ -174,6 +190,9 @@ impl FrontEndSounds {
             FrontEndSound::MarkerError => self.error,
             FrontEndSound::MultiplierTwo => self.multiplier_two,
             FrontEndSound::MultiplierThree => self.multiplier_three,
+            FrontEndSound::SchoolGate => self.school_gate,
+            FrontEndSound::SlowMo => self.slow_mo,
+            FrontEndSound::SlowMoOff => self.slow_mo_off,
         }
     }
 }
@@ -225,6 +244,17 @@ mod tests {
         assert_eq!(unique.len(), keys.len());
     }
 
+    /// Review 11-08 C3 (stage1_traces 1.1): the lessons' SFX events play these `fe` records (parent fe_sfx) through the
+    /// front-end sound path, as GlobalFEPlaySound does: the speech handler's SFX entry (0x8257c350) hashes `a` with the
+    /// AttribSys hash (0x82B73AC0) and calls the sound root 0x830CFDC4 vt+0x2c(id, 0).
+    #[test]
+    fn the_lessons_sfx_records_are_front_end_sounds() {
+        for key in ["skateschool_gate", "tutorial_slowmo", "tutorial_off"] {
+            let sound = FrontEndSound::from_id(skate_data::attrib_hash::hash(key));
+            assert_eq!(sound.map(FrontEndSound::key), Some(key), "{key}");
+        }
+    }
+
     /// 82666BC0 compares the new multiplier with 2.0 and 3.0 by `fcmpu`, so anything else --
     /// x1, x1.5, or a value that merely rounds to 2.0 -- plays nothing. Retail has no x1.5
     /// sound and no "multiplier lost" sound; this test is what stops one being invented.
@@ -255,6 +285,9 @@ mod tests {
             FrontEndSound::MarkerError,
             FrontEndSound::MultiplierTwo,
             FrontEndSound::MultiplierThree,
+            FrontEndSound::SchoolGate,
+            FrontEndSound::SlowMo,
+            FrontEndSound::SlowMoOff,
         ] {
             assert_eq!(FrontEndSound::from_id(sound.id()), Some(sound));
         }

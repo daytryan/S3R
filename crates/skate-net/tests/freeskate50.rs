@@ -562,7 +562,10 @@ fn a_bad_peer_cannot_crash_or_desync_the_lobby() {
         }
         let to = rand(50);
         let from = if round % 3 == 0 { 9_999 } else { bad };
-        if to != 10 {
+        // Review 11-24: one that became a GOODBYE on the bad member's own link (its token for `to`) is that member really
+        // leaving `to`, which it may always do; the lobby then differs by its own choice, not a desync.
+        let own_goodbye = from == bad && d.get(24) == Some(&skate_net::lobby::GOODBYE);
+        if to != 10 && !own_goodbye {
             net.inject(from, to, &d);
         }
         if round % 200 == 0 {

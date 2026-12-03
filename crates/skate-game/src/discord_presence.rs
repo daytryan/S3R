@@ -98,6 +98,11 @@ impl Plugin for DiscordPresencePlugin {
     }
 }
 
+/// The players the session's lobby holds: the party bubble's "of" (audit 11-24 M9: a challenge lobby's, not GAME_SLOTS).
+fn capacity(s: &skate_net::roster::SessionState) -> usize {
+    if s.challenge.is_some() { crate::match_core::lobby_cap(s) } else { skate_net::lobby::MAX_PLAYERS }
+}
+
 #[derive(Resource)]
 struct Discord {
     /// An activity, or None: clear it and let go of the pipe (Settings > Audio > Discord Status off).
@@ -144,8 +149,7 @@ fn update(
             (None, Some(c)) => challenge_text(&c.title, c.team),
             (None, None) => "Online Freeskate",
         };
-        let capacity = if s.challenge.is_some() { skate_net::roster::GAME_SLOTS } else { skate_net::lobby::MAX_PLAYERS };
-        Doing::Online { mode, players: roster.members.len().max(1), capacity, private: s.private }
+        Doing::Online { mode, players: roster.members.len().max(1), capacity: capacity(s), private: s.private }
     } else if let Some(mode) = m.mode {
         Doing::Offline(mode_text(mode))
     } else if customiser.is_some_and(|c| c.open) {
@@ -171,7 +175,10 @@ fn update(
         "buttons": [{ "label": "Join the Discord", "url": DISCORD }],
     });
     if let (Some(size), Some(session)) = (status.party, net.session()) {
-        activity["party"] = json!({ "id": format!("{:x}", session.session), "size": size });
+        // Audit 11-09: not the session id itself (the Steam lobby's; a Direct session's secret number): friends and
+        // bots in shared servers see a party id. Discord only needs it the same for one session.
+        let id = blake3::hash(&session.session.to_le_bytes()).to_hex();
+        activity["party"] = json!({ "id": &id[..16], "size": size });
     }
     let _ = discord.tx.send(Some(activity));
     discord.sent = Some(status);
@@ -286,5 +293,18 @@ mod tests {
         assert_eq!(challenge_text("ID_MAP_FILTER_CHALLENGETYPES_HOMBATTLE", false), "Hall of Meat");
         assert_eq!(challenge_text("ID_MAP_FILTER_CHALLENGETYPES_1UP", true), "1-Up");
         assert_eq!(challenge_text("ID_CROSSBAR_ONLINE_TEAM_CHALLENGE_MODE_TITLE", true), "Online Team Challenge");
+    }
+    /// Audit 11-24 (M9): a challenge lobby's party read "of 10" (GAME_SLOTS), though it holds 6, and a Skate 2 / Skate 1
+    /// S.K.A.T.E. lobby 4 (match_core::row_cap).
+    #[test]
+    fn the_party_size_is_out_of_what_the_lobby_holds() {
+        use skate_net::roster::{ChallengeLobby, SessionState, Target};
+        let lobby = |tab: usize, title: &str| SessionState {
+            challenge: Some(ChallengeLobby { title: title.into(), team: false, row: Some(Target::new(tab, "row", "", "")) }),
+            ..Default::default()
+        };
+        assert_eq!(capacity(&lobby(3, "ID_MAP_FILTER_CHALLENGETYPES_SPOTBATTLE")), 6);
+        assert_eq!(capacity(&lobby(crate::match_core::SKATE2_TAB, "ID_MAP_FILTER_CHALLENGETYPES_SKATE")), 4);
+        assert_eq!(capacity(&SessionState::default()), skate_net::lobby::MAX_PLAYERS, "freeskate");
     }
 }

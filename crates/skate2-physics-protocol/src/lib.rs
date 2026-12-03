@@ -10,7 +10,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 4] = *b"S2PH";
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// The largest payload a reader accepts; a frame is under 3 KB.
 pub const MAX_MESSAGE: u32 = 1 << 20;
 /// The host's period when nothing stretches it: the port runs at 60 Hz.
@@ -97,6 +97,8 @@ pub struct Boot {
     pub gestures: [u32; 4],
     pub ambient: bool,
     pub profile: Profile,
+    /// Where the skater starts (metres, the host's world) and its yaw; `None` is the port's authored spawn.
+    pub spawn: Option<([f32; 3], f32)>,
 }
 
 impl Default for Boot {
@@ -110,6 +112,7 @@ impl Default for Boot {
             gestures: [0, 1, 2, 3],
             ambient: false,
             profile: Profile::default(),
+            spawn: None,
         }
     }
 }
@@ -171,6 +174,9 @@ pub struct Tricks {
     pub flips: i32,
     pub just_landed: bool,
     pub sketchy: bool,
+    /// Protocol 6 (the HUD's landing jolt): an air finished this tick, falling this far (the port's `landed_height +
+    /// landed_drop`, trick_backend.rs `AirFinished`).
+    pub landed_fall: Option<f32>,
 }
 
 /// The Hall of Meat bail state.
@@ -460,12 +466,13 @@ macro_rules! wire_struct {
 }
 wire_struct!(Pad { buttons, left_trigger, right_trigger, left, right });
 wire_struct!(Profile { camera_angle, invert_x, invert_y, grind_transparency });
-wire_struct!(Boot { seed, exact_delivery, mode, gestures, ambient, profile });
+wire_struct!(Boot { seed, exact_delivery, mode, gestures, ambient, profile, spawn });
 wire_struct!(Place { position, yaw, velocity, end_line });
 wire_struct!(Camera { position, forward, right, up, clip_from_world });
 wire_struct!(Tricks {
     begun, converted, ended, active, grinding, sequence_begun, sequence_completed, completed_successfully, interrupted,
-    line_score, sequence_score, line_points, line_max_points, multiplier, spins, flips, just_landed, sketchy
+    line_score, sequence_score, line_points, line_max_points, multiplier, spins, flips, just_landed, sketchy,
+    landed_fall
 });
 wire_struct!(Hom { just_wiped_out, effect_enabled, bail_in_progress, bail_completed, just_reactivated, hud });
 wire_struct!(HomHud {
@@ -742,6 +749,7 @@ mod tests {
                 flips: 3,
                 just_landed: true,
                 sketchy: true,
+                landed_fall: Some(0.875),
             },
             hom: Hom {
                 just_wiped_out: true,
@@ -856,6 +864,7 @@ mod tests {
                 gestures: [3, 1, 4, 1],
                 ambient: true,
                 profile: Profile { camera_angle: 1, invert_x: true, invert_y: false, grind_transparency: true },
+                spawn: Some(([-310.5, 12.25, 840.0], 2.5)),
             }),
             EngineMessage::Tick(pad),
             EngineMessage::Place(Place {
@@ -892,6 +901,7 @@ mod tests {
             round_trips(m);
         }
         round_trips(HostMessage::Frame(Box::new(Frame { placed: None, ..frame() })));
+        round_trips(HostMessage::Frame(Box::new(Frame { tricks: Tricks { landed_fall: None, ..frame().tricks }, ..frame() })));
     }
 
     #[test]
@@ -904,6 +914,7 @@ mod tests {
         );
         assert_eq!(Boot::default().profile, profile);
         assert_eq!(Boot::default().gestures, [0, 1, 2, 3]);
+        assert_eq!(Boot::default().spawn, None, "the port's authored spawn");
     }
 
     #[test]

@@ -811,6 +811,18 @@ pub fn check_every_few_hours(app: Arc<App>) {
     });
 }
 
+/// User 11-12: what Windows is told when an install ends (main.rs shows it unless the launcher is the window in front).
+/// `updated`: the version a game install put in place. `manual`: the player pressed Update, so a failure is theirs to
+/// hear; an automatic one stays on the status line. None for a check, and for an install that changed nothing.
+pub fn notification(updated: Option<u64>, manual: bool, error: Option<&str>) -> Option<Value> {
+    let (title, text) = match (error, updated) {
+        (Some(e), _) if manual => ("Update failed", crate::pipeline::lead(e, "Open the launcher to try again.")),
+        (None, Some(build)) => ("Update installed", format!("S3R is now version {build}.")),
+        _ => return None,
+    };
+    Some(json!({"notify": {"title": title, "text": text}}))
+}
+
 pub fn handle(app: &Arc<App>, command: Command) {
     match command {
         Command::CheckUpdates | Command::UpdateNow | Command::CheckUpdatesQuietly | Command::UpdateAutomatically => {
@@ -834,6 +846,7 @@ pub fn handle(app: &Arc<App>, command: Command) {
                 STOPPED.store(false, Ordering::SeqCst);
                 let mut relaunch = None;  // Some(rebuild) once a new launcher is in place
                 let mut lost = false;     // A13: another check took UPDATING while this one waited for the game
+                let mut updated = None;   // the version a game install put in place (notification)
                 let result = (|| -> Result<Value, String> {
                     let installed = installed_build(&app.game()).unwrap_or(0);
                     // a first install needs only the newest release; an installed game hears about every newer one (U4)
@@ -870,6 +883,7 @@ pub fn handle(app: &Arc<App>, command: Command) {
                     if game || launcher { app.toast("Downloading the update…"); }
                     if game {
                         fetch_and_install(&app, API, release)?;
+                        updated = Some(release.build);
                         app.build_after_check.store(true, Ordering::SeqCst);  // U5: manual updates go on into the rebuild too
                     }
                     if launcher {
@@ -883,6 +897,9 @@ pub fn handle(app: &Arc<App>, command: Command) {
                 if let Err(e) = &result { crate::maintenance::log(&format!("update failed: {e}")); }
                 let stopped = STOPPED.load(Ordering::SeqCst);
                 let refresh = install && (result.is_ok() || stopped) && relaunch.is_none();  // a stopped check never answered
+                // not when a new launcher is about to open itself, nor for a check that was stopped
+                let notice = if relaunch.is_none() && !stopped { notification(updated, install && !quiet, result.as_ref().err().map(String::as_str)) } else { None };
+                if let Some(notice) = notice { app.send(notice); }
                 match result {
                     Ok(mut message) => { message["quiet"] = json!(quiet); app.send(message); }
                     Err(message) if quiet => app.send(json!({"type": "update", "failed": true, "quiet": true, "message": message})),
@@ -934,6 +951,18 @@ mod tests {
             let _ = s.write_all(reply.as_bytes());
         });
         (host, rx)
+    }
+
+    /// User 11-12: Windows says so when an install ends. A check never does, and a quiet (automatic) failure stays quiet.
+    #[test]
+    fn an_install_that_ends_tells_windows_and_a_check_never_does() {
+        assert_eq!(notification(Some(13), true, None),
+                   Some(json!({"notify": {"title": "Update installed", "text": "S3R is now version 13."}})));
+        assert!(notification(Some(13), false, None).is_some(), "an automatic install says so too");
+        assert_eq!(notification(None, true, Some("No connection.\nmore")).unwrap()["notify"],
+                   json!({"title": "Update failed", "text": "No connection. Open the launcher to try again."}));
+        assert_eq!(notification(None, false, Some("No connection.")), None, "a quiet failure stays quiet");
+        assert_eq!(notification(None, true, None), None, "nothing was installed");
     }
 
     fn temp(name: &str) -> PathBuf {

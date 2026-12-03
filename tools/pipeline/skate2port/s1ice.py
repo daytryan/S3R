@@ -18,8 +18,11 @@ SHAKE_NAMES = ['Jog', 'Still', 'WalkFast', 'WalkSlow']
 
 
 def use(T, params):
-    """old_tutorial's ICE tables -> Skate 1's (params sorted by pos), plus the phantom sun track."""
+    """old_tutorial's ICE tables -> Skate 1's (params sorted by pos), plus the phantom sun track and Skate 1's scene
+    lens multiplier: 0x826efd78 sets the scene settings' warp multiplier to 0.225, which 0x824B6398 divides
+    FISHEYE_MULTIPLIER by."""
     T['ICE_PARAMS'], T['ICE'], T['ICE_POS'] = params, {p['name']: p for p in params + PHANTOM}, {p['pos']: p for p in params}
+    T['LENS_MULTIPLIER'] = 0.225
 
 
 def ice_take(T, t):

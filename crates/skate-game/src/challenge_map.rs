@@ -3,7 +3,7 @@
 //! Locations list; the Start menu performs the travel the player picks.
 use crate::{
     apt_canvas::{Canvas, movie_textures},
-    challenge_map_runtime::{Outcome, Place, Row, Runtime},
+    challenge_map_runtime::{Outcome, Place, Row, Runtime, Tab},
     config::Config,
     core_menu_runtime::{Booted, Key},
     scoring_hud::{HudComposite, HudMaterial},
@@ -261,6 +261,8 @@ pub(crate) struct ChallengeMap {
     /// Loads of the map and the online map for the installed maps they list, copied on open (see [`Booted`]).
     booted: Option<(Vec<String>, Booted<Runtime>)>,
     booted_online: Option<(Vec<String>, Booted<OnlineRuntime>)>,
+    /// The career's map, per installed list and tab names (Task 29).
+    booted_career: Option<(Vec<String>, Booted<Runtime>)>,
     canvas: Canvas,
     destinations: Vec<Destination>,
     extra: Extra,
@@ -272,6 +274,8 @@ pub(crate) struct ChallengeMap {
     root: PathBuf,
     /// Chosen online pick, for the Start menu to act on.
     pub picked_online: Option<Pick>,
+    /// A career row and the option chosen (0 Sign up, 1 Teleport), for the career to act on (Task 29).
+    pub picked_career: Option<(String, usize)>,
     /// Per place, per row (None: a header).
     spots: Vec<Vec<Option<Spot>>>,
     shown: bool,
@@ -286,10 +290,31 @@ impl ChallengeMap {
     pub(crate) fn active(&self) -> bool {
         self.runtime.is_some()
     }
-    /// Open over the Start menu; `installed` are the loadable map names.
-    pub(crate) fn open(&mut self, installed: &[String]) -> Result<(), String> {
-        let (places, spots) = places(&self.destinations, installed, &self.extra);
-        self.runtime = Some(Screen::Offline(copy(&mut self.booted, installed, || Runtime::load(&self.source, places))?));
+    /// Open over the Start menu; `installed` are the loadable map names, `hidden` the Locations the career's Free Play
+    /// leaves out (skate3_career::map::hidden_locations; none outside the career).
+    pub(crate) fn open(&mut self, installed: &[String], hidden: &std::collections::BTreeSet<String>) -> Result<(), String> {
+        let (source, destinations, extra) = (&self.source, &self.destinations, &self.extra);
+        // The load's copy lists every place; the filter goes on the copy.
+        let mut runtime = copy(&mut self.booted, installed, || Runtime::load(source, places(destinations, installed, extra).0))?;
+        let (shown, spots) = places(&kept(&self.destinations, hidden), installed, &self.extra);
+        if !hidden.is_empty() {
+            runtime.set_places(shown);
+        }
+        self.runtime = Some(Screen::Offline(runtime));
+        self.spots = spots;
+        self.shown = false;
+        self.closing = None;
+        self.accumulated = crate::core_menu::opened_accumulator(); // perf 10-18
+        Ok(())
+    }
+    /// Open the career's map (Task 29): its `tabs` (skate3_career::map) before Locations, without the `hidden` ones.
+    pub(crate) fn open_career(&mut self, installed: &[String], tabs: Vec<Tab>, hidden: &std::collections::BTreeSet<String>) -> Result<(), String> {
+        let (places, spots) = places(&kept(&self.destinations, hidden), installed, &self.extra);
+        let key: Vec<String> = installed.iter().cloned().chain(std::iter::once("|".into())).chain(tabs.iter().map(|t| t.name.clone())).collect();
+        let source = &self.source;
+        let mut runtime = copy(&mut self.booted_career, &key, || Runtime::load_career(source, tabs.clone(), places.clone()))?;
+        runtime.set_tabs(tabs, places);
+        self.runtime = Some(Screen::Offline(runtime));
         self.spots = spots;
         self.shown = false;
         self.closing = None;
@@ -344,6 +369,7 @@ impl ChallengeMap {
         self.closing = None;
         self.picked = None;
         self.picked_online = None;
+        self.picked_career = None;
     }
     fn begin_close(&mut self) {
         if let Some(Err(error)) = self.runtime.as_mut().map(Screen::close) {
@@ -433,6 +459,11 @@ fn copy<T: Clone + Send + Sync + 'static>(
     }
 }
 
+/// The catalog without the career's `hidden` Locations (skate3_career::map::hidden_locations).
+fn kept(destinations: &[Destination], hidden: &std::collections::BTreeSet<String>) -> Vec<Destination> {
+    destinations.iter().filter(|d| !hidden.contains(&d.id)).cloned().collect()
+}
+
 /// Every map the Locations list can show.
 fn known_maps() -> Vec<String> {
     AREAS.iter().flat_map(|a| a.3.iter().copied()).chain(PARKS.iter().map(|p| p.2)).map(String::from).collect()
@@ -480,6 +511,7 @@ pub(crate) fn places(destinations: &[Destination], installed: &[String], extra: 
                 map: map.map(String::from).or_else(|| own.map(|p| p.map.clone())),
                 pin: own.map(|p| (p.pin.clone(), p.anchor)),
                 rows,
+                header: false,
             });
             spots.push(targets);
         }
@@ -595,6 +627,7 @@ fn setup(
     commands.insert_resource(ChallengeMap {
         booted: booted.map(|runtime| (installed, Booted::new(runtime))),
         booted_online,
+        booted_career: None,
         source,
         canvas,
         destinations,
@@ -604,6 +637,7 @@ fn setup(
         online_cache: Default::default(),
         root: root.clone(),
         picked_online: None,
+        picked_career: None,
         spots: Vec::new(),
         shown: false,
         closing: None,
@@ -637,12 +671,13 @@ pub(crate) fn interact(
     }
     // The online map's top tabs (InitTabs, not second level) show L_Trigger / R_Trigger beside them: LT / RT step
     // them as Left / Right do.
-    let online = matches!(map.runtime, Some(Screen::Online(_)));
+    // The career's map steps its tabs the same way (Task 29).
+    let tabs = matches!(&map.runtime, Some(Screen::Online(_))) || matches!(&map.runtime, Some(Screen::Offline(r)) if r.career());
     let pressed = [
         (nav.pressed & 1 != 0, Key::Up),
         (nav.pressed & 2 != 0, Key::Down),
-        (nav.pressed & 4 != 0 || online && nav.triggers & 1 != 0, Key::Left),
-        (nav.pressed & 8 != 0 || online && nav.triggers & 2 != 0, Key::Right),
+        (nav.pressed & 4 != 0 || tabs && nav.triggers & 1 != 0, Key::Left),
+        (nav.pressed & 8 != 0 || tabs && nav.triggers & 2 != 0, Key::Right),
         (keys.just_pressed(KeyCode::Enter) || nav.pressed & 0x1000 != 0, Key::Accept),
         // Start leaves the map as B does, back to the Start menu.
         (keys.just_pressed(KeyCode::Backspace) || keys.just_pressed(KeyCode::Escape) || nav.pressed & (0x2000 | 0x10) != 0, Key::Back),
@@ -662,6 +697,11 @@ pub(crate) fn interact(
                 return;
             }
             Ok(Some(Err(OnlineOutcome::Close))) | Ok(Some(Ok(Outcome::Close))) => {
+                map.begin_close();
+                return;
+            }
+            Ok(Some(Ok(Outcome::Challenge { row, option }))) => {
+                map.picked_career = Some((row, option));
                 map.begin_close();
                 return;
             }
@@ -790,6 +830,20 @@ mod tests {
     fn destination(id: &str, name: &str, map: &str, placed: bool) -> Destination {
         let matrix = placed.then_some([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]);
         Destination { id: id.into(), name: name.into(), map: map.into(), matrix, unavailable_reason: None }
+    }
+
+    /// stage1_teleport 3.3 / spec 18.26: Locations > skate.School lists one row, skate.School (the fe_location
+    /// schoolstart, Unlocked from the start), and its Teleport goes to SkateSchool at tele_world_to_school_dest_locator_01.
+    #[test]
+    fn the_school_location_lands_at_the_dest_locator() {
+        let mut school = destination("dist_skateschool", "skate.School", "SkateSchool", true);
+        if let Some(m) = school.matrix.as_mut() {
+            m[3] = [-31.2822, 0.111_986, -31.503_496, 1.];
+        }
+        let (places, spots) = places(std::slice::from_ref(&school), &["SkateSchool".to_string()], &Extra::default());
+        let at = places.iter().position(|p| p.name == "ID_LOCATION_SKATESCHOOL").expect("skate.School is listed");
+        assert_eq!(places[at].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["skate.School"]);
+        assert_eq!(spots[at], [Some(Spot { map: "SkateSchool".into(), id: Some("dist_skateschool".into()), matrix: school.matrix })]);
     }
 
     #[test]

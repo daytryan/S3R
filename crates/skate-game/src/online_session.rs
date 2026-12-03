@@ -21,6 +21,11 @@ const FREESKATE_TAB: usize = 2;
 /// everyone at 40 s (the host's lobby came later), and a 2 s browse left them waiting after it came.
 pub(crate) const FOLLOW_FOR: f32 = 120.;
 const RETRY_EVERY: f32 = 1.;
+/// Audit 11-24 (I1): a move's search stays behind the loading screen this long after this player's map is up (a slow
+/// host's load is about 15 s), then shows the Matching popup, which B cancels. A knob (the lead's, 11-24).
+const MOVE_COVER_FOR: f32 = 30.;
+/// Audit 11-24 (I2, O-1): refusals one Quick Match search takes before it ends in No Match. A knob (the lead's, 11-24).
+const QUICK_TRIES: usize = 3;
 
 /// A session move the next pick follows (online_moves sets it, core_menu's perform_online takes it). `carry`: the
 /// host's session state for its new lobby (default for guests).
@@ -100,6 +105,8 @@ pub(crate) struct OnlineSession {
     refused: Vec<u64>,
     /// Audit 10-28 #11: a Quick Match's join under way: (the lobby, the search's tags).
     quick: Option<(u64, Tags)>,
+    /// Audit 11-24 (I2, O-1): lobbies this Quick Match search was refused by; at QUICK_TRIES it ends in No Match.
+    quick_tries: usize,
     /// G5 (perf 10-17): a Quick Match / Join pick's browse, started beside its map load: (the target map's lobby
     /// label, started at).
     early: Option<(String, f32)>,
@@ -119,8 +126,41 @@ impl OnlineSession {
     fn quick_join_failed(&mut self, now: f32) -> bool {
         let Some((lobby, tags)) = self.quick.take() else { return false };
         self.refused.push(lobby);
-        self.retry = Some((now, tags));
+        // Audit 11-24 (I2, O-1): lobbies that let the Steam join through and then refuse could keep it going for ever,
+        // behind the loading screen (each retry refreshed it): a few refusals end it in No Match.
+        self.quick_tries += 1;
+        if self.quick_tries >= QUICK_TRIES {
+            self.no_match();
+        } else {
+            self.retry = Some((now, tags));
+        }
         true
+    }
+    /// No lobby will form for the picked row (retail popup 106): its challenge and settings never reach a later session.
+    fn no_match(&mut self) {
+        self.area = None;
+        self.lobby = None;
+        self.carry = None;
+        self.moving = None;
+        self.popup = Some(Popup::NoMatch);
+    }
+    /// A Quick Match search is under way past a refusal or in a join not let in yet: a lobby that refuses it is no
+    /// session's end (online_roster logs no failure line; the search goes on, or ends in No Match).
+    pub(crate) fn quick_searching(&self) -> bool {
+        self.quick.is_some() || self.quick_tries > 0
+    }
+    /// Audit 10-28 #11: in the lobby, or its join is over without one (refused, full): searched again without it.
+    /// `connected`: the host has let us in (its roster arrived).
+    /// Audit 11-24 (I2, O-1): kept until `connected`, so a lobby that lets the Steam join through and then refuses,
+    /// kicks or never answers is refused too.
+    fn quick_step(&mut self, active: bool, engaged: bool, connected: bool, now: f32) {
+        if active && connected {
+            if self.quick.take().is_some() {
+                self.quick_tries = 0;
+            }
+        } else if !engaged {
+            self.quick_join_failed(now);
+        }
     }
     /// A session move is under way: the old session left, the new one not in yet (audit 10-24: Skate 2 physics, off
     /// online, switched on for the move's search and off again at the join). A Steam host still forming counts too.
@@ -156,6 +196,11 @@ impl OnlineSession {
         let stepping = way.busy || self.browsing_since.is_some() || self.retry.is_some() || self.hosting_since.is_some();
         if stepping && (self.join_cover.is_some() || way.busy && self.awaiting_world && self.going_online()) {
             self.join_cover = Some(now);
+        }
+        // Audit 11-24 (I1): a move's host lobby still not found MOVE_COVER_FOR after this player's map is up: the cover
+        // gives way, so the search's browses show the Matching popup, whose B cancels the move (cancel_matching).
+        if self.moving.is_some() && !way.engaged && now >= self.follow_until - FOLLOW_FOR + MOVE_COVER_FOR {
+            self.join_cover = None;
         }
         let arrive = if way.covered && self.join_cover.is_some() { self.arrival.take() } else { None };
         // Nothing on the way (no match, cancelled, failed): a spot never reached stays behind.
@@ -373,6 +418,7 @@ impl OnlineSession {
         self.follow = None;
         self.refused.clear();
         self.quick = None;
+        self.quick_tries = 0;
         self.early = None;
         self.early_rows = None;
         self.arrival = None;
@@ -399,7 +445,17 @@ impl OnlineSession {
     fn early_match(&mut self, map: &str, own: Option<u64>) -> Option<(Vec<Row>, usize)> {
         self.early = None;
         let (_, rows) = self.early_rows.take().filter(|(label, _)| label == map)?;
-        matching_row(&rows, own, map).map(|i| (rows, i))
+        matching_row(&rows, own, map, crate::multiplayer::unique()).map(|i| (rows, i))
+    }
+    /// At the world: the early browse's row to join ([`Self::early_match`]), behind the loading screen. Audit 11-24 (I2,
+    /// O-1): a Quick Match's lobby (`tags` name no session move) is searched again without it if it refuses us, as a
+    /// later browse's is; this path set none, so a lobby that refused ended the search in popup 104.
+    fn early_join(&mut self, map: &str, own: Option<u64>, tags: &Tags, now: f32) -> Option<(Vec<Row>, usize)> {
+        let (rows, i) = self.early_match(map, own)?;
+        self.quick = tags.session.is_empty().then(|| (rows[i].id, tags.clone()));
+        self.popup = None;
+        self.join_cover = Some(now);
+        Some((rows, i))
     }
 }
 
@@ -413,10 +469,15 @@ fn browse(net: &mut Multiplayer, session: &mut OnlineSession, tags: Tags, now: f
     session.browsing_since = Some(now);
 }
 
-/// First joinable row of a tagged browse (the relay matched the tags and the map): not full, not
-/// the lobby we are already in, and on this map (`map` is `Multiplayer::map_name`, the lobby label).
-pub(crate) fn matching_row(rows: &[Row], own: Option<u64>, map: &str) -> Option<usize> {
-    rows.iter().position(|r| r.compatible && r.players < r.capacity && Some(r.id) != own && same_name(&r.map, map))
+/// A joinable row of a tagged browse (the relay matched the tags and the map): not full, not
+/// the lobby we are already in, and on this map (`map` is `Multiplayer::map_name`, the lobby label). `roll`: a random
+/// number (multiplayer::unique) to pick among them by. Audit 11-24 (O-1): the relay lists by lobby id, so taking the
+/// first let anyone's lobby made to sort first catch every Quick Match.
+pub(crate) fn matching_row(rows: &[Row], own: Option<u64>, map: &str, roll: u64) -> Option<usize> {
+    let joinable: Vec<usize> = (0..rows.len())
+        .filter(|&i| rows[i].compatible && rows[i].players < rows[i].capacity && Some(rows[i].id) != own && same_name(&rows[i].map, map))
+        .collect();
+    (!joinable.is_empty()).then(|| joinable[(roll % joinable.len() as u64) as usize])
 }
 
 fn host(net: &mut Multiplayer, session: &mut OnlineSession, tags: Tags, now: f32) {
@@ -553,12 +614,10 @@ fn run(
                 session.moving = Some((net.room_id(), session.owners.clone(), tags.clone()));
             }
             let own = net.room_id();
-            match session.early_match(&net.map_name, own) {
+            match session.early_join(&net.map_name, own, &tags, now) {
                 Some((rows, i)) => {
                     net.browser_rows = rows;
                     net.join_row(i);
-                    session.popup = None;
-                    session.join_cover = Some(now);
                 }
                 None => browse(&mut net, &mut session, tags, now),
             }
@@ -574,12 +633,8 @@ fn run(
         None => {}
     }
     host_failed(&mut net, &mut session, now);
-    // Audit 10-28 #11: in the lobby, or its join is over without one (refused, full): searched again without it.
-    if net.active() {
-        session.quick = None;
-    } else if !net.engaged() {
-        session.quick_join_failed(now);
-    }
+    let connected = net.session().is_some_and(|s| s.connected());
+    session.quick_step(net.active(), net.engaged(), connected, now);
     if session.retry.as_ref().is_some_and(|(at, _)| now >= *at) {
         let (_, tags) = session.retry.take().expect("checked above");
         browse(&mut net, &mut session, tags, now);
@@ -592,7 +647,7 @@ fn run(
             let refused = std::mem::take(&mut session.refused);
             net.browser_rows.retain(|r| !refused.contains(&r.id));
             session.refused = refused;
-            let found = matching_row(&net.browser_rows, net.room_id(), &net.map_name).filter(|_| answered && wanted.is_some());
+            let found = matching_row(&net.browser_rows, net.room_id(), &net.map_name, crate::multiplayer::unique()).filter(|_| answered && wanted.is_some());
             match (found, wanted) {
                 (Some(i), wanted) => {
                     // Audit 10-28 #11: a Quick Match's (not a move's) lobby, searched again without it if it refuses us.
@@ -608,23 +663,22 @@ fn run(
                 (None, Some(Intent::Join(tags))) if !tags.session.is_empty() && now < session.follow_until => {
                     session.retry = Some((now + RETRY_EVERY, tags));
                 }
-                (None, wanted) => match host_instead(wanted.as_ref(), answered) {
-                    // The Matching popup stays up until the lobby forms (host_failed), or a pick's loading screen
-                    // takes its place (host).
-                    Some(tags) => host(&mut net, &mut session, tags, now),
-                    None => {
-                        // No lobby will form for the picked row: its challenge and settings never reach a later session.
-                        session.area = None;
-                        session.lobby = None;
-                        session.carry = None;
-                        session.moving = None;
-                        session.popup = Some(Popup::NoMatch);
-                        // 3.3: nothing found, so the Steam relay started for the search ends too (a session stays).
-                        if !net.active() {
-                            net.leave();
+                (None, wanted) => {
+                    // The Quick Match search is over either way (a host that fails is logged again).
+                    session.quick_tries = 0;
+                    match host_instead(wanted.as_ref(), answered) {
+                        // The Matching popup stays up until the lobby forms (host_failed), or a pick's loading screen
+                        // takes its place (host).
+                        Some(tags) => host(&mut net, &mut session, tags, now),
+                        None => {
+                            session.no_match();
+                            // 3.3: nothing found, so the Steam relay started for the search ends too (a session stays).
+                            if !net.active() {
+                                net.leave();
+                            }
                         }
                     }
-                },
+                }
             }
         }
     }
@@ -651,8 +705,11 @@ fn run(
     if failed {
         warn!("Online join: no answer from the host in {JOIN_COVER_MAX} s; leaving");
         net.leave();
-        session.area = None;
-        net.join_failed = true;
+        // Audit 11-24 (I2, O-1): a Quick Match searches on without that lobby (quick_step); anything else ends here.
+        if session.quick.is_none() {
+            session.area = None;
+            net.join_failed = true;
+        }
     }
     session.end_failed_move(net.engaged());
     cover.set_if_neq(crate::tip_loader::JoinCover(session.join_cover.is_some()));
@@ -713,6 +770,7 @@ fn join_requests(
                 session.cancel_browse();
                 session.area = None;
                 net.leave();
+                menu.online_pick = true;
                 menu.hand_off(7, false, true, Some(index));
                 session.awaiting_world = true;
                 session.pending = Some(Intent::JoinLobby { lobby });
@@ -743,6 +801,103 @@ mod tests {
         assert!(s.quick_join_failed(2.));
         assert_eq!((s.refused.as_slice(), s.retry.clone()), (&[7][..], Some((2., tags))));
         assert!(!s.quick_join_failed(3.), "once");
+    }
+    /// Audit 11-24 (I2, O-1): a Quick Match's lobby that let the Steam join through and then refused, kicked or never
+    /// answered was never skipped (`quick` went at the Steam join), so every search picked it again. It is kept until
+    /// the host has let us in (its roster), so such a lobby is refused and the search goes on.
+    #[test]
+    fn a_quick_match_lobby_that_never_lets_us_in_is_skipped() {
+        let tags = Tags { tab: "freeskate".into(), ..default() };
+        let mut s = OnlineSession { quick: Some((7, tags.clone())), ..default() };
+        s.quick_step(false, true, false, 1.);
+        assert!(s.quick.is_some(), "the Steam join under way");
+        s.quick_step(true, true, false, 2.);
+        assert!(s.quick.is_some(), "in the Steam lobby, the host's roster not in yet");
+        // Refused (REJECT), kicked, or the join cover ran out (JOIN_COVER_MAX): the lobby is left.
+        s.quick_step(false, false, false, 17.);
+        assert_eq!((s.refused.as_slice(), s.retry.clone()), (&[7][..], Some((17., tags.clone()))), "searched again without it");
+        let mut s = OnlineSession { quick: Some((7, tags)), ..default() };
+        s.quick_step(true, true, true, 2.);
+        assert!(s.quick.is_none(), "let in: done");
+        s.quick_step(false, false, false, 60.);
+        assert!(s.refused.is_empty() && s.retry.is_none(), "leaving later is no refusal");
+    }
+    /// Audit 11-24 (O-1): Quick Match and Join Public took the lowest lobby id the relay lists, so a lobby made to sort
+    /// first caught every search. The pick among the joinable rows is random.
+    #[test]
+    fn a_quick_match_picks_among_the_joinable_lobbies_at_random() {
+        let rows = [row(1, "University", 2, true), row(2, "University", 10, true), row(3, "University", 3, true), row(4, "University", 1, true)];
+        let picked: std::collections::BTreeSet<u64> = (0..64).filter_map(|roll| matching_row(&rows, None, "University", roll)).map(|i| rows[i].id).collect();
+        assert_eq!(picked, [1, 3, 4].into(), "every joinable lobby can be picked, the full one never");
+    }
+    /// Audit 11-24 (review of I2): a Quick Match pick that loads a map joins the row its early browse found, and that
+    /// path set no `quick`, so a lobby that refused there ended in popup 104 with no skip. It is a Quick Match's lobby
+    /// as a later browse's is; a move's join is not.
+    #[test]
+    fn a_quick_match_joined_from_its_early_browse_skips_a_lobby_that_refuses() {
+        let quick = tags("versus", "", "");
+        let rows = vec![row(1, "DownTown", 2, true), row(4, "University", 3, true)];
+        let mut s = OnlineSession { early_rows: Some(("University".into(), rows.clone())), ..default() };
+        let (_, i) = s.early_join("University", None, &quick, 5.).expect("the early row");
+        assert_eq!((i, s.quick.clone(), s.join_cover), (1, Some((4, quick.clone())), Some(5.)));
+        s.quick_step(false, false, false, 9.);
+        assert_eq!((s.refused.as_slice(), s.retry.clone()), (&[4][..], Some((9., quick.clone()))), "refused: searched again");
+        let moving = Tags { session: "ab".into(), ..quick };
+        let mut s = OnlineSession { early_rows: Some(("University".into(), rows)), ..default() };
+        assert!(s.early_join("University", None, &moving, 5.).is_some() && s.quick.is_none(), "a move's join is no Quick Match");
+    }
+    /// Audit 11-24 (review of I2): lobbies that let the Steam join through and then refuse could keep a Quick Match
+    /// going for ever behind the loading screen (each retry refreshed it), each refusal also logging a failure line
+    /// (a notice) though the search went on. The third refusal ends it in No Match; no failure line meanwhile.
+    #[test]
+    fn a_quick_match_refused_three_times_ends_in_no_match() {
+        let quick = tags("freeskate", "", "");
+        let mut s = OnlineSession::default();
+        // Four lobbies that each refuse: the fourth is never tried.
+        for (n, lobby) in [1, 2, 3].into_iter().enumerate() {
+            let at = 20. * n as f32;
+            s.retry = None;
+            s.quick = Some((lobby, quick.clone()));
+            s.join_cover = Some(at);
+            s.quick_step(true, true, false, at + 1.);
+            assert!(s.quick_searching(), "in its lobby, not let in: no failure line");
+            s.quick_step(false, false, false, at + 2.);
+            assert!(s.quick_searching(), "refused by lobby {lobby}: no failure line");
+            if n < 2 {
+                assert_eq!((s.retry.clone(), s.popup), (Some((at + 2., quick.clone())), None), "searched again");
+            }
+        }
+        assert_eq!((s.refused.as_slice(), s.retry.clone(), s.popup), (&[1, 2, 3][..], None, Some(Popup::NoMatch)));
+        let (_, failed) = s.cover_step(43., Way::default());
+        assert!(s.join_cover.is_none() && !failed, "the loading screen gives way to No Match");
+        s.cancel_browse();
+        assert!(!s.quick_searching(), "a new pick starts clean");
+    }
+    /// Audit 11-24 (I1): a guest following a session move sat on the loading screen up to FOLLOW_FOR (120 s) when the
+    /// host's new lobby never came, with no way out (the cover draws over every menu and popup: tip_loader's
+    /// GlobalZIndex 25). Lead 11-24: 30 s into the search (a slow host's load is about 15 s) the cover gives way, so its
+    /// browses show the Matching popup, which B cancels (cancel_matching); a join found later raises the cover again.
+    #[test]
+    fn a_move_whose_new_lobby_never_comes_can_be_cancelled() {
+        let moving = Tags { session: "ab".into(), ..tags("versus", "", "") };
+        // The guest's map is up (run: follow_until = now + FOLLOW_FOR) and its search runs: a browse, then a retry.
+        let mut s = OnlineSession { follow_until: FOLLOW_FOR, join_cover: Some(0.), moving: Some((Some(1), vec![9], moving.clone())), ..default() };
+        let mut now = 0.;
+        while now < 32. {
+            if (now as u32) % 2 == 0 {
+                (s.browsing, s.browsing_since, s.retry) = (Some(Intent::Join(moving.clone())), Some(now), None);
+            } else {
+                (s.browsing, s.browsing_since, s.retry) = (None, None, Some((now + RETRY_EVERY, moving.clone())));
+            }
+            let (_, failed) = s.cover_step(now, Way::default());
+            assert!(!failed, "no join under way: nothing given up");
+            if now < 29.5 {
+                assert!(s.join_cover.is_some(), "the cover holds for a normal move ({now} s)");
+            }
+            now += 0.1;
+        }
+        assert!(s.join_cover.is_none(), "the cover gave way to the search's popup");
+        assert!(s.move_under_way(), "the search goes on");
     }
     fn row(id: u64, map: &str, players: usize, compatible: bool) -> Row {
         Row { id, map: map.into(), players, capacity: 10, compatible, ping: None, mode: String::new(), name: String::new(), description: String::new() }
@@ -791,7 +946,7 @@ mod tests {
         let mut s = OnlineSession { refused: vec![3], ..default() };
         let rows = vec![row(3, "University", 1, true), row(4, "University", 1, true)];
         let left: Vec<Row> = rows.into_iter().filter(|r| !s.refused.contains(&r.id)).collect();
-        assert_eq!(matching_row(&left, None, "University").map(|i| left[i].id), Some(4));
+        assert_eq!(matching_row(&left, None, "University", 0).map(|i| left[i].id), Some(4));
         s.cancel_browse();
         assert!(s.refused.is_empty() && s.moving.is_none(), "a new pick starts clean");
     }
@@ -842,9 +997,9 @@ mod tests {
         // The relay already matched the tags; the rows are that browse's answer.
         let rows = [row(1, "DownTown", 2, true), row(2, "University", 10, true), row(3, "University", 3, false),
                     row(4, "University", 3, true), row(5, "university", 3, true)];
-        assert_eq!(matching_row(&rows, None, "University"), Some(3), "other map (I2), full and incompatible skipped");
-        assert_eq!(matching_row(&rows, Some(4), "University"), Some(4), "our own lobby skipped (I3)");
-        assert_eq!(matching_row(&rows, Some(5), "Sanatorium"), None);
+        assert_eq!(matching_row(&rows, None, "University", 0), Some(3), "other map (I2), full and incompatible skipped");
+        assert_eq!(matching_row(&rows, Some(4), "University", 0), Some(4), "our own lobby skipped (I3)");
+        assert_eq!(matching_row(&rows, Some(5), "Sanatorium", 0), None);
     }
     #[test]
     fn picks_carry_the_spec_lobby_keys() {

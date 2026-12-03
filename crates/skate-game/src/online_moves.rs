@@ -290,7 +290,9 @@ fn intake(
             continue;
         }
         let cohost = roster.state.is_cohost(actor);
-        if ignored(&roster.state, actor, crate::player_list::quiet(actor), proposed.get(&actor).copied(), now) {
+        // Audit 11-24 (S-M7): limited by the member's link, which a new actor id doesn't reset.
+        let key = crate::online_roster::proven_key(session, actor);
+        if ignored(&roster.state, actor, crate::player_list::quiet(actor), proposed.get(&key).copied(), now) {
             continue;
         }
         let found = challenge.as_ref().and_then(|c| c.find_online(&menu.map_labels(), p.target.tab as usize, &p.target.id));
@@ -306,7 +308,7 @@ fn intake(
         }
         let by = crate::player_list::shown_name(&roster.members, actor).unwrap_or_default();
         roster.state.proposal = Some(Proposal { by, actor, target, token: p.nonce });
-        proposed.insert(actor, now);
+        proposed.insert(key, now);
     }
 }
 /// Host: a new proposal not taken up: a move is on, or the proposer is muted or blocked (player_list); a guest's also
@@ -382,7 +384,13 @@ fn votes(
 /// Host only, team lobbies (decision T1: the host assigns teams): players start split into two teams (each newcomer
 /// joins the smaller one, ties to the first), the list keeps to players still here, and a guest's Switch Team proposal
 /// (`@switch`) opens for the host's answer (online_menu) while none is open. Outside a team lobby there are no teams.
-fn teams(net: Res<Multiplayer>, mut roster: ResMut<OnlineRoster>, mut seen: Local<(Option<(u64, u64, bool)>, BTreeMap<u64, u64>)>) {
+fn teams(
+    net: Res<Multiplayer>,
+    mut roster: ResMut<OnlineRoster>,
+    mut seen: Local<(Option<(u64, u64, bool)>, BTreeMap<u64, u64>)>,
+    // Audit 11-09: when each player's last ask opened the host's popup (as proposals: one a PROPOSE_EVERY).
+    (time, mut asked): (Res<Time<Real>>, Local<BTreeMap<u64, f32>>),
+) {
     let Some(session) = net.session() else {
         seen.0 = None;
         return;
@@ -408,10 +416,25 @@ fn teams(net: Res<Multiplayer>, mut roster: ResMut<OnlineRoster>, mut seen: Loca
         return;
     }
     keep_teams(state, &members);
-    for (actor, nonce) in switches {
-        if seen.1.insert(actor, nonce) != Some(nonce) && state.switching.is_none() && members.contains(&actor) {
-            state.switching = Some(actor);
-        }
+    for ask in switches {
+        let key = crate::online_roster::proven_key(session, ask.0);
+        take_switch(state, &members, ask, key, &mut seen.1, &mut asked, time.elapsed_secs());
+    }
+}
+/// Host: a guest's `@switch` (actor, nonce) opens the host's popup when it is a new ask, none is open, the guest is
+/// here and its last ask that opened one is PROPOSE_EVERY old. `key`: who that limit counts against (online_roster's
+/// proven_key). `seen`: the nonces already looked at; `asked`: when each one's last ask opened the popup.
+fn take_switch(state: &mut SessionState, members: &[u64], (actor, nonce): (u64, u64), key: u64, seen: &mut BTreeMap<u64, u64>, asked: &mut BTreeMap<u64, f32>, now: f32) {
+    // Audit 11-24 (L-8, S-M7): seen only once taken (an ask that came while the popup was busy or within the limit
+    // waits instead of vanishing), and limited by the member's link, which a new actor id doesn't reset.
+    if seen.get(&actor) != Some(&nonce)
+        && state.switching.is_none()
+        && members.contains(&actor)
+        && due(now, asked.get(&key).copied(), PROPOSE_EVERY)
+    {
+        seen.insert(actor, nonce);
+        asked.insert(key, now);
+        state.switching = Some(actor);
     }
 }
 /// The teams and an open switch keep to players still here; anyone here on no team yet (a newcomer, or everyone in
@@ -921,6 +944,43 @@ mod tests {
         assert!(team_lines(&before, &s, name).is_empty());
     }
 
+    /// Audit 11-24 (L-8): a guest's Switch Team ask that came while another's was open, or within PROPOSE_EVERY of its
+    /// last, was marked seen and dropped without a word (the guest had been told it was proposed). It waits until the
+    /// host's popup is free and the limit has passed.
+    #[test]
+    fn a_switch_team_ask_waits_for_the_hosts_popup_and_the_limit() {
+        let members = [1, 5, 9];
+        let (mut seen, mut asked) = (BTreeMap::new(), BTreeMap::new());
+        let mut s = SessionState { switching: Some(9), ..default() };
+        take_switch(&mut s, &members, (5, 1), 5, &mut seen, &mut asked, 0.);
+        assert_eq!(s.switching, Some(9), "another's ask is open");
+        s.switching = None;
+        take_switch(&mut s, &members, (5, 1), 5, &mut seen, &mut asked, 1.);
+        assert_eq!(s.switching, Some(5), "the same ask, once the popup is free");
+        // Declined; asked again 10 s later: it waits out PROPOSE_EVERY, then opens.
+        s.switching = None;
+        take_switch(&mut s, &members, (5, 2), 5, &mut seen, &mut asked, 11.);
+        assert_eq!(s.switching, None, "within PROPOSE_EVERY");
+        take_switch(&mut s, &members, (5, 2), 5, &mut seen, &mut asked, 1. + PROPOSE_EVERY);
+        assert_eq!(s.switching, Some(5), "then it opens");
+        take_switch(&mut s, &members, (5, 2), 5, &mut seen, &mut asked, 2. + PROPOSE_EVERY);
+        s.switching = None;
+        take_switch(&mut s, &members, (5, 2), 5, &mut seen, &mut asked, 3. + 2. * PROPOSE_EVERY);
+        assert_eq!(s.switching, None, "one ask opens the popup once");
+    }
+    /// Audit 11-24 (S-M7): the Switch Team limit counted per actor id, and a member can take a new one; it counts
+    /// against the member's link (`key`, online_roster::proven_key).
+    #[test]
+    fn a_new_actor_id_does_not_reset_the_switch_team_limit() {
+        let members = [1, 5, 6];
+        let (mut seen, mut asked) = (BTreeMap::new(), BTreeMap::new());
+        let mut s = SessionState::default();
+        take_switch(&mut s, &members, (5, 1), 100, &mut seen, &mut asked, 0.);
+        assert_eq!(s.switching, Some(5));
+        s.switching = None;
+        take_switch(&mut s, &members, (6, 1), 100, &mut seen, &mut asked, 5.);
+        assert_eq!(s.switching, None, "the same link under a new actor id, 5 s later");
+    }
     /// Matrix G4 (10-12): a team holds retail's 3 (TEAM_MAX). A 7th player waits on no team, a leaver's place goes to
     /// them (never 4v2), and Switch Team onto a full side is refused (never 4v2 / 6v0).
     #[test]

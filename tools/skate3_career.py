@@ -90,16 +90,20 @@ Output: DIR/career.json {"version": 1, ...}. This part writes:
   as character GLBs from the disc's own recipes, each with the joints and hierarchy of the scene bank that animates it: 133 for benny_fairfax,
   giovanni_reda, giovanni_reda_prop, shingo, shingo_prop, ai_skater_03 and ai_skater_04, 131 for player_skater (the Male1 / Female1 banks' rig),
   50 for the pedestrians female_adult_2, male_adult_1 and male_adult_2. Every actor track of scenes/tutorial.json has its model. Retail models:
-  --out only. Not tested in play.
-- screens/ (needs --assets: private/stock/skater-collections.json, read only; the disc's fedata.big and fedynamic.big): the 13 menu movies the career
+  --out only. Not tested in play. cast/lighting.json (+ cast/<key>_<slot>_specular|alpha.png; needs private/stock/skater-collections.json):
+  each model's character shader rows, as the native roster's pros are lit (skate3_career_cast.cast_lighting).
+- screens/ (needs --assets: private/stock/skater-collections.json, read only; the disc's fedata.big and fedynamic.big): the 15 menu movies the career
   opens (SCREEN_MOVIES: the end-of-challenge dialogs, the photo picker, Skate 101, the reward chain, the sign-up poster, the tutorial HUD, the
-  Free Play spawn and options screens, and sk8popup; presentation 1.5, freeplay 2.4 and 5.1), each merged with its controls by
+  Free Play spawn and options screens, the sign-up HUD and sk8popup; presentation 1.5, freeplay 2.4 and 5.1), each merged with its controls by
   prepare_core_menu exactly as prepare_retail_screens merges the crossbar screens. screens/runtime/<movie>.json is the manifest and the
   textures, fonts and button glyphs it names sit beside it (screens/ is the root the manifests' paths are relative to). The career reads every
   screen from here, so the install's own screen folders are never changed. Retail screens: --out only. Not tested in play.
 - ai/ (tools/skate3_ai_paths.py; stage1_univ section 5): ai/<row>.json for ftl_univ_02 and ftl_univ_03, the decode of their
   AIPATH_Challenge_ch_<row>.rx2 recordings (the Reda leader's 7 and 10 paths), and ai/tricks.json, the sorted trick ids (indexes into the TU3 trick
   table) the two rows use. The same files `skate3_ai_paths.py --rows ftl_univ_02,ftl_univ_03 --install DIR` writes. Retail data: --out only.
+- minimap/minimap.json and screens/minimap/<texture>.png (tools/skate3_career_minimap.py; research-minimap.md 5.1): the Skate 3 minimap's
+  icon definitions, each career row's sign-up icon (ShouldTrack, MaxMiniMapIcons, SignUpLocation, the AI-dot flag) and the HUD's icon
+  atlas (fedynamic.big's minimap.rx2); its movie is SCREEN_MOVIES' hudminimap. Retail data: --out only. Not tested in play.
 - strings.json (beside career.json, with --assets): {id: text} for every string id career.json names, from the install's
   challengemap.json["language"] (read only) and each DLC package's own table. It is retail text: written only to --out,
   never into the repo.
@@ -108,6 +112,7 @@ Every part is read the way work/corpus/prog_lua.py walks the bank.
 import argparse
 import functools
 import json
+import math
 import os
 import re
 import shutil
@@ -158,9 +163,16 @@ DISABLED = "Hash_FD40E4A31027C984"         # stage1_teleport 3.1: AddActivity sk
 SIGNUP_HALF = "Hash_8022BA64CB8E431D"      # the sign-up volume size (career_flow 6.2, 0x82BD2858)
 END_TELEPORT, END_LOCATION = "Hash_89B3580572F41DA3", "Hash_89ADD2C42D6D58AE"   # EndTeleport and its tWorldLocationID
 START_LOCATION, SPAWN_OFFBOARD, EXIT_LOCATION = "Hash_E9B699E31F7C45CA", "Hash_42CF56DDEA069244", "Hash_E7D448870EC1A6E9"
+# What the career Challenge Map's filters and folders read (Task 29: the skatercollections map_listing "progression" Lua and the
+# listing sorter 0x82647EA0): MapCategoryTags (Text list, "Pro" / "GettingStarted"), Teams (Bool) and MapCategory (a
+# ClassRefSpec_map_category naming a skatercollections category: its CategoryName header and its CategoryOrder).
+TAGS, TEAMS, MAP_CATEGORY = "Hash_FBEE0A4276F904BA", "Hash_%016X" % hash64("Teams"), "Hash_50D9293B818507EC"
+MAP_CATEGORIES, CATEGORY_NAME, CATEGORY_ORDER = "Hash_83CA2228D49A9BBB", "Hash_465698DD3CC73CA2", "Hash_1349BB6EC1D1E751"
 # skatercollections
 WORLD_CLASS, FE_LOCATIONS, MARQUEE = "Hash_BC69C54E6E102D88", "Hash_DDCD6BC23255E508", "Hash_91BCA6693EFC9AA7"
 RECIPE, VALID, FE_LOCATION = "Hash_6C9F05D8DBE7A492", "Hash_95E4332C22316FF9", "Hash_61422BD0D7AC4BF6"
+# An fe_location's Unlocked flag (read at 0x82562B08) and a world's IsSkatePark (stage1_teleport 3.3, stage2_engine_map 1.3).
+LOCATION_UNLOCKED, IS_SKATE_PARK = "Hash_90E678B6961730E1", "Hash_0C54AD24155E3220"
 DISPLAY = "Hash_174B301910A902C9"          # characters_marquee display string id (ID_COMMON_*), unnamed
 ALL_CHARACTERS_KEY = "all_characters_unlock"    # unlocks A.5: 0x82F72180 initialises the key cheat id 1 unlocks (freeplay 3.2)
 # Roster record keys the name table cannot resolve (freeplay 3.3 names them; the test pins each hash).
@@ -224,6 +236,8 @@ UNPLACED_INDICATORS = {
 }
 # Indicator type and style names (the vault names them; the converter's name table holds only "default"); test_skate3_career pins each hash.
 RIBBON_NAMES = ("left_chevron", "arrow_nonfade", "default")
+# The export's folder under the install's assets (the engine's skate3_career::root): the looks file names its textures by it.
+CAREER_FOLDER = "private/skate3-career"
 
 REASONS = ("condition kind", "decompile", "locator", "state", "key collision", "missing", "conversion")
 # Kinds 0-5 are the evaluator's (TU3 0x82C1CAD8..0x82C1CC74, gates Q1); the main bank uses 0, 1, 2 and 5 (order 2.1).
@@ -766,10 +780,23 @@ def career_rows(db, members=(), pack=None, base=None):
                 wanted.add(lot_row)
                 todo.append(lot_row)
     out = {}
+    categories = map_categories(db)
     for ch in leaves:
         name = ch["key"]
         if name in wanted:
-            out[name] = row_of(db, bank, framework, ch, glob[name], binary, pack, moved)
+            out[name] = row_of(db, bank, framework, ch, glob[name], binary, pack, moved, categories)
+    return out
+
+
+def map_categories(db):
+    """{key hash: {"name", "order"}} of the skatercollections map categories (CategoryName, CategoryOrder through the
+    parents). A package's rows look theirs up in the disc's (DlcDb reads the disc's skatercollections)."""
+    sc, _ = collections_bank(db)
+    out = {}
+    for r in sc.of(MAP_CATEGORIES):
+        name, order = sc.get(r, CATEGORY_NAME), sc.get(r, CATEGORY_ORDER)
+        out[key_hash(r["key"])] = {"name": name["data"] if name else "",
+                                   "order": struct.unpack(">i", bytes.fromhex(order["data"])[:4])[0] if order else 0}
     return out
 
 
@@ -786,7 +813,7 @@ def rewards_of(bank, g, field, moved):
     return value
 
 
-def row_of(db, bank, framework, ch, g, binary, pack, moved=(set(), 0)):
+def row_of(db, bank, framework, ch, g, binary, pack, moved=(set(), 0), categories=None):
     name, names = ch["key"], bank.names
     if name.startswith("Hash_"):
         raise Refused("missing", name, "the row's key names no string")
@@ -805,6 +832,7 @@ def row_of(db, bank, framework, ch, g, binary, pack, moved=(set(), 0)):
     lot = bank.get(g, LOT)
     killed = bank.get(g, KILLED_IT)
     half = bank.get(g, SIGNUP_HALF)
+    tags, category = bank.get(g, TAGS), bank.get(g, MAP_CATEGORY)
     row = {"key": key_hash(name), "title": text_of(ROW_TITLE), "description": text_of(ROW_DESCRIPTION),
            "kind": u32(kind) if kind else 0,
            "graph": lookup(names, ref_key(graph), name, "stategraph") or "" if graph else "",
@@ -830,7 +858,10 @@ def row_of(db, bank, framework, ch, g, binary, pack, moved=(set(), 0)):
                 "disabled": flag(bank.get(g, DISABLED)),
                 "global": u32(bank.get(g, GLOBAL_TYPE)) if bank.get(g, GLOBAL_TYPE) else 0,
                 "signup_half": f32(half) if half else 0.0,
-                "end_teleport": ending[0], "end_world": ending[1], "pack": pack, "exits": ways})
+                "end_teleport": ending[0], "end_world": ending[1], "pack": pack, "exits": ways,
+                # The Challenge Map's (Task 29): a category the disc's skatercollections lacks (a package's own) stays None.
+                "tags": list((tags or {}).get("array", {}).get("text_items", [])), "teams": flag(bank.get(g, TEAMS)),
+                "map_category": (categories or {}).get(ref_key(category)) if category else None})
     return row
 
 
@@ -854,6 +885,27 @@ def fe_locations(db):
         if not (world and ref_key(world) and location):
             raise Refused("missing", key, "the fe_location has no world or no locator")
         out[key] = {"world": lookup(names, ref_key(world), key, "world"), "location": location}
+    return out
+
+
+def location_list(db):
+    """Every skatercollections fe_locations record that names a world and a locator, in record order: {"name", "world",
+    "location", "unlocked", "park"} for the career's Challenge Map Locations tab (stage1_teleport 3.3: progression_locations keeps a
+    record whose World is not IsSkatePark and that Unlock.IsLocationUnlocked passes, native 0x82839C38: its own Unlocked flag, the
+    all_locations_unlock key, or a LOCATIONS unlock of its name). `unlocked` is the record's Unlocked flag through its parents (absent:
+    false), `park` its world's IsSkatePark through the world's parents (no world record: false)."""
+    sc, binary = collections_bank(db)
+    names = name_table(db)
+    out = []
+    for r in sc.of(FE_LOCATIONS):
+        world, where = sc.get(r, WORLD), sc.get(r, FE_LOCATION)
+        location = string_of(binary, where, r["key"]) if where else ""
+        if not (world and ref_key(world) and location):
+            continue
+        world_record = sc.by.get((WORLD_CLASS, ref_key(world)))
+        out.append({"name": names.get(key_hash(r["key"]), r["key"]), "world": lookup(names, ref_key(world), r["key"], "world"),
+                    "location": location, "unlocked": flag(sc.get(r, LOCATION_UNLOCKED)),
+                    "park": bool(world_record) and flag(sc.get(world_record, IS_SKATE_PARK))})
     return out
 
 
@@ -958,7 +1010,8 @@ def write(out, parts, strings=None, scripts=None):
             tmp.unlink(missing_ok=True)
 
 
-def export(db, out, dlcs=(), language=None, places=None, speech=None, scenes=None, cast=None, screens=None, ai=None):
+def export(db, out, dlcs=(), language=None, places=None, speech=None, scenes=None, cast=None, screens=None, ai=None, looks=None,
+           minimap=None, highlights=None):
     """Everything this exporter has. `dlcs` are skate3_online.DlcDb packages (their rows carry the pack id, the stem of
     their bank file); `language` is {id: text}: without it no strings.json is written. `places` is a DiscPlaces (default: the
     db's own disc); a db with no disc has nothing to place and gets empty locators, volumes and indicators. The Lua is
@@ -969,7 +1022,10 @@ def export(db, out, dlcs=(), language=None, places=None, speech=None, scenes=Non
     same kind of function giving ({"cast/<key>.glb": Path}, summary) (cast_part for a disc: the stage-1 cast, tools/skate3_career_cast.py;
     without it no cast/ is written); with both parts every actor track of the scenes must have its model (check_cast). `screens` (screens_part
     for a disc: screens/runtime/<movie>.json and the files they name) and `ai` (ai_part: ai/<row>.json and ai/tricks.json) are the same kind of
-    function of a work folder; each runs before anything is written. Returns a summary."""
+    function of a work folder; each runs before anything is written. `looks` (looks_part for a disc: indicator/indicators.json and its
+    textures) is a function of the stage rows' indicators and a work folder, likewise; `minimap` (minimap_part for a disc:
+    minimap/minimap.json and screens/minimap/) of the db, the DLC packages, the career rows and a work folder; `highlights` (highlights_part for a
+    disc: highlights/) of the db, the row files and a work folder. Returns a summary."""
     prog = progression(db)
     functions = handler_functions(handler_chunks(db))
     graph_lua = graph_scripts(db)
@@ -987,27 +1043,36 @@ def export(db, out, dlcs=(), language=None, places=None, speech=None, scenes=Non
     worlds = world_maps(db, named_worlds(rows, fe, prog))      # an Anywhere row has no world
     places = places or (DiscPlaces(db.disc) if getattr(db, "disc", None) else None)
     locators, volumes, indicators = stage_places(db, rows, prog, fe, worlds, places, STAGE_ONE) if places else ({}, {}, {})
-    career = {**prog, "rows": rows, "fe_locations": fe, "worlds": worlds, "locators": locators, "volumes": volumes,
-              "indicators": indicators, "characters": roster, "all_characters_key": all_key,
+    career = {**prog, "rows": rows, "fe_locations": fe, "locations": location_list(db), "worlds": worlds, "locators": locators,
+              "volumes": volumes, "indicators": indicators, "characters": roster, "all_characters_key": all_key,
               "reward_sites": reward_sites(rows, prog, functions)}
     files, sources = row_files(db, rows, locators, volumes, STAGE_ONE)
+    poster = posters(db, rows, dlcs)
     scripts = {"scripts/progression.lua": progression_lua(functions), **graph_lua}
     summary = {"rows": len(rows), "strings": 0, "missing": [], "handlers": len(functions), "scripts": len(scripts),
                "reward_sites": len(career["reward_sites"]), "locators": len(locators), "volumes": len(volumes),
                "indicators": sum(map(len, indicators.values())), "row_files": len(files),
                "objectives": {r: sum(len(g["objectives"]) for field in f["groups"].values() for g in field) for r, f in files.items()}}
     scripts.update({f"rows/{r}.json": f for r, f in files.items()})
+    scripts["posters.json"] = poster
     if sources:
         scripts["scripts/objectives.json"] = sources       # the snippets' Lua text by offset: retail text, --out only
 
     def strings_part(built):
         table, summary["missing"] = strings(built, text)
+        # P13a: the row files' objective texts (the sign-up poster's list, the objective HUD) and the units their {0:distance.N}
+        # writes, which career.json's values do not name.
+        named = {o["hal"] for f in files.values() for field in f["groups"].values() for g in field for o in g["objectives"] if o.get("hal")}
+        # SI11: every row's poster lines (posters.json).
+        named |= {line[0] for p in poster.values() for k in ("false", "true") for line in p[k] if line and line[0]}
+        table = dict(sorted({**table, **{i: text[i] for i in named | set(UNIT_STRINGS) if i in text}}.items()))
         summary["strings"] = len(table)
         return table
     with tempfile.TemporaryDirectory(prefix="skate3-speech-") as work:      # the decoded takes wait here until write() copies them
         summary["speech"] = None
         if speech is not None:
             speech_json, wavs, summary["speech"] = speech(files, work)
+            speech_json["tuning"] = speech_tuning(db)
             scripts["speech/speech.json"] = speech_json
             scripts.update(wavs)
         summary["scenes"] = None
@@ -1028,8 +1093,144 @@ def export(db, out, dlcs=(), language=None, places=None, speech=None, scenes=Non
         if ai is not None:
             ai_files, summary["ai"] = ai(Path(work) / "ai-work")
             scripts.update(ai_files)
+        summary["looks"] = None
+        if looks is not None:
+            look_files, summary["looks"] = looks(indicators, career["rows"], Path(work) / "looks-work")
+            scripts.update(look_files)
+        summary["minimap"] = None
+        if minimap is not None:
+            minimap_files, summary["minimap"] = minimap(db, dlcs, career["rows"], Path(work) / "minimap-work")
+            scripts.update(minimap_files)
+        summary["highlights"] = None
+        if highlights is not None:
+            highlight_files, summary["highlights"] = highlights(db, files, Path(work) / "highlights-work")
+            scripts.update(highlight_files)
         write(out, career, strings=strings_part if language is not None else None, scripts=scripts)
     return summary
+
+
+# ---------------------------------------------------------------- the indicator looks (indicator/)
+def key_hex(spelled):
+    """The 16 hex digits of a type or style key as career.json spells it (a name, or Hash_<16 hex>)."""
+    return spelled[5:] if spelled.startswith("Hash_") else "%016X" % hash64(spelled)
+
+
+def look_file(found, pairs):
+    """The career's indicators.json in skate2_arrows.rs's format (as skate3_online.look_file writes a mode's): `found` is
+    indicator_looks' shapes and styles by hex key, namespaced "career:<hex>", the textures by asset path under CAREER_FOLDER, and per
+    (type, style) pair as career.json spells it the locator entry "career:<type>:<style>" the engine names (skate3_career/indicators.rs)."""
+    folder, ns = f"{CAREER_FOLDER}/indicator", "career:{}".format
+    return {"shapes": {ns(k): v for k, v in found["shapes"].items()},
+            "styles": {ns(k): {"texture": f"{folder}/{v['texture']}", "tint": v["tint"],
+                               "background": v["background"] and f"{folder}/{v['background']}"} for k, v in found["styles"].items()},
+            # 1108d P8: each look carries its type's visualindicators profile and Offset (retail draws every kind-0 indicator
+            # and sign-up marker through them: 0x827B1B70, 0x827ABA68).
+            "locators": {f"career:{t}:{st}": {"shape": ns(key_hex(t)), "style": ns(key_hex(st)), "profile": found["profiles"][key_hex(t)],
+                                              "offset": found["offsets"][key_hex(t)]} for t, st in pairs}}
+
+
+def signup_pairs(rows):
+    """1108d P14: each row's sign-up marker look, (SignUpIndicator, "default"): 0x82D54244..0x82D542FC hands the row's
+    SignUpIndicator (a ribbon_indicator key) to 0x82D4F0B0 with style -1, which reads "default"; a row without one draws none."""
+    return {(r["indicator"], "default") for r in rows.values() if r["indicator"]}
+
+
+def looks_part(disc, assets, indicators, work, rows=None):
+    """({"indicator/indicators.json": dict, "indicator/<texture>.png": Path in work}, summary): the looks of the stage rows' kind-0
+    VisualIndicators (B3c): each (type, style) pair's outline and textures through skate3_online.indicator_looks (miscload.big's
+    visual_indicators_sk82.rx2, miscboot.big's vitextures.rx2, the install's stock skatercollections vault, read only) and every
+    visual_indicator_* / volume_indicator_* texture it writes (the kind-1 ribbons glow visual_indicator_orange over
+    visual_indicator_background, the spline indicator's defaults 0x827AD4A8 / 0x827AFB1C). Retail art: --out only."""
+    from skate3_online import indicator_looks
+    vault = Path(assets) / "private/stock/skater-collections.json"
+    if not vault.is_file():
+        raise Refused("missing", "skater-collections.json", f"{vault} is not there (the indicator looks need the install's stock collections)")
+    pairs = sorted({(i["type"], i["style"]) for items in indicators.values() for i in items if i["kind"] == 0} | signup_pairs(rows or {}))
+    work = Path(work)
+    try:
+        with redirect_stdout(StringIO()):
+            found = indicator_looks(Path(disc), vault, [(key_hex(t), key_hex(st)) for t, st in pairs], work)
+    except (KeyError, TypeError, OSError) as e:
+        raise Refused("conversion", "indicator looks", f"{type(e).__name__}: {e}")
+    files = {f"indicator/{f.name}": f for f in sorted((work / "indicator").glob("*.png"))}
+    files["indicator/indicators.json"] = look_file(found, pairs)
+    return files, {"looks": len(pairs), "textures": len(files) - 1}
+
+
+def photo_steps(db):
+    """P13b: the photo view's steps {brightness, contrast, saturation, dof} (FE state 2's input 0x82617458 moves an index through
+    each, clamped, the depth of field wrapping; Y's reset 0x82617BD8 puts each on its first 0.0): skatercollections' record
+    Hash_5CFA2765DFA23B43."""
+    record = next((r for r in normalised(db.collections("skatercollections")) if norm(r["key"]) == PHOTO_STEPS), None)
+    if record is None:
+        raise Refused("missing", PHOTO_STEPS, "skatercollections has no photo step record")
+
+    def steps(name):
+        values = [round(struct.unpack(">f", bytes.fromhex(x))[0], 4) for x in items(record["fields"].get(norm(name)))]
+        if 0.0 not in values:
+            raise Refused("missing", PHOTO_STEPS, f"{name} has no neutral step")
+        return values
+    return {k: steps(name) for k, name in PHOTO_STEP_FIELDS}
+
+
+def replay_scenes(f):
+    """The scenes a row file's Replay presentation events (19, [seconds, scene]: the lessons' hints) name."""
+    if isinstance(f, dict):
+        if f.get("kind") == 19 and isinstance(f.get("args"), list):
+            yield f["args"][1]
+        for v in f.values():
+            yield from replay_scenes(v)
+    elif isinstance(f, list):
+        for v in f:
+            yield from replay_scenes(v)
+
+
+def highlights_part(disc, db, files, work):
+    """({"highlights/tutorial.json": dict, "highlights/photo.json": dict, "highlights/scene/camera/<scene>.json": Path, ...}, summary):
+    P13b / SI6. The scenes the stage rows replay a highlight under: each RequiresHighlight objective's HighlightDefinition scenes A and B
+    (AddHighlightUsingDefinition 0x82BCCEB0) and each Replay presentation event's (19), as challenge::cutscene reads them
+    (skate3_online.intro_cameras, the camera alone), each with `replay` (the scene record's byte 6: its take runs over the replay
+    window, 0x8282A8F8); a definition placed away from the origin is its own entry `<objective>|a` / `|b` at its position, turned to its
+    direction (as skate3_online.race_starts places a race start). photo.json: photo_steps. Retail data: --out only."""
+    wanted, placed = set(), {}
+    for f in files.values():
+        for field in f["groups"].values():
+            for g in field:
+                for o in g["objectives"]:
+                    h = o.get("highlight")
+                    for d in (h["a"], h["b"]) if o.get("requires_highlight") and h else ():
+                        if d["scene"]:
+                            wanted.add(d["scene"])
+                            if d["play"] != d["scene"]:
+                                placed[d["play"]] = d
+        wanted.update(s for s in replay_scenes(f) if s)
+    work = Path(work)
+    with redirect_stdout(StringIO()):
+        scenes = online.intro_cameras(Path(disc), ice_table_of(disc), wanted, work, camera_only=tuple(sorted(wanted)))
+    missing = sorted(wanted - set(scenes))
+    if missing:
+        raise Refused("missing", missing[0], "a highlight scene has no camera on the disc")
+    table = online.read(online.big(Path(disc), "data/big/miscboot.big"), "data/scene/scene_000.bin")
+    for i in range(struct.unpack_from(">I", table, 8)[0]):
+        o = 0x10 + i * 0x68
+        name = table[o + 0x28:o + 0x68].split(b"\0")[0].decode("latin-1")
+        if name in scenes:
+            scenes[name]["replay"] = bool(table[o + 6])
+    for key, d in sorted(placed.items()):
+        scenes[key] = dict(scenes[d["scene"]], origin=d["at"], turn=round(math.atan2(d["dir"][0], d["dir"][2]), 6))
+    out = {"highlights/tutorial.json": {"scenes": dict(sorted(scenes.items()))}, "highlights/photo.json": photo_steps(db)}
+    out.update({f"highlights/{p.relative_to(work).as_posix()}": p for p in sorted(work.rglob("*")) if p.is_file()})
+    return out, {"scenes": len(wanted), "placed": len(placed)}
+
+
+def minimap_part(disc, db, rows, work, dlcs=()):
+    """tools/skate3_career_minimap.py's part (P16: minimap/minimap.json and screens/minimap/), its refusals as this module's (run as a
+    script, that module imports this one under its own name)."""
+    import skate3_career_minimap as part
+    try:
+        return part.minimap_part(disc, db, rows, work, dlcs)
+    except part.Refused as e:
+        raise Refused(e.reason, e.name, e.detail)
 
 
 # ---------------------------------------------------------------- the stage-1 cast (cast/)
@@ -1038,7 +1239,9 @@ def cast_part(disc, assets, work):
     cannot be built, or whose joints are not its bank's bones, refuses ("conversion"): nothing is written. Retail models: --out only."""
     import skate3_career_cast as cast_module
     try:
-        return cast_module.cast_export(disc, assets, work)
+        files, summary = cast_module.cast_export(disc, assets, work)
+        lighting, rows = cast_module.cast_lighting(disc, assets, work)
+        return {**files, **lighting}, {**summary, "lit": sorted(rows)}
     except cast_module.CastFailed as e:
         raise Refused("conversion", e.key, e.detail)
 
@@ -1055,7 +1258,7 @@ def check_cast(tutorial, files):
 # ---------------------------------------------------------------- the menu movies (screens/)
 SCREEN_SOURCE = "data/fe/source/"
 SCREEN_KIND = "skate3-retail-screen"        # prepare_retail_screens.KIND: the same manifest format, read by the same loader
-# The 13 movies the career opens, by the name the loader uses, with their path under SCREEN_SOURCE (the disc's fedata.big / fedynamic.big).
+# The 15 movies the career opens, by the name the loader uses, with their path under SCREEN_SOURCE (the disc's fedata.big / fedynamic.big).
 # Screen numbers are the exe's front-end screen ids (presentation 1.5 and its table at 211-240 and 729-740).
 SCREEN_MOVIES = {
     "endchallengeoptions": "screens/hudComponents/endchallengeoptions",     # 33: the Won dialog (presentation 1.5)
@@ -1068,6 +1271,8 @@ SCREEN_MOVIES = {
     "unlock_teammate": "screens/unlock/unlock_teammate",                     # 112: New Teammate! (0x827cd150)
     "challenge_signup": "screens/challenge/challenge_signup",                # 23: the sign-up poster (presentation 2.2)
     "hudtutorial": "screens/hud2/hudtutorial",                               # 50: Show / HideTutorialCalloutHUD (spec 12; stage1_school 380)
+    "hudminimap": "screens/hud2/hudminimap",                                 # 53: HUD2's MiniMap (research-minimap 1.1; skate3_minimap.rs)
+    "actionoverlay2": "screens/hud2/actionoverlay2",                         # 59: SignUpHUD, the sign-up / teleport prompt (0x82659A10)
     "spawnskater": "screens/cas/spawnskater",                                # Free Play's spawn screen, mode 200 (freeplay 2.4)
     "freeskate_options": "screens/main/freeskate_options",                   # the Free Play settings screen (freeplay 5.1)
     "sk8popup": "screens/popup/sk8popup",                                    # the yes/no popups (stage1_school 382)
@@ -1095,7 +1300,7 @@ def screen_files(cache, names):
 
 
 def screens_part(disc, assets, work):
-    """({"screens/<path>": Path in work}, summary): the 13 SCREEN_MOVIES, each through prepare_core_menu.prepare as prepare_retail_screens.prepare
+    """({"screens/<path>": Path in work}, summary): the 15 SCREEN_MOVIES, each through prepare_core_menu.prepare as prepare_retail_screens.prepare
     does it (fedynamic.big included, the controls merged in, the same font fallbacks and button glyphs), into work/screens-cache. Needs the
     install's private/stock/skater-collections.json (read only): the font mappings. A movie that cannot be merged refuses ("conversion").
     Retail screens: --out only."""
@@ -1449,6 +1654,27 @@ HINTS, FAILURES = "Hash_ECAEB8E619A68AF3", "Hash_B69AF085F7A6D275"
 FAILURE_OBJECTIVE, FAILURE_EVENTS = "Hash_3159635DA17FF60E", "Hash_BD96B775B855E129"
 # An objective's own groups (ctor 0x82c726e8): intro +0xf78, complete +0xf7c, fail +0xf80 (stage1_school 2).
 OBJ_INTRO, OBJ_COMPLETE, OBJ_FAIL = "Hash_E73C9CF0F75A6FCD", "Hash_D404BA3319E2C389", "Hash_607EC72F932997C1"
+# P13a, the objective HUD's list (HUD2.SetupObjectiveHUDData's group through 0x82c6d5e8): MakeObjectives / MakeObjectivesFromGroup
+# (0x82c60700 / 0x82c60cc0) hand the group ctor 0x82c6cd28 three local-data fields: the statuses whose objectives are listed
+# (+0x68, read by 0x82c5fde0), the statuses whose changed objectives are (+0x6c, 0x82c5fd60), and a flag that drops the
+# recent-change rule (+0x70). No table names them. Absent: both masks every status (-1), the flag off (the zero default).
+HUD_LISTED, HUD_CHANGED, HUD_ALL = "Hash_2837E2DD59106C10", "Hash_291D6D1B65AEFFD2", "Hash_E82A28BE11734CFA"
+# Mission.IsObjectivesEnabled (0x825BEC48 -> 0x825C01C0): the global data's Bool Hash_858D73CD6085C8EC (no table names it) decides
+# whether the sign-up poster lists the objectives (a Death Race, type 0x13, reads online state instead; none in stage 1).
+OBJECTIVES_ENABLED = "Hash_858D73CD6085C8EC"
+# Mission.IsInSkateParkTutorial (0x825C0550, which hudobjective2 asks as it lays out): the global data's Bool Hash_0E2592003EC8C297.
+SKATEPARK_TUTORIAL = "Hash_0E2592003EC8C297"
+# P13b: an objective's highlight (objectivecomplete, photo_skate2 715-807): HighlightDefinition, the tHighlightDefinition that
+# HighlightReel.AddHighlightUsingDefinition (0x82BCCEB0) reads (scene A at def+0x10, B at def+0x50 for its 3rd argument), and
+# AllowAutoHighlightTiming (the graph's own roll about the sequence instead of the definition's).
+HIGHLIGHT, AUTO_HIGHLIGHT = norm("HighlightDefinition"), norm("AllowAutoHighlightTiming")
+# The photo view's steps (FE state 2's input 0x82617458; Y's reset 0x82617BD8): skatercollections' record Hash_5CFA2765DFA23B43, its
+# float arrays named by hash64.
+PHOTO_STEPS = "Hash_5CFA2765DFA23B43"
+PHOTO_STEP_FIELDS = (("brightness", "BrightnessValues"), ("contrast", "ContrastValues"), ("saturation", "SaturationValues"),
+                     ("dof", "DepthOfFieldValues"))
+# The units an objective text's {0:distance.N} writes (0x824FE848, crates/skate-game/src/hud_runtime.rs distance).
+UNIT_STRINGS = ("ID_COMMON_METRIC_DISTANCE", "ID_COMMON_METRIC_NEW_FEET")
 SIGNUP_EVENTS = "Hash_96A46E5F831631C6"      # global data: the sign-up presentation events (ActivityHasSignupPresentationEvents 0x8255caa8)
 # A row's presentation groups by the name this file gives them: the local-data tChallengePresentationEvent lists (presentation.md 1.1).
 LOCAL_GROUPS = (("Intro", "IntroPresentationEvents"), ("Restart", "RestartPresentationEvents"), ("Outro", "OutroPresentationEvents"),
@@ -1536,7 +1762,34 @@ class StoryObjectives(Objectives):
         out["failures"], out["failure_keys"], failure_groups = self.records(f, FAILURES, r["key"])
         out["groups"] = {"intro": events_of(f.get(OBJ_INTRO), binary, r["key"]), "complete": events_of(f.get(OBJ_COMPLETE), binary, r["key"]),
                          "fail": events_of(f.get(OBJ_FAIL), binary, r["key"]), "hints": hint_groups, "failures": failure_groups}
+        # P13a: the objective's text, tObjectiveDefinition word 3 (the HAL id), and word 4 (its parameter): the poster's title
+        # (0x8264D130) and the objective's HUD text (ctor 0x82c738a4) are the one formatted with the other (0x8290c9a0). An
+        # empty string (offset 0x10 on the disc) is None.
+        definition = f.get(OBJECTIVE_DEFINITION)
+        raw = (items(definition) if "array" in definition else [definition["data"]])[:1] if definition else []
+        words = struct.unpack(">5I", bytes.fromhex(raw[0])[:20]) if raw else (0,) * 5
+        out["hal"], out["param"] = (cstr(self.bin, w, r["key"]) or None if 0 < w < len(self.bin) else None for w in words[3:5])
+        # P13b: its highlight (highlight_definition) and AllowAutoHighlightTiming.
+        out["highlight"] = highlight_definition(f.get(HIGHLIGHT), self.bin, r["key"])
+        out["auto_highlight"] = flag(f.get(AUTO_HIGHLIGHT))
         return out
+
+
+def highlight_definition(value, binary, key):
+    """P13b: a tHighlightDefinition {f32 pre-roll, f32 post-roll (seconds), 2 x 0, NIS definition A (words 4-19), B (words 20-35)}
+    as {pre, post, a, b}, each NIS definition {scene, at, dir} as skate3_online.nis_definition reads one, plus `play`: its entry in
+    highlights/tutorial.json, the scene itself or, placed away from the origin, `<objective>|a` / `|b` (highlights_part). None without
+    the field."""
+    if not value:
+        return None
+    w = struct.unpack(">36I", bytes.fromhex(value["data"])[:144])
+    fl = lambda x: round(struct.unpack(">f", struct.pack(">I", x))[0], 4)  # noqa: E731
+
+    def nis(o, side):
+        scene = cstr(binary, w[o], key) if 0 < w[o] < len(binary) else ""
+        at, to = [fl(x) for x in w[o + 4:o + 7]], [fl(x) for x in w[o + 8:o + 11]]
+        return {"scene": scene, "at": at, "dir": to, "play": f"{key}|{side}" if scene and any(at) else scene}
+    return {"pre": fl(w[0]), "post": fl(w[1]), "a": nis(4, "a"), "b": nis(20, "b")}
 
 
 def framework_bin(db, row):
@@ -1637,8 +1890,103 @@ def row_files(db, rows, locators, volumes, stage=STAGE_ONE):
         track = local[1].get(norm("TrackUniqueTrickGroup")) if local else None
         if track and int(track["data"][16:32], 16):
             out["unique_trick_group"] = "Hash_" + track["data"][16:32]
+        # P13a: the objective HUD's list rule for the row's groups (see HUD_LISTED), through the local data's parents.
+        hud = local[1] if local else {}
+        out["objective_hud"] = {"listed": u32(hud[HUD_LISTED]) if HUD_LISTED in hud else 0xFFFFFFFF,
+                                "changed": u32(hud[HUD_CHANGED]) if HUD_CHANGED in hud else 0xFFFFFFFF, "all": flag(hud.get(HUD_ALL))}
+        out["objectives_enabled"] = flag(gf.get(OBJECTIVES_ENABLED))
+        out["skatepark_tutorial"] = flag(gf.get(SKATEPARK_TUTORIAL))
         files[row] = out
     return files, {k: objectives.sources[k] for k in sorted(objectives.sources, key=int)}
+
+
+# ---------------------------------------------------------------- SI11: the sign-up poster's objective lines (posters.json)
+# The poster (challenge_signup 23, challenge_info SetMode 2) asks HUDComponents.SignUp_GetNumObjectives(killed) (0x8265CA00 ->
+# 0x8264C9C8) and SignUp_GetObjectiveTitle(i, killed) (0x8265CB28 -> 0x82661050: the i-th listed objective by the same walk,
+# 0x8264CD98, its text 0x8264D130, "#OBJECTIVE NOT VALID!" when that fails). Every row has a poster, so every row gets lines.
+LIST_TYPE, OFFLINE_LIST = "Hash_85D6B2C6AE61DD8B", "Hash_D6345DFCB23DB55E"   # 0x825A2F68 == 3 and offline (0x82743FC0): 0x826420B8's list
+RACE_TIME = "Hash_59D3D4996319A190"       # a Death Race's f32 seconds (0x82641F58)
+DEATH_RACE, OWN_THE_SPOT = 0x13, 9        # ChallengeType (KIND): 0x8264D1A4 / 0x8264D308
+DISPLAY_IN_HUD = norm("DisplayInHUD")
+POSTER_TEXTS = ("ID_OBJECTIVE_BEAT_SCORE", "ID_OBJECTIVE_DEATH_RACE_OWN", "ID_OBJECTIVE_DEATH_RACE_KILL")
+
+
+def poster_lines(obj, gf, kind):
+    """{"enabled": Mission.IsObjectivesEnabled (the Bool OBJECTIVES_ENABLED, 0x825C01C0 for a sign-up), "false" / "true": the Own it /
+    Kill it lines}. A line is [text id, its {0} or null] as SignUp_GetObjectiveTitle formats it (0x8290C9A0), null when the game shows
+    "#OBJECTIVE NOT VALID!", or a Death Race's Kill line [id, null, seconds] (the time goes through the locale's time format, which is
+    the race runner's: lead ruling 11-09, row RACE-TIME-FMT). `obj` is a skate3_online.Objectives, `gf` the row's
+    challenge_global_data fields through its parents, `kind` its ChallengeType."""
+    def shown(item):        # 0x8264C908: the item names a record whose DisplayInHUD is absent or set
+        r = obj.ref(item)
+        v = obj.chain(r).get(DISPLAY_IN_HUD) if r else None
+        return r is not None and (v is None or v["data"][:2] != "00")
+
+    def refs(value):        # a RefSpec field: its items, or the one a plain field names
+        return items(value) if value and "array" in value else [value["data"]] if value else []
+
+    def first_group(killed):
+        listed = items(gf.get(OBJECTIVES_KILLED_IT if killed else OBJECTIVES_OWNED))
+        return obj.ref(listed[0]) if listed else None
+
+    def listed(killed):     # 0x8264C9C8: the list's groups' shown objectives; an item that is no OBJECTIVE_GROUP counts none (0x8264CAB0)
+        groups = items(gf.get(OBJECTIVES_KILLED_IT if killed else OBJECTIVES_OWNED))
+        if groups:
+            return [x for item in groups for g in [obj.ref(item)] if g is not None and g["class"] == OBJECTIVE_GROUP
+                    for x in refs(obj.chain(g).get(OBJECTIVES)) if shown(x)]
+        if killed:
+            return []
+        # An empty Owned list: the Objectives list (0x825D3C90), or for list type 3 offline the other one (0x826420B8).
+        offline = LIST_TYPE in gf and u32(gf[LIST_TYPE]) == 3
+        return [x for x in items(gf.get(OFFLINE_LIST if offline else OBJECTIVES)) if shown(x)]
+
+    def title(killed, objective):
+        if kind == DEATH_RACE:      # every line (0x8264D1A4)
+            if not killed:
+                return ["ID_OBJECTIVE_DEATH_RACE_OWN", None]
+            return ["ID_OBJECTIVE_DEATH_RACE_KILL", None, round(f32(gf[RACE_TIME]), 4)] if RACE_TIME in gf else None
+        if kind == OWN_THE_SPOT:    # the list's first group's PointRequirement as "%i", when above 0 (0x8264D308..0x8264D3E4)
+            g = first_group(killed)
+            pr = obj.chain(g).get(POINT_REQUIREMENT) if g else None
+            points = struct.unpack(">i", bytes.fromhex(pr["data"])[:4])[0] if pr else 0
+            return ["ID_OBJECTIVE_BEAT_SCORE", str(points)] if points > 0 else None
+        # The objective's tObjectiveDefinition words 3 / 4 (its HAL id and parameter), as StoryObjectives.objective reads them.
+        definition = obj.chain(obj.ref(objective)).get(OBJECTIVE_DEFINITION)
+        raw = (items(definition) if "array" in definition else [definition["data"]])[:1] if definition else []
+        words = struct.unpack(">5I", bytes.fromhex(raw[0])[:20]) if raw else (0,) * 5
+        hal, param = (cstr(obj.bin, w, "poster") or None if 0 < w < len(obj.bin) else None for w in words[3:5])
+        return [hal, param]
+
+    out = {"enabled": flag(gf.get(OBJECTIVES_ENABLED))}
+    for killed in (False, True):
+        lines = [title(killed, x) for x in listed(killed)]
+        if not lines and kind == DEATH_RACE and (not killed or RACE_TIME in gf):
+            lines = [title(killed, None)]     # a race with none lists one (0x8264CD44)
+        out["true" if killed else "false"] = lines
+    return out
+
+
+def posters(db, rows, dlcs=()):
+    """{row: poster_lines} for every row of `rows`: the disc's from `db`, a package's from its DlcDb (whose bank follows the disc's)."""
+    out = {}
+    head = len(db.collections("challengebanks/main"))
+    for source, pack in [(db, None), *((d, d.banks[0].stem) for d in dlcs)]:
+        obj = Objectives(source)
+        records = normalised(source.collections("challengebanks/main"))
+        # A package's own copy of `default` is dropped so the disc's stays the chain's root (as career_rows).
+        bank = Bank(records[:head] + [r for r in records[head:] if r["key"] != "default"], ())
+        for name, row in rows.items():
+            if row.get("pack") != pack:
+                continue
+            g = bank.by.get((GLOBAL_DATA, key_hash(name)))
+            if g is None:
+                raise Refused("missing", name, "its challenge_global_data record is not in the bank")
+            gf = {}
+            for r in bank.chain(g):
+                for k, v in r["fields"].items():
+                    gf.setdefault(k, v)
+            out[name] = poster_lines(obj, gf, row["kind"])
+    return dict(sorted(out.items()))
 
 
 # ---------------------------------------------------------------- in-challenge speech (speech/)
@@ -1816,6 +2164,42 @@ def speech_layout(disc, files, work):
             conditions[bank][str(event)] = types[event]
             entries += len(out)
     return {"scripted": scripted, "banks": banks, "conditions": conditions}, jobs
+
+
+SPEECH_TUNING_CLASS = "Hash_%016X" % hash64("aud_speecheventtuning")
+SPEECH_TUNING = "Hash_D675AF88AC03844D"     # Sk8::Audio::tSpeechTuning, 0x40 bytes
+# The bank each record names its event for: SPCHType_0_EventID (main cast) and SPCHType_2_EventID (cameraman), as the vault spells their
+# keys (not hash64 of those names); 0 and 2 are the banks traced (ai_runtime.md 8).
+SPEECH_EVENT_FIELDS = {"maincast": "Hash_0AAB37BD4EDC0E9C", "cameraman": "Hash_390AB006B37728C8"}
+
+
+def speech_tuning(db):
+    """{bank: {"<event>": {"speaker_gap", "repeat", "repeat_coach", "repeat_reda", "chance"}}}: the aud_speecheventtuning record each
+    bank event plays under (its own SPCHType_<n>_EventID), tSpeechTuning through the parent chain. The gate 0x824a8c78 refuses a bank
+    line while less than `repeat` seconds passed since the same character's last line of this event (f1: the tuning's +0x18, +0x34 for
+    the coach 0x1F, +0x38 for Reda 0x1E; 0x824ac7a8-0x824ac7d4) or, when `speaker_gap` (+0x08, f2) is above 0, since that character's
+    last line of the bank; 0x824a75f0 then plays it when (rand() % 1000) x 0.1 < `chance` (+0x14) or `chance` >= 99.9. The times are
+    stamped when a line starts (0x824a90b8 after 0x824a7b28). An event no record names plays under `default` (every gap 0)."""
+    sc, _ = collections_bank(db)
+    out = {bank: {} for bank in SPEECH_EVENT_FIELDS}
+    for r in sc.of(SPEECH_TUNING_CLASS):
+        tuning = sc.get(r, SPEECH_TUNING)
+        if not tuning:
+            continue
+        raw = bytes.fromhex(tuning["data"])
+        if len(raw) < 0x40:
+            raise Refused("missing", r["key"], "tSpeechTuning is shorter than 0x40 bytes")
+        f = lambda at: round(struct.unpack(">f", raw[at:at + 4])[0], 4)     # noqa: E731
+        values = {"speaker_gap": f(0x08), "repeat": f(0x18), "repeat_coach": f(0x34), "repeat_reda": f(0x38), "chance": f(0x14)}
+        for bank, field in SPEECH_EVENT_FIELDS.items():
+            own = r["fields"].get(field)
+            if not own:
+                continue
+            event = str(u32(own))
+            if out[bank].get(event, values) != values:
+                raise Refused("key collision", r["key"], f"two {bank} tunings for event {event}")
+            out[bank][event] = values
+    return out
 
 
 def speech_export(disc, files, work, vgmstream=None):
@@ -2294,7 +2678,7 @@ def main(argv=None):
     p.add_argument("--disc", type=Path, required=True, help="extracted Skate 3 disc folder")
     p.add_argument("--dlc", type=Path, help="folder of the Skate 3 DLC packages (their rows and strings join the export)")
     p.add_argument("--assets", type=Path, required=True, help="the install's assets folder, read only (the language table)")
-    p.add_argument("--out", type=Path, required=True, help="folder that receives career.json, strings.json, scripts/, rows/, speech/, scenes/, cast/, screens/ and ai/ "
+    p.add_argument("--out", type=Path, required=True, help="folder that receives career.json, strings.json, scripts/, rows/, speech/, scenes/, cast/, screens/, ai/, indicator/, minimap/ and highlights/ "
                    "(the scripts need SKATE_JAVA and SKATE_UNLUAC, the speech and the scene beds SKATE_VGMSTREAM)")
     a = p.parse_args(argv)
     language = whole_json(a.assets / "private/challenge-map/runtime/challengemap.json")["language"]
@@ -2304,7 +2688,10 @@ def main(argv=None):
             dlcs = load_dlcs(a.dlc, db, Path(work) / "dlc") if a.dlc else []
             summary = export(db, a.out, dlcs, language, speech=lambda files, work: speech_export(a.disc, files, work),
                              scenes=lambda work: scene_export(a.disc, work), cast=lambda work: cast_part(a.disc, a.assets, work),
-                             screens=lambda work: screens_part(a.disc, a.assets, work), ai=lambda work: ai_part(a.disc, work))
+                             screens=lambda work: screens_part(a.disc, a.assets, work), ai=lambda work: ai_part(a.disc, work),
+                             looks=lambda indicators, rows, work: looks_part(a.disc, a.assets, indicators, work, rows),
+                             minimap=lambda db, dlcs, rows, work: minimap_part(a.disc, db, rows, work, dlcs),
+                             highlights=lambda db, files, work: highlights_part(a.disc, db, files, work))
         except Refused as e:
             print(f"refused ({e})", file=sys.stderr)
             return 2
@@ -2328,6 +2715,13 @@ def main(argv=None):
     print(f"screens: {sr['movies']} movies ({sr['files']} files, {sr['bytes']} bytes) under {a.out / 'screens'}")
     ai = summary["ai"]
     print(f"ai: {ai['rows']} rows ({ai['paths']} paths, {ai['tricks']} trick ids) under {a.out / 'ai'}")
+    lk = summary["looks"]
+    print(f"indicator looks: {lk['looks']} type / style pairs and {lk['textures']} textures under {a.out / 'indicator'}")
+    mm = summary["minimap"]
+    print(f"minimap: {mm['icons']} icon definitions, {mm['tracked']} of {mm['rows']} rows with a sign-up icon, {mm['textures']} atlas textures "
+          f"under {a.out / 'screens/minimap'}")
+    hl = summary["highlights"]
+    print(f"highlights: {hl['scenes']} scenes ({hl['placed']} placed definitions) under {a.out / 'highlights'}")
     if summary["missing"]:
         print(f"{len(summary['missing'])} ids named by rows, rewards and characters are not in the language table", file=sys.stderr)
     return 0

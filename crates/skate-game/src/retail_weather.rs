@@ -270,7 +270,7 @@ pub(crate) fn rain_level(
     retail: Option<&RetailScene>,
     customiser: Option<&crate::customiser::Customiser>,
 ) -> f32 {
-    menu.map_or(0., |m| strength(m.rain(), retail.is_some_and(|r| r.0), customiser.is_some_and(|c| c.open)))
+    menu.map_or(0., |m| strength(m.rain(), retail.is_some_and(|r| r.0), customiser.is_some_and(|c| c.in_room())))
 }
 
 /// Sets this frame's weather; effects that follow it run after.
@@ -344,7 +344,7 @@ fn apply(
     ),
 ) {
     *fallen = fall_offset(*fallen, time.delta_secs(), real.delta_secs(), cutscene.is_some_and(|c| c.active()));
-    let (on, editing) = (retail.is_some_and(|r| r.0), customiser.is_some_and(|c| c.open));
+    let (on, editing) = (retail.is_some_and(|r| r.0), customiser.is_some_and(|c| c.in_room()));
     let (rain, snow) = menu.as_ref().map_or((0., 0.), |m| (strength(m.rain(), on, editing), strength(m.snow(), on, editing)));
     let fog_choice = menu.as_ref().and_then(|m| m.fog()).filter(|_| on && !editing);
     // Not retail (user 10-19): the Christmas weather on every map (spec lead call); it only falls where it lies.

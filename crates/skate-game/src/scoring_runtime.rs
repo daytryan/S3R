@@ -727,6 +727,11 @@ impl Runtime {
     pub fn riding(&self) -> bool {
         self.collector != Collector::None
     }
+    /// Scoring output +0x393C (82DABFB0; the output's template resets it each frame, 82DE53F0): the Offboard collector
+    /// carries a hippyjump this frame (a Skate 3 leader's on-foot record reads it, 0x8246E114).
+    pub(crate) fn hippyjump(&self) -> bool {
+        self.collector == Collector::Offboard && self.carriers[0].is_some()
+    }
     /// The air collector is live: the skater is airborne on the board (S.K.A.T.E.'s attempt watcher).
     pub(crate) fn in_air(&self) -> bool {
         self.collector == Collector::Air

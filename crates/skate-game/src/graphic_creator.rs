@@ -278,6 +278,14 @@ impl Creator {
             let rows: Vec<(String, [u32; 2])> = e.doc().layers.iter().rev().map(|l| (s.thumbs.picture(l), [THUMB, THUMB])).collect();
             movie.extend(board::layer_thumbs(&rows, first));
         }
+        // The Layers and Start From pages are the movie's List, which has no info panel: the highlighted row's words
+        // (its hint, or the editor's note) are printed where the option pages' panel is.
+        if e.mode == Mode::Board || (e.mode == Mode::StartFrom && !e.from_other) {
+            let page = pages::page(e, &s.thumbs);
+            if let Some(row) = page.rows.get(page.index) {
+                movie.extend(board::info(art, &row.description));
+            }
+        }
         let outline = s.outlines.get(e.zone()).filter(|m| m.edges.contains(&1) && s.outline_shown == Some(e.zone()));
         movie.extend(board::board(e, art, garment, outline, e.grid, language));
         movie.extend(board::legend(e, art, language));
@@ -1351,6 +1359,29 @@ mod tests {
         check(&added, &board_draws);
         assert!(movie.iter().any(|d| d.texture.ends_with("buttons/A.rgba")), "the movie's own A legend");
         assert!(movie.iter().any(board::is_rotate_skater), "the movie draws Rotate Skater");
+        // The movie's List has no info panel: the creator prints the highlighted row's words in the panel's place,
+        // inside its box (the Layers hint here, Start From's row there).
+        let hint = |added: &[Draw]| -> Vec<[f32; 4]> {
+            added.iter().filter(|d| d.texture.contains("/fonts/")).filter_map(board::bounds).filter(|b| b[2] <= board::CAS_CARD[2] && b[1] < 620.).collect()
+        };
+        let mut start = sample();
+        start.start_new(Vec::new());
+        for (page, words) in [("Layers", hint(&added)), ("Start From", hint(&render("creator-start", start, false).1))] {
+            assert!(!words.is_empty(), "{page}: the row's words show");
+            for b in words {
+                assert!(b[0] >= 105. && b[2] <= 434. && b[1] >= 487. && b[3] <= HELP_BOTTOM + 1., "{page}: outside the panel: {b:?}");
+            }
+        }
+        // A long list (17 layers, the last one highlighted) stays above it.
+        let mut e = sample();
+        let one = e.sides[0].doc.layers[0].clone();
+        e.sides[0].doc.layers.extend(vec![one; 12]);
+        e.layer = 0;
+        let (long, ..) = render("creator-layers-long", e, false);
+        for d in long.iter().filter(|d| d.texture.contains("/fonts/") && d.multiply[3] > 0.) {
+            let b = board::bounds(d).unwrap();
+            assert!(b[2] > board::CAS_CARD[2] || b[3] <= 474. || b[1] >= 620., "a list row under the hint: {b:?}");
+        }
     }
 
     #[test]

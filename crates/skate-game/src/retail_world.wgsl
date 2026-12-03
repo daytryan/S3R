@@ -76,14 +76,28 @@ fn s1_untone(v: vec3<f32>) -> vec3<f32> {
     let y2 = (v/1.41)*(v/1.41);
     return select(8.0*y2-3.0,1.0-sqrt(max(1.0-2.0*y2,vec3<f32>(0.0))),2.0*y2 <= vec3<f32>(1.0));
 }
-// Skate 1 GetLightMap: four half-texel taps averaged. The installed page already holds LUT(lm_val) (its 32-texel
-// lightmapLUTTexture). The LUT is piecewise linear, so averaging after it equals averaging before except where the
-// four taps straddle one of its two knees.
-fn s1_lightmap4(slot: u32, uv: vec2<f32>) -> vec3<f32> {
+// Skate 1's lightmapLUTTexture: 32 texels its exe builds at boot (0x8274a588) from vault row 2256FA0A67857D00 (class
+// 1FFDC8E3ACA07C1F): black at texel 0, (.165, .22006, .3) at 6, (.9, .8748, .81) at 24, (1, .97436, .89743) at 31,
+// linear between, 8 bits each. shortcut: only the knots are truncated here; the texels between them are within 1/255.
+fn s1_lut(v: f32) -> vec3<f32> {
+    let x = clamp(v*32.0-0.5,0.0,31.0);
+    let c1 = vec3<f32>(42.0,56.0,76.0)/255.0;
+    let c2 = vec3<f32>(229.0,223.0,206.0)/255.0;
+    if x < 6.0 { return c1*(x/6.0); }
+    if x < 24.0 { return mix(c1,c2,(x-6.0)/18.0); }
+    return mix(c2,vec3<f32>(255.0,248.0,228.0)/255.0,(x-24.0)/7.0);
+}
+// Skate 1 GetLightMap: four half-texel taps averaged. A disc page (ch = channel + 1) holds up to three greyscale
+// lightmaps in R, G, B: the channel's taps averaged, then the LUT, as retail. The mod's pages (ch 0) already hold
+// LUT(lm_val); the LUT is piecewise linear, so averaging after it equals averaging before except where the four taps
+// straddle one of its two knees.
+fn s1_lightmap4(slot: u32, uv: vec2<f32>, ch: u32) -> vec3<f32> {
     let t = 0.5/vec2<f32>(bindings::lightmap_dimensions(slot));
-    return (bindings::sample_lightmap(slot,uv+t,0.0).rgb+bindings::sample_lightmap(slot,uv-t,0.0).rgb
+    let l = (bindings::sample_lightmap(slot,uv+t,0.0).rgb+bindings::sample_lightmap(slot,uv-t,0.0).rgb
         +bindings::sample_lightmap(slot,uv+t*vec2<f32>(-1.0,1.0),0.0).rgb
         +bindings::sample_lightmap(slot,uv+t*vec2<f32>(1.0,-1.0),0.0).rgb)*0.25;
+    if ch != 0u { return s1_lut(l[ch-1u]); }
+    return l;
 }
 
 @fragment
@@ -113,6 +127,8 @@ fn fragment(i: VertexOutput) -> @location(0) vec4<f32> {
     let a = bindings::sample_diffuse(slot, diffuse_uv);
     // Skate 1 lightmap.psh / transparentlightmap.psh take four taps; tree.psh one (GetLightMap_SingleTap).
     let four_taps = s1 && fam != 9u && fam != 10u;
+    // Skate 1 disc pages (Definition::build, flags bits 16-17): the material's lightmap channel + 1, else 0.
+    let s1_ch = (flags >> 16u) & 3u;
     // FPS pass 10-23 (SKATE_FPS_LM1): the single tap only where something reads it; four-tap families never do.
     // An explicit level, so it may sit in a branch.
     var lm = vec3<f32>(0.0);
@@ -121,6 +137,8 @@ fn fragment(i: VertexOutput) -> @location(0) vec4<f32> {
 #else
     if !four_taps { lm = bindings::sample_lightmap(slot, i.uv_b, 0.0).rgb; }
 #endif
+    // GetLightMap_SingleTap (trees): the channel through the LUT.
+    if s1_ch != 0u { lm = s1_lut(lm[s1_ch-1u]); }
     // Sample before alpha rejection: implicit derivatives must be uniform.
     var nm = vec3<f32>(0.5,0.5,1.0);
     var detail = vec2<f32>(0.5);
@@ -196,7 +214,7 @@ fn fragment(i: VertexOutput) -> @location(0) vec4<f32> {
 #endif
     var lin = vec3<f32>(0.0);
     var lm_s = lm;
-    if four_taps { lm_s = s1_lightmap4(slot,i.uv_b); }
+    if four_taps { lm_s = s1_lightmap4(slot,i.uv_b,s1_ch); }
     var baked = lm_s*lm_s;
 #ifdef SCREEN_SPACE_AMBIENT_OCCLUSION
     // ponytail: lightmaps already bake AO, so SSAO only half-darkens the world
@@ -398,8 +416,11 @@ fn fragment(i: VertexOutput) -> @location(0) vec4<f32> {
         }
     } else if MAY_WORLD && s1 {
         // Skate 1 lightmap.psh / transparentlightmap.psh: ambient (0) + diffuse·palette (1)·LUT(lm_val)·diffuse_scale
-        // (1.7), in gamma ('default' material row). Alpha as the Skate 3 path draws these families.
-        lin = s1_untone(a.rgb*sqrt(baked)*1.7)/p.mode.w;
+        // (1.7), in gamma ('default' material row). Alpha as the Skate 3 path draws these families. The decal shaders
+        // (decalground.psh and kin) light lerp(diffuse, decal, decal.a).
+        var c = a.rgb;
+        if (fam == 3u || fam == 4u) && (flags & 8u) != 0u && (flags & 512u) == 0u { c = mix(c,art.rgb,art.a); }
+        lin = s1_untone(c*sqrt(baked)*1.7)/p.mode.w;
         if fam >= 7u { alpha = a.a; }
     } else if MAY_WORLD && s2 {
         // Skate 2 world pixel shaders, decoded from the retail ucode (GRADING_AUDIT_S2.md,

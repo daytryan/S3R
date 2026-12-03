@@ -29,16 +29,16 @@ const COLOR_MATERIAL_FLAGS_ALPHA_MODE_BLEND: u32         = 2147483648u; // (2u32
 fn fragment(
     mesh: VertexOutput,
 ) -> @location(0) vec4<f32> {
-    var output_color: vec4<f32> = material.color;
+    var output_color: vec4<f32> = stored(material.color);
 
 #ifdef VERTEX_COLORS
-    output_color = output_color * mesh.color;
+    output_color = output_color * stored(mesh.color);
 #endif
 
     let uv = (material.uv_transform * vec3(mesh.uv, 1.0)).xy;
 
     if ((material.flags & COLOR_MATERIAL_FLAGS_TEXTURE_BIT) != 0u) {
-        output_color = output_color * textureSample(texture, texture_sampler, uv);
+        output_color = output_color * stored(textureSample(texture, texture_sampler, uv));
     }
 
     output_color = alpha_discard(material, output_color);
@@ -47,6 +47,17 @@ fn fragment(
     output_color = tonemapping::tone_mapping(output_color, view.color_grading);
 #endif
     return output_color;
+}
+
+// Skate 3 patch (vendor/README.md, APT-GAMMA): under GAMMA_BLEND (a
+// GammaBlend::Main view's non-sRGB target) a factor as the console stores it: its linear value sRGB-encoded, so the
+// fragment multiplies, writes and blends gamma values. Otherwise the factor itself.
+fn stored(c: vec4<f32>) -> vec4<f32> {
+#ifdef GAMMA_BLEND
+    return vec4(select(1.055 * pow(c.rgb, vec3(1.0 / 2.4)) - 0.055, c.rgb * 12.92, c.rgb <= vec3(0.0031308)), c.a);
+#else
+    return c;
+#endif
 }
 
 fn alpha_discard(material: ColorMaterial, output_color: vec4<f32>) -> vec4<f32> {

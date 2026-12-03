@@ -22,7 +22,8 @@ The .rx2 (peer-ai-paths.md; RW4 arena, big-endian; every offset is relative to t
   (7, or 71 on a few; unrecovered).
 - node, 44 bytes: f32x3 position, f32x3 displacement per tick, 4+4 unknown bytes, u32 ExtendedNodeData offset (node-relative, 0 =
   none), u8 ticks since the previous node (1/60 s), u8 +37, u8 +38 (unknown), u8 state (0 normal, 1 takeoff, 2 landing, 4, 66),
-  4 flag bytes (+40). Decoded: +24 board / +28 skater quats ("board"/"skater"), +37/+38 half-widths in 0.02 m ("widths",
+  4 flag bytes (+40). Decoded: +24 board / +28 skater quats ("board"/"skater"; a row's export also keeps the 8 bytes as two
+  big-endian words, "packed": what the leader's sample 0x82454DB0 unpacks, 0x82459BF0), +37/+38 half-widths in 0.02 m ("widths",
   left first), +40's top byte ("flags": 0x01 flipped, 0x02 crouch, 0x04 airborne, 0x08 off-board) - round2-research4 Q3.
 - ExtendedNodeData, 40 bytes: f32x9 (launch position, launch velocity m/s, a third vector), s16 trick (-1 none; the index into
   crates/skate-core/src/scoring/catalog.rs IDENTIFIERS, the TU3 trick table), u8 +38, u8 +39 (1 = a launch record).
@@ -240,6 +241,8 @@ def row_export(row, data, source, filters, tricks, raw=False):
     out = {"row": row, "kind": row.split("_")[0], "source": source, "sha256": hashlib.sha256(data).hexdigest(),
            "ticks_per_second": 60, "filters": report, "roots": sorted(in_file - targeted), "coverage": coverage,
            "paths": paths}
+    for p in paths:
+        p["packed"] = [list(struct.unpack(">2I", bytes.fromhex(r[:16]))) for r in p["raw"]]
     if not raw:
         for p in paths:
             del p["raw"]

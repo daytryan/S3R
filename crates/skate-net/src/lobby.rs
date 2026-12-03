@@ -66,6 +66,31 @@ const COOKIE_RATE: f64 = 100.;
 /// Datagrams per second one link gets decoded; the rest are dropped unread (online safety 3.7). A look downloads at
 /// up to ~4 MB/s from one sender.
 const LINK_RX_RATE: f64 = 4000.;
+/// Audit 11-09: datagrams per second from a link's endpoint without our token (a first PING, a HELLO before its cookie)
+/// that get read at all. They had the link's whole allowance, so forged ones "from" a member starved its real traffic.
+const JUNK_RX_RATE: f64 = 100.;
+/// Audit 11-09: record bytes per second (and the most that may bunch up) the host takes from one member. Unlimited,
+/// one modified client rewriting its 256 records filled the relay budget ([`RECORD_RATE`]) for the whole lobby. An
+/// honest member's are far under it (mods: ~7 kB/s a car); past it a record waits for its sender's resend.
+const APP_RX_RATE: f64 = 32_000.;
+const APP_RX_BANK: f64 = 64_000.;
+/// Audit 11-09: a connection's new actor id is taken once its last one is this old (ms). Changed every HELLO, each one
+/// was a full ROSTER to everyone and every look upload to it started over.
+const ACTOR_CHANGE_MS: u64 = 3000;
+/// Audit 11-24 (B1, B3): how long the host remembers an endpoint's last admission and leave, and keeps a timed-out
+/// actor id for its own endpoint; and how long a GOODBYE keeps its actor out (a HELLO or ROSTER in flight).
+const REMEMBER_MS: u64 = 60_000;
+/// Audit 11-24 (B4): COOKIE replies a second to one endpoint over Steam (Steam endpoints cannot be forged); an honest
+/// joiner needs one or two.
+const PEER_COOKIES: f64 = 4.;
+/// Audit 11-24 (S-T2): a member admitted this long ago (ms) without a valid `@player` is removed, as a kick is.
+const NAMELESS_MS: u64 = 10_000;
+/// A token bucket `(credits, when filled)` of `rate` a second holding `bank` at most: takes `cost`, or refuses.
+fn take(bucket: &mut (f64, u64), rate: f64, bank: f64, cost: f64, now: u64) -> bool {
+    let credits = (bucket.0 + now.saturating_sub(bucket.1).min(1000) as f64 / 1000. * rate).min(bank);
+    *bucket = (if credits < cost { credits } else { credits - cost }, now);
+    credits >= cost
+}
 /// A link nobody has heard from this long is dropped (the host's member, a member's host) or, member to member, gets
 /// probes only until it answers. Retail kicks a silent player at its mRcvTimeOut, the online config's "timeoutMS"
 /// (default 5000 ms, Player::Update 0x82DD04E0; .superpowers/sdd/2026-10-26-voice/retail-timeouts.md).
@@ -190,6 +215,8 @@ struct Link {
     app_sent: BTreeMap<u64, BTreeMap<String, (u64, u32)>>,
     app_acks: BTreeMap<u64, BTreeMap<String, u32>>,
     app_round: usize,
+    /// Audit 11-24 (B2): the owner whose record the last pass could not afford: its turn resumes there.
+    app_owner: u64,
     last_ack: u64,
     /// perf 10-18: the [BODY, POSE] sequences of this member's streams we last acknowledged to it.
     acked: [u32; 2],
@@ -212,8 +239,17 @@ struct Link {
     verified: bool,
     /// When it was created or went silent: probes slow down after 10 s.
     probing: u64,
+    /// Audit 11-24 (N-5): it answered once (then went silent): its probes stay 1 a second.
+    answered: bool,
     /// Receive token bucket ([`LINK_RX_RATE`]) and when it was last filled.
     rx: (f64, u64),
+    /// The same for datagrams without our token ([`JUNK_RX_RATE`]), and (host) its record bytes ([`APP_RX_RATE`]).
+    rx_junk: (f64, u64),
+    app_rx: (f64, u64),
+    /// Host: when this endpoint's actor was admitted ([`ACTOR_CHANGE_MS`]), and when it last had us send it every
+    /// record again (M4; once a [`LINK_TIMEOUT_MS`], as an honest timeout is).
+    born: u64,
+    forgot_at: Option<u64>,
     /// When `chat_in` last moved, and how often `chat_out` went out unacknowledged (resends back off: C10).
     chat_at: u64,
     chat_tries: u32,
@@ -224,7 +260,12 @@ impl Link {
             theirs: 0,
             verified: false,
             probing: now,
+            answered: false,
             rx: (LINK_RX_RATE, now),
+            rx_junk: (JUNK_RX_RATE, now),
+            app_rx: (APP_RX_BANK, now),
+            born: now,
+            forgot_at: None,
             chat_at: now,
             chat_tries: 0,
             actor,
@@ -236,6 +277,7 @@ impl Link {
             app_sent: BTreeMap::new(),
             app_acks: BTreeMap::new(),
             app_round: 0,
+            app_owner: 0,
             last_ack: 0,
             acked: [0; 2],
             last_ping: 0,
@@ -291,9 +333,18 @@ pub struct Session {
     secret: [u8; 32],
     probe_credits: f64,
     cookie_credits: f64,
-    /// Actors that said GOODBYE: a ROSTER or HELLO still in flight never brings them back (actor ids are per session).
-    // ponytail: grows by one per leave for the session's life; a few kB after thousands of leaves.
-    departed: std::collections::BTreeSet<u64>,
+    /// Audit 11-24 (B4): Steam only: each endpoint's COOKIE replies ([`PEER_COOKIES`]); Direct uses `cookie_credits`.
+    cookies_to: BTreeMap<u64, (f64, u64)>,
+    /// Actors that said GOODBYE, and when: a ROSTER or HELLO still in flight never brings them back (actor ids are per
+    /// session). Audit 11-24 (B1): kept [`REMEMBER_MS`], at most 4 * MAX_PLAYERS.
+    departed: BTreeMap<u64, u64>,
+    /// Host, audit 11-24 (B1, B3): per endpoint, its last admitted actor, when, and when its link went (0: still in);
+    /// kept [`REMEMBER_MS`] after both.
+    joins: BTreeMap<u64, (u64, u64, u64)>,
+    /// A ROSTER was taken in this session (N-1: a later silent host counts as lost).
+    ever_connected: bool,
+    /// Host: when members' names were last checked ([`NAMELESS_MS`]).
+    names_checked: u64,
     host: Option<u64>,
     links: BTreeMap<u64, Link>,
     pending: Vec<Outgoing>,
@@ -329,6 +380,8 @@ pub struct Session {
     /// perf 10-18: a record changed or was acknowledged since the last record pass, and when that pass ran.
     app_dirty: bool,
     last_app: u64,
+    /// When the host's COOKIE last had us send everything again (audit 11-09: once a [`LINK_TIMEOUT_MS`]).
+    resynced: Option<u64>,
 }
 impl Session {
     pub fn new(session: u64, info: Info, host: Option<u64>) -> Self {
@@ -355,7 +408,11 @@ impl Session {
             host_lost: false,
             mismatch: None,
             banned: Default::default(),
-            departed: Default::default(),
+            cookies_to: BTreeMap::new(),
+            departed: BTreeMap::new(),
+            joins: BTreeMap::new(),
+            ever_connected: false,
+            names_checked: 0,
             pending: vec![],
             last_hello: 0,
             last_roster: 0,
@@ -380,6 +437,7 @@ impl Session {
             chat_limit: Default::default(),
             app_dirty: false,
             last_app: 0,
+            resynced: None,
         }
     }
     /// An external membership authority chooses the new endpoint. Preserve our
@@ -399,6 +457,10 @@ impl Session {
         }
         for link in self.links.values_mut() {
             link.seen = link.seen.max(now);
+            // Audit 11-24 (S-T2): a new host counts a member's NAMELESS_MS from the hand-over.
+            if host.is_none() {
+                link.born = link.born.max(now);
+            }
             link.roster_ack = 0;
             link.roster_sent = (0, 0);
         }
@@ -425,13 +487,19 @@ impl Session {
     /// Host only: drop `actor`, ban its endpoint for this session, tell it why. Returns the
     /// banned endpoint (a SteamID in Steam sessions), which is the only trustworthy identity.
     pub fn kick(&mut self, actor: u64) -> Option<u64> {
+        self.expel(actor, true)
+    }
+    /// [`Self::kick`], with the ban or (`ban` false) without it.
+    fn expel(&mut self, actor: u64, ban: bool) -> Option<u64> {
         if !self.is_host() || actor == self.local {
             return None;
         }
         let peer = self.endpoint(actor)?;
         let theirs = self.links.remove(&peer).map_or(0, |l| l.theirs);
         self.actors.remove(&actor);
-        self.banned.insert(self.ban_key(peer));
+        if ban {
+            self.banned.insert(self.ban_key(peer));
+        }
         let mut b = packed::header(self.session, self.local, REJECT, 0);
         b.push(REJECT_KICKED);
         packed::stamp(&mut b, theirs);
@@ -467,8 +535,10 @@ impl Session {
     }
     /// Voice chat (the game's voice thread): where our voice goes. Verified links, less `exclude` (an endpoint: the
     /// game's blocked players; Steam endpoints are SteamIDs), each with the token it gave us.
-    pub fn voice_route(&self, exclude: impl Fn(u64) -> bool) -> crate::voice::VoiceRoute {
-        let peers = self.links.iter().filter(|&(&p, l)| l.verified && !exclude(p)).map(|(&p, l)| (p, l.theirs)).collect();
+    pub fn voice_route(&self, exclude: impl Fn(u64, u64) -> bool) -> crate::voice::VoiceRoute {
+        // `exclude(endpoint, actor)`. Audit 11-09: by actor too: a block is saved under the Steam id a player reports,
+        // which need not be the endpoint (a modified build's; any Direct player's), so a blocked player still heard us.
+        let peers = self.links.iter().filter(|&(&p, l)| l.verified && !exclude(p, l.actor)).map(|(&p, l)| (p, l.theirs)).collect();
         crate::voice::VoiceRoute { session: self.session, local: self.local, congested: self.congested, peers }
     }
     /// Voice chat: whose voice we take. Verified links, with their actor and our token for them.
@@ -482,6 +552,11 @@ impl Session {
     }
     pub fn is_banned(&self, peer: u64) -> bool {
         self.banned.contains(&self.ban_key(peer))
+    }
+    /// Audit 11-24 (S-T2): `actor` has a `@player` record the member lists can show ([`crate::roster::members`]).
+    fn named(&self, actor: u64) -> bool {
+        let record = self.actors.get(&actor).and_then(|a| a.application.get(crate::roster::PLAYER_KEY));
+        record.is_some_and(|r| crate::roster::Player::decode(&r.value).is_some())
     }
     /// The host's actor id: ours when hosting, else the actor behind the host link (once its ROSTER arrived).
     /// Audit 10-28 #7: our link to `actor` answers (or it is us). A member whose link went silent stays on the host's
@@ -647,30 +722,36 @@ impl Session {
         if session != self.session || actor == 0 {
             return;
         }
-        // 3.7: a link's datagrams past LINK_RX_RATE are dropped before anything is decoded.
+        // 3.4: only a datagram carrying the token we gave this endpoint is from whoever we gave it to.
+        let authed = packed::token(data) == self.token(peer);
+        // 3.7: a link's datagrams past LINK_RX_RATE are dropped before anything is decoded. Audit 11-09: those without
+        // our token have their own small allowance, so forged ones can't use up the member's.
         if let Some(link) = self.links.get_mut(&peer) {
-            let (credits, at) = link.rx;
-            let credits = (credits + now.saturating_sub(at).min(1000) as f64 / 1000. * LINK_RX_RATE).min(LINK_RX_RATE);
-            if credits < 1. {
-                link.rx = (credits, now);
+            let (bucket, rate) = if authed { (&mut link.rx, LINK_RX_RATE) } else { (&mut link.rx_junk, JUNK_RX_RATE) };
+            if !take(bucket, rate, rate, 1., now) {
                 self.stats.invalid += 1;
                 return;
             }
-            link.rx = (credits - 1., now);
         }
-        // 3.4: only a datagram carrying the token we gave this endpoint is from whoever we gave it to.
-        let authed = packed::token(data) == self.token(peer);
         let mut r = Reader(&data[HEADER..]);
         if kind == HELLO && self.is_host() {
             let (Some(info), Some(roster_ack), Some(theirs)) = (read_info(&mut r), r.u32(), r.u64()) else {
                 return;
             };
-            if !r.0.is_empty() || info.id != actor || actor == self.local || theirs == 0 || self.departed.contains(&actor) {
+            if !r.0.is_empty() || info.id != actor || actor == self.local || theirs == 0 || self.departed.contains_key(&actor) {
                 return;
             }
             let cookie = |s: &mut Self| {
-                if s.cookie_credits >= 1. {
-                    s.cookie_credits -= 1.;
+                // Audit 11-24 (B4): over Steam an allowance per endpoint, so one sender cannot use up everyone's.
+                let allowed = if s.direct {
+                    s.cookie_credits >= 1.
+                } else {
+                    take(s.cookies_to.entry(peer).or_insert((PEER_COOKIES, now)), PEER_COOKIES, PEER_COOKIES, 1., now)
+                };
+                if allowed {
+                    if s.direct {
+                        s.cookie_credits -= 1.;
+                    }
                     let mut b = packed::header(s.session, s.local, COOKIE, 0);
                     b.extend(s.token(peer).to_le_bytes());
                     packed::stamp(&mut b, theirs);
@@ -708,13 +789,26 @@ impl Session {
             {
                 return;
             }
+            // Audit 11-24 (B3): a timed-out member's actor id stays its own endpoint's for a while (another taking it
+            // locked the member out for good).
+            if self.joins.iter().any(|(&endpoint, &(id, _, gone))| endpoint != peer && id == actor && gone != 0 && now.saturating_sub(gone) < REMEMBER_MS) {
+                return;
+            }
             let old = self.links.get(&peer).map(|l| l.actor);
+            // Audit 11-09: not a new id every HELLO; an honest quick rejoin's next HELLO (500 ms on) is taken. Audit
+            // 11-24 (B1): counted from the endpoint's last admission, across a GOODBYE or a timeout too (a link a new
+            // host inherited: from its creation).
+            let last = self.joins.get(&peer).map(|&(id, at, _)| (id, at)).or_else(|| self.links.get(&peer).map(|l| (l.actor, l.born)));
+            if last.is_some_and(|(id, at)| id != actor && now.saturating_sub(at) < ACTOR_CHANGE_MS) {
+                return;
+            }
             if old != Some(actor) {
                 if let Some(old) = old {
                     self.actors.remove(&old);
                 }
                 self.links.insert(peer, Link::new(actor, now));
                 self.actors.insert(actor, Actor::new(info));
+                self.joins.insert(peer, (actor, now, 0));
                 self.roster_dirty = true;
             }
             let link = self.links.get_mut(&peer).unwrap();
@@ -722,8 +816,11 @@ impl Session {
             link.theirs = theirs;
             link.verified = true;
             // M4 (end review 10-12): it timed us out (dropped our actor and its records): send them all again.
-            let forgot = roster_ack == 0 && link.roster_ack != 0;
+            let forgot = roster_ack == 0
+                && link.roster_ack != 0
+                && link.forgot_at.is_none_or(|at| now.saturating_sub(at) >= LINK_TIMEOUT_MS);
             if forgot {
+                link.forgot_at = Some(now);
                 link.app_sent.clear();
                 link.app_acks.clear();
             }
@@ -747,6 +844,7 @@ impl Session {
                     | crate::blob::META
                     | crate::blob::DATA
                     | crate::blob::ACK
+                    | crate::blob::WANT
                     | GOODBYE
             )
         {
@@ -791,12 +889,21 @@ impl Session {
                 link.seen = now;
                 // Audit 10-24: when already in, the host timed us out and has nothing of ours (nor have the others):
                 // our records and look go again, and the HELLO comes afresh, without a roster.
-                link.app_sent.clear();
-                link.app_acks.clear();
-                self.received_roster = 0;
-                self.blobs.forget(None);
-                // HELLO again at once, now with the cookie.
-                self.last_hello = 0;
+                // Audit 11-09: only when we were in, and once a timeout: a host repeating COOKIEs had us offer our look
+                // to every member and send every record again each time.
+                let gated = self.received_roster != 0 && self.resynced.is_some_and(|at| now.saturating_sub(at) < LINK_TIMEOUT_MS);
+                if self.received_roster != 0 && !gated {
+                    self.resynced = Some(now);
+                    link.app_sent.clear();
+                    link.app_acks.clear();
+                    self.received_roster = 0;
+                    self.blobs.forget(None);
+                }
+                // HELLO again at once, now with the cookie. Audit 11-24: not for one the gate refused (a HELLO / COOKIE
+                // ping-pong at service rate).
+                if !gated {
+                    self.last_hello = 0;
+                }
             }
             return;
         }
@@ -853,7 +960,7 @@ impl Session {
             if !unique || actor == self.local || entries[0].0.id != actor || !entries.iter().any(|(i, _)| i.id == self.local) {
                 return;
             }
-            let entries: Vec<(Info, u64)> = entries.into_iter().filter(|(i, _)| i.id == actor || !self.departed.contains(&i.id)).collect();
+            let entries: Vec<(Info, u64)> = entries.into_iter().filter(|(i, _)| i.id == actor || !self.departed.contains_key(&i.id)).collect();
             // A link to every other member (endpoint as the host sees it); the host link stays.
             self.links.retain(|&p, l| p == peer || entries.iter().any(|(i, e)| i.id == l.actor && *e == p));
             for &(info, endpoint) in &entries[1..] {
@@ -863,6 +970,7 @@ impl Session {
             }
             let infos: Vec<Info> = entries.into_iter().map(|(i, _)| i).collect();
             self.received_roster = seq;
+            self.ever_connected = true;
             self.host_lost = false;
             self.rejected = None;
             self.links.get_mut(&peer).unwrap().actor = actor;
@@ -895,10 +1003,10 @@ impl Session {
         }
         if matches!(
             kind,
-            crate::blob::META | crate::blob::DATA | crate::blob::ACK
+            crate::blob::META | crate::blob::DATA | crate::blob::ACK | crate::blob::WANT
         ) {
             // B4 (10-12 audit): a look comes from its owner's own link only, like movement (peer to peer).
-            let valid = self.links[&peer].actor == actor && (kind == crate::blob::ACK || (actor != self.local && self.actors.contains_key(&actor)));
+            let valid = self.links[&peer].actor == actor && (matches!(kind, crate::blob::ACK | crate::blob::WANT) || (actor != self.local && self.actors.contains_key(&actor)));
             if valid {
                 self.blobs.receive(peer, actor, kind, seq, &data[HEADER..], now);
                 self.links.get_mut(&peer).unwrap().seen = now;
@@ -930,7 +1038,8 @@ impl Session {
             return;
         }
         if kind == APPLICATION {
-            if actor == self.local || (self.is_host() && self.links[&peer].actor != actor) {
+            let host = self.is_host();
+            if actor == self.local || (host && self.links[&peer].actor != actor) {
                 return;
             }
             let Some(a) = self.actors.get_mut(&actor) else {
@@ -954,6 +1063,10 @@ impl Session {
                 return;
             }
             if a.application.get(key).is_none_or(|old| seq > old.seq) {
+                // Audit 11-09: a member's changes within APP_RX_RATE; past it, unacknowledged, so it comes again.
+                if host && !take(&mut self.links.get_mut(&peer).unwrap().app_rx, APP_RX_RATE, APP_RX_BANK, r.0.len() as f64, now) {
+                    return;
+                }
                 a.application.insert(
                     key.into(),
                     Application {
@@ -1050,7 +1163,15 @@ impl Session {
             }
             self.links.remove(&peer);
             self.actors.remove(&actor);
-            self.departed.insert(actor);
+            self.departed.insert(actor, now);
+            if self.departed.len() > 4 * MAX_PLAYERS {
+                if let Some(oldest) = self.departed.iter().min_by_key(|&(_, &at)| at).map(|(&id, _)| id) {
+                    self.departed.remove(&oldest);
+                }
+            }
+            if let Some(join) = self.joins.get_mut(&peer) {
+                join.2 = now.max(1);
+            }
             if self.is_host() {
                 self.roster_dirty = true;
             } else if self.host == Some(peer) {
@@ -1129,15 +1250,19 @@ impl Session {
         self.links.get_mut(&peer).unwrap().seen = now;
     }
     pub fn goodbye(&self) -> Vec<Outgoing> {
-        self.links
+        let once: Vec<(u64, Vec<u8>)> = self
+            .links
             .iter()
             .filter(|(_, l)| l.verified)
             .map(|(&peer, l)| {
                 let mut data = packed::header(self.session, self.local, GOODBYE, 0);
                 packed::stamp(&mut data, l.theirs);
-                Outgoing { peer, data }
+                (peer, data)
             })
-            .collect()
+            .collect();
+        // Audit 11-24 (N-3): three rounds of every link (one lost datagram made a clean quit a 5 s timeout); a repeat
+        // finds the link gone and is dropped. The Steam relay sends each round in its own packet.
+        (0..3).flat_map(|_| once.iter().map(|(peer, data)| Outgoing { peer: *peer, data: data.clone() })).collect()
     }
     pub fn service(&mut self, now: u64) -> Vec<Outgoing> {
         let mut output = self.service_unstamped(now);
@@ -1169,8 +1294,11 @@ impl Session {
             if host.is_some_and(|h| h != p) && l.verified && now.saturating_sub(l.seen) > LINK_TIMEOUT_MS {
                 l.verified = false;
                 l.probing = now;
+                l.answered = true;
             }
         }
+        self.departed.retain(|_, at| now.saturating_sub(*at) < REMEMBER_MS);
+        self.cookies_to.retain(|_, bucket| now.saturating_sub(bucket.1) < 1000);
         if self.is_host() {
             let expired: Vec<_> = self
                 .links
@@ -1182,6 +1310,28 @@ impl Session {
                 self.links.remove(&peer);
                 self.actors.remove(&id);
                 self.roster_dirty = true;
+                if let Some(join) = self.joins.get_mut(&peer) {
+                    join.2 = now.max(1);
+                }
+            }
+            let links = &self.links;
+            self.joins.retain(|p, &mut (_, at, gone)| links.contains_key(p) || now.saturating_sub(at.max(gone)) < REMEMBER_MS);
+            // Audit 11-24 (S-T2): in a session with names (ours), a member still nameless NAMELESS_MS after it came in is
+            // on nobody's list, so nobody could mute, hide or kick it: it goes, kept out as a kick is. Once a second (a
+            // name check decodes the record).
+            if now.saturating_sub(self.names_checked) >= 1000 && self.named(self.local) {
+                self.names_checked = now;
+                let nameless: Vec<u64> = self
+                    .links
+                    .values()
+                    .filter(|l| now.saturating_sub(l.born) > NAMELESS_MS && self.actors.contains_key(&l.actor) && !self.named(l.actor))
+                    .map(|l| l.actor)
+                    .collect();
+                // A Direct ban is the IP address: it would refuse every honest player behind it (a LAN, carrier NAT), so
+                // there the nameless one is only removed and told; over Steam the endpoint is its account.
+                for actor in nameless {
+                    self.expel(actor, !self.direct);
+                }
             }
         // Refused (lobby full) or kicked: the host's answer stays the notice (it is not "unavailable").
         } else if self.rejected.is_none()
@@ -1200,8 +1350,9 @@ impl Session {
                 }
                 self.blobs.forget(None);
             }
-            // Only a lost connection: a host that never answered may still be starting.
-            self.host_lost |= self.received_roster != 0;
+            // Only a lost connection: a host that never answered may still be starting. Audit 11-24 (N-1): unless we were
+            // in this session before (a new host after a migration, or one that went silent after its COOKIE).
+            self.host_lost |= self.received_roster != 0 || self.ever_connected;
             self.received_roster = 0;
             self.notice = "Host unavailable; waiting to reconnect".into();
         }
@@ -1321,8 +1472,9 @@ impl Session {
             let token = self.token(peer);
             let link = self.links.get_mut(&peer).unwrap();
             if !link.verified {
-                // P1, P9: a probe (PING) only, 1 a second for 10 s then 1 per 10 s, all links within PROBE_RATE.
-                let every = if now.saturating_sub(link.probing) < 10_000 { 1000 } else { 10_000 };
+                // P1, P9: a probe (PING) only, 1 a second for 10 s then 1 per 10 s, all links within PROBE_RATE. Audit
+                // 11-24 (N-5): a link that answered before keeps 1 a second (a long outage hid a skater 10 s more).
+                let every = if link.answered || now.saturating_sub(link.probing) < 10_000 { 1000 } else { 10_000 };
                 if (link.last_ping == 0 || now.saturating_sub(link.last_ping) >= every) && self.probe_credits >= 1. {
                     self.probe_credits -= 1.;
                     let mut b = packed::header(self.session, self.local, PING, 0);
@@ -1467,20 +1619,24 @@ impl Session {
             let link = self.links.get_mut(&peer).unwrap();
             link.app_sent.retain(|id, _| self.actors.contains_key(id));
             link.app_acks.retain(|id, _| self.actors.contains_key(id));
-            let records: Vec<_> = self
+            // Audit 11-24 (B2): one record of each owner a turn (each owner's keys from a rotating start), so a member
+            // rewriting all its records delays only its own; in (owner, key) order another's waited behind all of them.
+            let (round, resume) = (link.app_round, link.app_owner);
+            let mut records: Vec<_> = self
                 .actors
                 .iter()
                 .filter(|(id, _)| **id != link.actor && (self.host.is_none() || **id == self.local))
                 .flat_map(|(&id, a)| {
+                    let n = a.application.len();
                     a.application
                         .iter()
-                        .map(move |(key, record)| (id, key, record))
+                        .enumerate()
+                        .map(move |(i, (key, record))| ((i + n - round % n) % n, id, key, record))
                 })
                 .collect();
-            let count = records.len();
-            for offset in 0..count {
-                let index = (link.app_round + offset) % count;
-                let (id, key, record) = records[index];
+            // A pass cut short resumes at the owner it could not afford (owners before it in that turn go last).
+            records.sort_unstable_by_key(|&(turn, id, _, _)| (turn, id < resume, id));
+            for &(turn, id, key, record) in &records {
                 if link
                     .app_acks
                     .get(&id)
@@ -1506,7 +1662,7 @@ impl Session {
                 data.extend(&record.value);
                 let bytes = data.len() as f64;
                 if bytes > link.credits || bytes > self.credits || bytes > self.record_credits {
-                    link.app_round = index;
+                    (link.app_round, link.app_owner) = (round.wrapping_add(turn), id);
                     break;
                 }
                 link.credits -= bytes;
@@ -2114,7 +2270,8 @@ pub(crate) mod tests {
     #[test]
     fn a_lossy_fast_link_moves_a_big_look_quickly() {
         let (mut host, mut client, mut now) = joined();
-        let look: Vec<u8> = (0..32_067_793u32).map(|i| i.wrapping_mul(17) as u8).collect();
+        // The biggest look there is (11-07: 8 MiB; was 32 MB under 15 s), at about the same pace.
+        let look: Vec<u8> = (0..crate::blob::MAX_BLOB as u32).map(|i| i.wrapping_mul(17) as u8).collect();
         assert!(host.blobs.publish(10, look));
         let start = now;
         for step in 1..=300u64 {
@@ -2129,11 +2286,11 @@ pub(crate) mod tests {
                 }
             }
             if client.blobs.ready(10).is_some() {
-                assert!(now - start < 15_000, "32 MB took {} ms", now - start);
+                assert!(now - start < 5_000, "8 MiB took {} ms", now - start);
                 return;
             }
         }
-        panic!("32 MB not delivered in 20 s");
+        panic!("8 MiB not delivered in 20 s");
     }
     /// Ledger #54 (user 10-26): a custom model's look (up to 64 MiB) went out ~64 kB a peer per service into one Steam
     /// connection (256 KB/s, 512 KB buffer): movement queued behind it for seconds, or was refused. Movement now keeps
@@ -2325,6 +2482,73 @@ pub(crate) mod tests {
         }
         assert!(host.stats.invalid - before >= 10_000 - LINK_RX_RATE as u64, "{}", host.stats.invalid - before);
     }
+    /// Member 20's record `k` (a full value) as it sends it to the host, with its link's token.
+    fn record(host: &Session, seq: u32) -> Vec<u8> {
+        let mut b = packed::header(7, 20, APPLICATION, seq);
+        b.push(1);
+        b.extend(b"k");
+        b.extend([seq as u8; MAX_APP_VALUE]);
+        host.stamp_from(2, &mut b);
+        b
+    }
+    /// Audit 11-09: the host took a member's record changes as fast as they came (4000 a second), and relaying them
+    /// used up the lobby's whole record budget: names, ready states and kicks reached players half a minute late.
+    #[test]
+    fn the_host_takes_a_members_records_at_a_bounded_rate() {
+        let (mut host, _client, now) = joined();
+        for seq in 1..=200 {
+            let b = record(&host, seq);
+            host.receive(2, &b, now);
+        }
+        let taken = host.actors[&20].application["k"].seq;
+        assert!((60..=64).contains(&taken), "the 64 kB that may bunch up, then no more: {taken}");
+        let b = record(&host, 201);
+        host.receive(2, &b, now + 1000);
+        assert_eq!(host.actors[&20].application["k"].seq, 201, "a second on it takes them again");
+    }
+    /// Audit 11-09: datagrams from a member's address without its token (forged) used up that member's allowance, so
+    /// its real ones were dropped.
+    #[test]
+    fn forged_datagrams_do_not_use_up_a_members_allowance() {
+        let (mut host, _client, now) = joined();
+        let mut forged = packed::header(7, 20, PING, 0);
+        forged.extend(now.to_le_bytes());
+        forged.extend(1u64.to_le_bytes());
+        for _ in 0..10_000 {
+            host.receive(2, &forged, now);
+        }
+        let b = record(&host, 1);
+        host.receive(2, &b, now);
+        assert!(host.actors[&20].application.contains_key("k"), "the member's own still gets through");
+    }
+    /// Audit 11-09: a connection could come as a new actor on every HELLO: each one a ROSTER to the whole lobby and
+    /// every look upload to it started over. A new id is taken once the last one is ACTOR_CHANGE_MS old.
+    #[test]
+    fn a_connection_cannot_take_a_new_actor_id_every_hello() {
+        let (mut host, _client, now) = joined();
+        let mut again = Session::new(7, info(21), Some(1));
+        let mut hello = again.service(now).into_iter().find(|p| p.data[24] == HELLO).unwrap().data;
+        host.stamp_from(2, &mut hello);
+        host.receive(2, &hello, now);
+        assert!(host.actors.contains_key(&20) && !host.actors.contains_key(&21), "too soon");
+        host.receive(2, &hello, host.links[&2].born + ACTOR_CHANGE_MS);
+        assert!(host.actors.contains_key(&21) && !host.actors.contains_key(&20), "a real rejoin is taken");
+    }
+    /// Audit 11-09: every COOKIE from the host had us send every record again and offer our look to every member; a
+    /// modified host repeated it. Once a timeout, as an honest host can only drop us once a timeout.
+    #[test]
+    fn a_repeated_cookie_resends_everything_once() {
+        let (mut host, mut client, mut now) = joined();
+        let mut cookie = packed::header(7, 10, COOKIE, 0);
+        cookie.extend(host.token(2).to_le_bytes());
+        client.stamp_from(1, &mut cookie);
+        client.receive(1, &cookie, now);
+        assert_eq!(client.received_roster, 0, "the first: everything goes again");
+        pump(&mut host, &mut client, &mut now, 14);
+        assert!(client.received_roster != 0, "back in");
+        client.receive(1, &cookie, now);
+        assert!(client.received_roster != 0, "again within the timeout: nothing");
+    }
     /// 3.13: a Direct ban is the player's IP address (a new port is the same player) and at most MAX_PER_IP members
     /// share one address.
     #[test]
@@ -2443,5 +2667,349 @@ pub(crate) mod tests {
                 client.service(now + i / 100);
             }
         }
+    }
+    /// A HELLO from endpoint `from` as member `actor` holding ROSTER `roster_ack`, with the token the host gave `from`.
+    fn hello_from(host: &Session, from: u64, actor: u64, roster_ack: u32) -> Vec<u8> {
+        let mut b = packed::header(7, actor, HELLO, 0);
+        write_info(&mut b, info(actor));
+        b.extend(roster_ack.to_le_bytes());
+        b.extend(1u64.to_le_bytes());
+        host.stamp_from(from, &mut b);
+        b
+    }
+    fn goodbye_from(host: &Session, from: u64, actor: u64) -> Vec<u8> {
+        let mut b = packed::header(7, actor, GOODBYE, 0);
+        host.stamp_from(from, &mut b);
+        b
+    }
+    /// The host's COOKIE to the client of [`joined`], as the client receives it.
+    fn cookie_for(host: &Session, client: &Session) -> Vec<u8> {
+        let mut cookie = packed::header(7, 10, COOKIE, 0);
+        cookie.extend(host.token(2).to_le_bytes());
+        client.stamp_from(1, &mut cookie);
+        cookie
+    }
+    /// The host services alone (nothing reaches it) for `ms`.
+    fn alone(host: &mut Session, now: &mut u64, ms: u64) {
+        let until = *now + ms;
+        while *now < until {
+            *now += 50;
+            host.service(*now);
+        }
+    }
+    /// Audit 11-24 (N-1): after a host change to a new host that never answers (Steam named one that crashed), a member
+    /// waited for ever: `host_lost` (the game's HOST_SILENT) counted only a roster from the new host. The same after a
+    /// COOKIE had us HELLO afresh and the host then went silent.
+    #[test]
+    fn a_host_change_to_a_silent_owner_counts_as_host_lost() {
+        let (_host, mut client, now) = joined();
+        client.migrate(Some(3), now);
+        client.service(now + LINK_TIMEOUT_MS + 100);
+        assert!(client.host_lost, "the new host never answered");
+        let (host, mut client, now) = joined();
+        let cookie = cookie_for(&host, &client);
+        client.receive(1, &cookie, now);
+        client.service(now + LINK_TIMEOUT_MS + 100);
+        assert!(client.host_lost, "the host went silent after its COOKIE");
+    }
+    /// Audit 11-24 (B1): a member said GOODBYE and came straight back under a new actor id. Its link gone, nothing held it
+    /// to ACTOR_CHANGE_MS, so each GOODBYE and HELLO was a new roster to everyone and every look upload to it started
+    /// over. The endpoint's last admission counts across the GOODBYE.
+    #[test]
+    fn a_member_cannot_take_a_new_actor_id_by_saying_goodbye_first() {
+        let (mut host, _client, now) = joined();
+        let born = host.links[&2].born;
+        let b = goodbye_from(&host, 2, 20);
+        host.receive(2, &b, now);
+        assert!(!host.actors.contains_key(&20));
+        let b = hello_from(&host, 2, 21, 0);
+        host.receive(2, &b, now);
+        assert!(!host.actors.contains_key(&21), "too soon after its last admission");
+        host.receive(2, &b, born + ACTOR_CHANGE_MS);
+        assert!(host.actors.contains_key(&21), "a real rejoin is taken");
+    }
+    /// Audit 11-24 (B1): the host remembered every actor that said GOODBYE for the whole session. However many come and
+    /// go, what it keeps of them stays bounded.
+    #[test]
+    fn leavers_leave_a_bounded_memory() {
+        let mut host = Session::new(7, info(10), None);
+        let mut now = 0;
+        for n in 0..3000u64 {
+            now += 1000;
+            let (from, actor) = (100 + n, 1000 + n);
+            let b = hello_from(&host, from, actor, 0);
+            host.receive(from, &b, now);
+            assert!(host.actors.contains_key(&actor), "joiner {n}");
+            let b = goodbye_from(&host, from, actor);
+            host.receive(from, &b, now);
+            host.service(now);
+        }
+        assert!(host.departed.len() <= 4 * MAX_PLAYERS, "{} leavers remembered", host.departed.len());
+    }
+    /// Audit 11-24 (B3): once the host timed out a silent member, any endpoint could HELLO as its actor id, and the
+    /// member's own HELLO was then dropped silently for good. An expired actor id stays its endpoint's for a while.
+    #[test]
+    fn a_timed_out_members_actor_id_stays_its_own() {
+        let (mut host, mut client, mut now) = joined();
+        alone(&mut host, &mut now, LINK_TIMEOUT_MS + 1000);
+        assert!(!host.actors.contains_key(&20), "timed out");
+        let b = hello_from(&host, 3, 20, 0);
+        host.receive(3, &b, now);
+        assert_eq!(host.endpoint(20), None, "another endpoint cannot take its id");
+        let start = now;
+        while host.endpoint(20) != Some(2) && now < start + 5000 {
+            pump(&mut host, &mut client, &mut now, 1);
+        }
+        assert_eq!(host.endpoint(20), Some(2), "its owner is back");
+    }
+    /// Audit 11-24 (B1, B3), honest ways back in: a game restarted after a crash rejoins from the same Steam endpoint
+    /// under a new actor id well inside the game's 15 s join cover, its old link still timing out or gone already.
+    #[test]
+    fn a_restarted_game_rejoins_under_a_new_actor_id_at_once() {
+        for restart in [ACTOR_CHANGE_MS, 3 * LINK_TIMEOUT_MS] {
+            let (mut host, _crashed, mut now) = joined();
+            alone(&mut host, &mut now, restart);
+            let mut again = Session::new(7, info(21), Some(1));
+            let start = now;
+            while !again.connected() && now < start + 5000 {
+                pump(&mut host, &mut again, &mut now, 1);
+            }
+            assert!(now - start <= 1500 && host.actors.contains_key(&21), "restarted after {restart} ms: in after {} ms", now - start);
+        }
+    }
+    /// Audit 11-24 (B3), honest: a member silent past the timeout (a hitch, a dropped line) comes back from its endpoint
+    /// under its own actor id and is taken again at once.
+    #[test]
+    fn a_member_silent_past_the_timeout_comes_back_under_its_own_id() {
+        let (mut host, mut client, mut now) = joined();
+        alone(&mut host, &mut now, LINK_TIMEOUT_MS + 1000);
+        assert!(!host.actors.contains_key(&20), "timed out");
+        let start = now;
+        while !host.actors.contains_key(&20) && now < start + 5000 {
+            pump(&mut host, &mut client, &mut now, 1);
+        }
+        assert!(now - start <= 1500, "back after {} ms", now - start);
+    }
+    /// Audit 11-24 (B1), honest: a clean leave, and a fresh join from the same endpoint minutes later.
+    #[test]
+    fn a_clean_leave_and_a_fresh_join_minutes_later() {
+        let (mut host, client, mut now) = joined();
+        for p in client.goodbye() {
+            host.receive(2, &p.data, now);
+        }
+        assert!(!host.actors.contains_key(&20));
+        alone(&mut host, &mut now, 180_000);
+        let mut back = Session::new(7, info(22), Some(1));
+        let start = now;
+        while !host.actors.contains_key(&22) && now < start + 5000 {
+            pump(&mut host, &mut back, &mut now, 1);
+        }
+        assert!(now - start <= 1500, "in after {} ms", now - start);
+    }
+    /// Audit 11-24 (B1, B3), honest: in a Direct session a restarted game comes from a new port (a new endpoint) while its
+    /// old link still times out, and gets in at once.
+    #[test]
+    fn a_direct_restart_from_a_new_port_gets_in_at_once() {
+        let at = |port: u64| 0x0a00_0002u64 << 16 | port;
+        let server = 0x0a00_0001u64 << 16 | 31030;
+        let mut host = Session::new(7, info(10), None);
+        host.set_direct(true);
+        let round = |host: &mut Session, client: &mut Session, endpoint: u64, now: &mut u64| {
+            *now += 50;
+            for p in host.service(*now) {
+                if p.peer == endpoint {
+                    client.receive(server, &p.data, *now);
+                }
+            }
+            for p in client.service(*now) {
+                host.receive(endpoint, &p.data, *now);
+            }
+        };
+        let (mut first, mut now) = (Session::new(7, info(20), Some(server)), 0);
+        for _ in 0..100 {
+            round(&mut host, &mut first, at(5000), &mut now);
+        }
+        assert!(host.actors.contains_key(&20));
+        // It crashes; the new game binds another port.
+        let mut again = Session::new(7, info(21), Some(server));
+        let start = now;
+        while !host.actors.contains_key(&21) && now < start + 5000 {
+            round(&mut host, &mut again, at(5001), &mut now);
+        }
+        assert!(now - start <= 1500, "in after {} ms", now - start);
+    }
+    /// Audit 11-24 (N-3): GOODBYE went once a link, so one lost datagram turned a clean quit into a 5 s timeout.
+    #[test]
+    fn a_clean_quit_survives_a_lost_goodbye() {
+        let (mut host, client, now) = joined();
+        for p in client.goodbye().into_iter().skip(1) {
+            host.receive(2, &p.data, now);
+        }
+        assert!(!host.actors.contains_key(&20), "a later copy got through");
+    }
+    /// Audit 11-24: a COOKIE inside the resend gate (a modified host repeating them) still had us HELLO again at once: a
+    /// HELLO / COOKIE ping-pong at service rate for up to 5 s.
+    #[test]
+    fn a_refused_cookie_does_not_hurry_the_next_hello() {
+        let (mut host, mut client, mut now) = joined();
+        let cookie = cookie_for(&host, &client);
+        client.receive(1, &cookie, now);
+        pump(&mut host, &mut client, &mut now, 14);
+        assert!(client.received_roster != 0, "back in");
+        let hello = client.last_hello;
+        client.receive(1, &cookie, now);
+        assert_eq!(client.last_hello, hello, "the next HELLO keeps its time");
+    }
+    /// Audit 11-24 (B4): one sender's HELLOs without a cookie used up the host's COOKIE replies for the whole lobby, so
+    /// nobody else could join. Over Steam an endpoint is who it says it is; Direct keeps one allowance against forged
+    /// sources.
+    #[test]
+    fn one_sender_cannot_use_up_the_hosts_cookies() {
+        let mut host = Session::new(7, info(10), None);
+        let flood = Session::new(7, info(30), Some(1)).service(0).into_iter().find(|p| p.data[24] == HELLO).unwrap().data;
+        let mut joiner = Session::new(7, info(40), Some(1));
+        let mut now = 0;
+        for _ in 0..40 {
+            now += 50;
+            for p in host.service(now) {
+                if p.peer == 4 {
+                    joiner.receive(1, &p.data, now);
+                }
+            }
+            for _ in 0..1000 {
+                host.receive(3, &flood, now);
+            }
+            for p in joiner.service(now) {
+                if p.peer == 1 {
+                    host.receive(4, &p.data, now);
+                }
+            }
+        }
+        assert!(host.actors.contains_key(&40), "the joiner got its cookie");
+        let mut direct = Session::new(7, info(10), None);
+        direct.set_direct(true);
+        for from in 1..=1000 {
+            direct.receive(from, &flood, 5);
+        }
+        assert!(direct.service(5).len() <= COOKIE_RATE as usize, "forged sources: one allowance");
+    }
+    /// Audit 11-24 (B2): the host relays a member's records to every other member, so one member rewriting its records
+    /// (within what the host takes from it) filled the relay's share in a big lobby, and another member's new record
+    /// waited behind all of them for seconds. Records are shared out by their owner: a flooder delays only its own.
+    #[test]
+    fn a_member_flooding_records_delays_only_its_own() {
+        let mut s: Vec<Session> = (0..12u64).map(|i| Session::new(7, info(10 + i), (i > 0).then_some(1))).collect();
+        let mut now = 0;
+        mesh(&mut s, &mut now, 40, &mut |_, _, _| false);
+        assert!(s.iter().all(|x| x.actors.len() == 12), "settled");
+        // Actor 11's 128 records, every one changed every service, as the host holds them.
+        let flood = |host: &mut Session, tick: u32| {
+            let records = &mut host.actors.get_mut(&11).unwrap().application;
+            for k in 0..128 {
+                records.insert(format!("k{k}"), Application { seq: tick, value: vec![tick as u8; 1000], received: 0 });
+            }
+        };
+        let mut tick = 0;
+        for _ in 0..10 {
+            tick += 1;
+            flood(&mut s[0], tick);
+            mesh(&mut s, &mut now, 1, &mut |_, _, _| false);
+        }
+        assert!(s[2].publish_application("@n", vec![1], now));
+        let start = now;
+        let arrived = |s: &[Session]| (1..12).filter(|&i| i != 2).all(|i| s[i].actors.get(&12).is_some_and(|a| a.application.contains_key("@n")));
+        while !arrived(&s) && now < start + 10_000 {
+            tick += 1;
+            flood(&mut s[0], tick);
+            mesh(&mut s, &mut now, 1, &mut |_, _, _| false);
+        }
+        assert!(now - start <= 1000, "another member's record took {} ms", now - start);
+    }
+    /// Review 11-24 (B2): with room for about one record a pass (a full lobby's share), a pass cut short in its first turn
+    /// began again with the same lower-id owner, so one owner rewriting a single record (mod-vehicle state, a flooder)
+    /// kept every higher-id owner's records (a joiner's `@player`) from being relayed at all. A cut pass resumes there.
+    #[test]
+    fn a_pass_cut_short_resumes_where_it_stopped() {
+        let mut s: Vec<Session> = (0..4u64).map(|i| Session::new(7, info(10 + i), (i > 0).then_some(1))).collect();
+        let mut now = 0;
+        mesh(&mut s, &mut now, 40, &mut |_, _, _| false);
+        assert!(s.iter().all(|x| x.actors.len() == 4), "settled");
+        assert!(s[2].publish_application("@n", vec![7; 100], now));
+        let start = now;
+        let mut tick = 0;
+        while !s[3].actors[&12].application.contains_key("@n") && now < start + 10_000 {
+            tick += 1;
+            // Actor 11 rewrites one 1 kB record every service; the host may send about one record (1.1 kB) a service.
+            s[0].actors.get_mut(&11).unwrap().application.insert("k".into(), Application { seq: tick, value: vec![tick as u8; 1000], received: 0 });
+            s[0].record_credits = 1_100. - RECORD_RATE * 0.05;
+            mesh(&mut s, &mut now, 1, &mut |_, _, _| false);
+        }
+        assert!(now - start <= 2000, "a higher-id owner's record took {} ms", now - start);
+    }
+    /// Audit 11-24 (S-T2): a member that never publishes a valid `@player` is in the session but on nobody's list, so
+    /// nobody can mute, hide or kick it. In a session with names (the host has one) the host removes a member still
+    /// nameless 10 s after it was admitted and keeps its endpoint out, as a kick does. An honest one names itself at
+    /// once and its record goes again every 110-240 ms until acknowledged: here it stays through 10% loss.
+    #[test]
+    fn a_member_that_never_names_itself_is_removed_and_kept_out() {
+        let mut s = vec![Session::new(7, info(10), None), Session::new(7, info(20), Some(1)), Session::new(7, info(30), Some(1))];
+        let name = |n: &str| crate::roster::Player { name: n.into(), steam: 0 }.encode();
+        let mut now = 0;
+        assert!(s[0].publish_application(crate::roster::PLAYER_KEY, name("Ann"), now));
+        assert!(s[2].publish_application(crate::roster::PLAYER_KEY, name("Bea"), now));
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        mesh(&mut s, &mut now, 280, &mut |_, _, _| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % 10 == 0
+        });
+        assert!(!s[0].actors.contains_key(&20) && s[0].is_banned(2), "nameless: removed and kept out");
+        assert!(s[1].kicked, "and told so");
+        assert!(s[0].actors.contains_key(&30), "a named member stays");
+    }
+    /// Review 11-24 (S-T2): a Direct ban is the IP address, so banning a nameless member also refused every honest
+    /// player behind the same address. In Direct it is removed and told, not banned: its neighbour stays in.
+    #[test]
+    fn a_nameless_direct_member_does_not_get_its_neighbours_refused() {
+        let at = |port: u64| 0x0a00_0002u64 << 16 | port;
+        let server = 0x0a00_0001u64 << 16 | 31030;
+        let name = |n: &str| crate::roster::Player { name: n.into(), steam: 0 }.encode();
+        let mut host = Session::new(7, info(10), None);
+        host.set_direct(true);
+        assert!(host.publish_application(crate::roster::PLAYER_KEY, name("Ann"), 0));
+        let mut clients = [(at(5000), Session::new(7, info(20), Some(server))), (at(5001), Session::new(7, info(21), Some(server)))];
+        assert!(clients[0].1.publish_application(crate::roster::PLAYER_KEY, name("Bea"), 0));
+        let mut now = 0;
+        for _ in 0..280 {
+            now += 50;
+            for p in host.service(now) {
+                if let Some((_, c)) = clients.iter_mut().find(|(e, _)| *e == p.peer) {
+                    c.receive(server, &p.data, now);
+                }
+            }
+            for (e, c) in clients.iter_mut() {
+                for p in c.service(now) {
+                    host.receive(*e, &p.data, now);
+                }
+            }
+            assert!(now < 1000 || host.actors.contains_key(&20), "the named neighbour stays in ({now} ms)");
+        }
+        assert!(clients[1].1.kicked, "the nameless one was removed and told");
+        assert!(!clients[0].1.kicked && !host.is_banned(at(5000)), "its address is not banned");
+    }
+    /// Audit 11-24 (N-5): after a two-way outage of more than 15 s between two members their probes had slowed to one a
+    /// 10 s, so each other's skater stayed hidden up to 10 s after the path was back. A link that answered before keeps
+    /// its 1 s probes.
+    #[test]
+    fn a_link_that_answered_before_is_found_again_quickly() {
+        let mut s: Vec<Session> = (0..3u64).map(|i| Session::new(7, info(10 + i), (i > 0).then_some(1))).collect();
+        let mut now = 0;
+        mesh(&mut s, &mut now, 20, &mut |_, _, _| false);
+        assert!(s[1].linked(12) && s[2].linked(11), "all linked");
+        mesh(&mut s, &mut now, 400, &mut |from, to, _| matches!((from, to), (2, 3) | (3, 2)));
+        assert!(!s[1].linked(12) && !s[2].linked(11), "20 s apart");
+        mesh(&mut s, &mut now, 30, &mut |_, _, _| false);
+        assert!(s[1].linked(12) && s[2].linked(11), "found again within 1.5 s");
     }
 }

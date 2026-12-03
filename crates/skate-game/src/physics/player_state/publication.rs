@@ -38,6 +38,7 @@ pub(super) fn publish(physics: &mut GamePhysics, skater: &mut SkaterRuntime) -> 
                 | PhysicalStateId::Teleporting
                 | PhysicalStateId::LandingOnDeck
                 | PhysicalStateId::Skitching
+                | PhysicalStateId::FollowPath
         )
     {
         return Err(format!(

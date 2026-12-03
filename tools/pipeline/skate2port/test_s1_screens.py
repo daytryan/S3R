@@ -10,7 +10,16 @@ STEMS = ('challenge_signup', 'hud_tutorial_challenge_overlay', 'tutorial', 'tric
          'endchallengeoptions', 'skate101', 'incomingcalls', 'hud_action_overlay', 'actionoverlay', 'inkaction',
          'hudobjective', 'objectivehud', 'hud_skate_challenge_overlay', 'hud_followme_challenge_overlay',
          'hud_photo_challenge_overlay', 'hud_film_challenge_overlay', 'welcomeloader', 'quickloader', 'tipsloader',
-         'cacinfo')
+         'cacinfo', 'xgames_popup', 'inkbottomright', 'pro_bioinfo_overlay', 'sponsorlogo_setup',
+         *('nis_' + n for n in ('basics', 'timing_tutorial', 'airs_tutorial', 'grind_tutorial', 'advancedflips_tutorial',
+                                'prod_tutorial', 'jdill_tutorial', 'dway_tutorial', 'mcarroll_tutorial',
+                                'chaslam_tutorial_new')),
+         *('sponsorlogo_' + n for n in (
+             'adidas', 'alien', 'almost', 'autobahn', 'bakerboard', 'circa', 'dcshoes', 'emerica', 'enjoi', 'es', 'etnies',
+             'fallen', 'flipboard', 'girl', 'globe', 'gold', 'hubba', 'independent', 'ipath', 'lakai', 'momentum',
+             'mysteryboard', 'nike', 'osiris', 'planbBoard', 'real', 'royal', 'silver', 'spitfire', 'thunder', 'zeroBoard',
+             'bakerwheels', 'flipwheels', 'mysterywheels', 'planbWheels', 'zeroWheels', 'venture', 'alienwheels',
+             'icecream', 'fillmore', 'blacklabel', 'chocolate', 'krooked', 'supra')))
 
 
 def glb(path):
@@ -79,6 +88,8 @@ class ScreensTest(unittest.TestCase):
         signup = self.manifest('challenge_signup')['language']
         self.assertTrue(signup.get('ID_COMMON_ACCEPT_CAPS'))
         self.assertTrue(signup.get('ID_COMMON_DECLINE'))
+        popup = self.manifest('xgames_popup')['language']  # the teleporters' YES / NO (s1_teleporters.CHOICES)
+        self.assertTrue(popup.get('ID_COMMON_YES') and popup.get('ID_COMMON_NO'))
 
     def test_the_distance_hud_formats_are_in_the_table_by_their_hex_label(self):
         # Mission.GetDistanceHUDText's text (0x824838f0): 0x92099686 "{0:d} m", 0x413c56da "{0:d} ft"

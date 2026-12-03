@@ -82,6 +82,8 @@ pub(crate) struct Browser {
     pinged: bool,
     /// Why the last browse failed (Steam's words), shown while there is no session to list.
     error: Option<String>,
+    /// The maps installed here (graphics_menu::Menu::map_labels): a session on another one can't be joined.
+    pub maps: Vec<String>,
 }
 impl Browser {
     /// The browser opened: a fresh look from the first page.
@@ -165,9 +167,10 @@ impl Browser {
     pub fn rows(&self, room: Option<u64>, text: impl Fn(&str) -> Option<String>) -> Vec<player_list::Row> {
         let header = |label: String| player_list::Row { label, header: true, person: None };
         if self.rows.is_empty() {
+            // Audit 11-24 (I4): the error first: an empty browser's next look starts on the frame a failed one answers.
             let why = match (&self.error, self.awaiting) {
-                (_, Some(_)) => "#Searching for sessions...".to_owned(),
-                (Some(error), None) => crate::apt_text::literal(error),
+                (Some(error), _) => crate::apt_text::literal(error),
+                (None, Some(_)) => "#Searching for sessions...".to_owned(),
                 (None, None) => NONE.to_owned(),
             };
             return vec![header(why)];
@@ -177,6 +180,11 @@ impl Browser {
         let search = self.search.trim().to_lowercase();
         let found = |r: &Row| {
             search.is_empty() || Some(r.id) == room || [own_words(&r.name), r.map.replace('_', " ")].iter().any(|w| w.to_lowercase().contains(&search))
+        };
+        // The relay's map names went through directory::label, so the installed ones are compared in that form.
+        let joinable = |r: &Row| {
+            r.players < r.capacity
+                && (self.maps.is_empty() || self.maps.iter().any(|m| crate::map_library::same_name(&skate_net::directory::label(m), &r.map)))
         };
         let mut sessions: Vec<&Row> = self.rows.iter().filter(|r| found(r)).collect();
         sessions.sort_by(|a, b| (Some(a.id) != room).cmp(&(Some(b.id) != room)).then_with(|| self.sort.order(a, b)));
@@ -214,8 +222,9 @@ impl Browser {
                     host: false,
                     friend: false,
                     online: true,
-                    // We are in our own.
-                    connect: (!ours).then(|| skate_net::presence::connect_string(r.id, &r.map)),
+                    // We are in our own. Audit 11-24 (M2): a full one, or one on a map not installed here (no `maps`: not
+                    // known), greys Join too.
+                    connect: (!ours && joinable(r)).then(|| skate_net::presence::connect_string(r.id, &r.map)),
                     about,
                 };
                 player_list::Row { label: crate::apt_text::literal(&words.join(" - ")), header: false, person: Some(person) }
@@ -371,5 +380,22 @@ mod tests {
         b.error = Some("Steam request timed out".into());
         assert_eq!(labels(&b.rows(None, text)), ["Steam request timed out"]);
         assert!(b.rows(None, text)[0].header);
+    }
+    /// Audit 11-24 (I4): Steam's lobby list timing out (the relay's 15 s search) showed "Searching for sessions..." for
+    /// ever: an empty browser looks again EMPTY_AGAIN (10 s) after its last look began, so `step` starts the next look on
+    /// the very frame the error lands, and the list showed that look over the error. The error shows.
+    #[test]
+    fn a_timed_out_look_shows_its_error_while_the_next_runs() {
+        let b = Browser { awaiting: Some(0), error: Some("Steam request timed out".into()), ..Browser::default() };
+        assert_eq!(labels(&b.rows(None, text)), ["Steam request timed out"]);
+    }
+    /// Audit 11-24 (M2): Join was offered on a full session and on one whose map isn't installed here. Both grey it.
+    #[test]
+    fn join_greys_on_a_full_session_or_a_map_not_installed() {
+        let other = Row { map: "University".into(), ..row(3, 1, Some(50), "") };
+        let b = Browser { rows: vec![row(1, 2, Some(40), ""), row(2, 6, Some(45), ""), other], maps: vec!["New San Vanelona".into()], ..Browser::default() };
+        let rows = b.rows(None, text);
+        let joinable: Vec<(&str, bool)> = labels(&rows)[1..].iter().zip(&rows[1..]).map(|(l, r)| (*l, r.person.as_ref().unwrap().connect.is_some())).collect();
+        assert_eq!(joinable, [("New San Vanelona - 2/6 - 40 ms", true), ("New San Vanelona - 6/6 - 45 ms", false), ("University - 1/6 - 50 ms", false)]);
     }
 }

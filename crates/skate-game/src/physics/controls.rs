@@ -39,6 +39,16 @@ pub(crate) struct PlayerControls {
     pub bumper_state_502: bool,
     pub bumper_state_104: bool,
     pub preferences: PushPreferences,
+    /// An AI rider's controls (physics/riders.rs): its off-board analog intents are its own controller's, written
+    /// through the AI's off-board input (vtable 0x822FBA10: OB_Mag / OB_MagHeld 0x82470D08, OB_Steer / OB_MagHeld
+    /// 0x82470D78), so the neutral pad's do not overwrite them (1108d P10).
+    pub ai: bool,
+    /// A Skate 3 leader's controller feed this tick (0x8246DB50 / 0x824702AC: [actor+0x730] and actor+0x770 bit 27,
+    /// cleared each frame by 0x825939F0): the actor publication 0x825937EC copies it to packet 10512 and the bit to
+    /// 10688. None for the player and every other skater.
+    pub external_physics: Option<skate_core::animation::output::actor_packet::ExternalPhysicsInput>,
+    /// Packet 10689 (0x825937EC: a brain at actor+0x724): a Skate 3 leader's.
+    pub external_controller: bool,
     //One tick's native PlayerUI82898D20 result, shared by animation and PhysIn.
     //None means the native offboard remap gate did not run, not missing camera.
     offboard_axes: Option<[f32; 2]>,
@@ -58,6 +68,9 @@ impl Default for PlayerControls {
             bumper_state_502: false,
             bumper_state_104: false,
             preferences: PushPreferences::default(),
+            ai: false,
+            external_physics: None,
+            external_controller: false,
             offboard_axes: None,
             gestures: None,
         }

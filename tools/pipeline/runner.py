@@ -35,12 +35,12 @@ NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 WEIGHTS = {  # seconds each stage took in the fresh build of 10-08 evening (6 cores, beside the others, 8.4 GB free;
     # tables: its work, 56 s, before it waited for skate3-base's install to record)
     'skate3-base': 223, 'tables': 56, 'audio-image': 1, 'runtime-disc-files': 15, 's3-dlc-maps': 126, 'mod-maps': 266,
-    'skate2-parks': 66, 'skate1-map': 203, 'backdrops': 3, 'dlc-clothing': 45, 'old-clothing': 184,
+    'skate2-parks': 10, 'skate1-map': 203, 'backdrops': 3, 'dlc-clothing': 45, 'old-clothing': 184,
     'pro-clothing': 88, 'stock-graphics': 23, 'rainbow-deck': 24, 'old-skies': 3, 'old-cameras': 1, 'old-grading': 5,
     'hud-skate2': 3, 'hud-skate1': 22, 'locations': 16, 'skate2-tutorial': 57, 'skate1-challenges': 7,
     'skate2-ambience': 1, 'online-ui': 4, 'replay-ui': 10, 'online-movies': 2, 'online-challenge-map': 18, 'online-skate2': 59,
     'online-skate1': 31, 'hall-of-meat-s3': 2, 'online-skate3-export': 72, 'online-skate3': 20, 'boot': 36,
-    'pad-glyphs': 1, 'party-play': 10, 'retail-screens': 10, 'weather-audio': 1, 'skate2-physics': 2,
+    'party-play': 10, 'retail-screens': 10, 'weather-audio': 1, 'skate2-physics': 2,
     'skate3-career': 67, 'old-cas': 3, 'game-sounds': 55,
 }
 PRIOR = 60  # weight-seconds of "as fast as WEIGHTS' PC" the bar starts from, until finished stages say otherwise
@@ -49,7 +49,7 @@ MEMORY_WAIT = "Waiting for memory: closing other programs speeds this up"
 # What the launcher says a running stage is doing, until the stage reports something itself.
 LABELS = {
     'skate3-base': 'Unpacking Skate 3', 'tables': 'Skate 1 and 2 tables', 'audio-image': 'Skate 3 audio', 'runtime-disc-files': 'Skate 3 audio files',
-    's3-dlc-maps': 'Skate 3 DLC maps', 'mod-maps': 'New San Vanelona', 'skate2-parks': 'Skate 2 parks', 'skate1-map': 'The Skate 1 map',
+    's3-dlc-maps': 'Skate 3 DLC maps', 'mod-maps': 'New San Vanelona', 'skate2-parks': 'Skate 2 Maloof park', 'skate1-map': 'The Skate 1 map',
     'backdrops': 'Edit Skater backdrops', 'dlc-clothing': 'DLC clothing', 'old-clothing': 'Skate 1 and 2 clothing',
     'pro-clothing': 'Pro skater clothing', 'stock-graphics': 'Graphics and logos', 'rainbow-deck': 'Rainbow deck',
     'old-skies': 'Skate 1 and 2 skies', 'old-cameras': 'Skate 1 and 2 cameras', 'old-cas': 'Skate 2 Edit Skater',
@@ -58,7 +58,7 @@ LABELS = {
     'skate2-tutorial': 'Skate 2 tutorial', 'skate1-challenges': 'Skate 1 challenges', 'skate2-ambience': 'Skate 1 and 2 ambience',
     'online-ui': 'Online menus', 'replay-ui': 'Replay editor', 'online-movies': 'Online messages', 'online-challenge-map': 'Online challenge map',
     'online-skate2': 'Skate 2 online modes', 'online-skate1': 'Skate 1 online modes', 'hall-of-meat-s3': 'Hall of Meat',
-    'online-skate3-export': 'Skate 3 online modes', 'online-skate3': 'Skate 3 online modes', 'boot': 'Start-up screens', 'pad-glyphs': 'Controller buttons',
+    'online-skate3-export': 'Skate 3 online modes', 'online-skate3': 'Skate 3 online modes', 'boot': 'Start-up screens',
     'party-play': 'Party Play', 'retail-screens': 'Front-end screens', 'weather-audio': 'Weather sounds',
     'skate2-physics': 'Skate 2 physics',
     'skate3-career': 'Skate 3 story mode', 'game-sounds': 'Preparing game sounds',
@@ -1188,11 +1188,17 @@ def leftovers(ctx):
 
 
 def seal(ctx):
-    """Stages edit files inside setup's groups; re-record the groups setup wrote (stage roots are receipted per stage)."""
+    """Stages edit files inside setup's groups; re-record the groups setup wrote (stage roots are receipted per stage).
+    Receipts under no stage's roots are dropped (a release dropped the stage or the root: the RPCS3 mod's parks and pad
+    glyphs): the game's start check reads every receipt, and no stage would remake such a file. The files stay."""
     marker = ctx.marker
     for group in group_receipts.ROOTS:
         if group in marker.get('outputs', {}):
             marker['outputs'][group] = group_receipts.record(ctx.install, group)
+    roots = {r.rstrip('/') for s in STAGES for r in s.roots}
+    saved = marker.get('outputs', {}).get('stages') or {}
+    for name in [n for n in saved if not any(n[:i] in roots for i in (*(i for i, c in enumerate(n) if c == '/'), len(n)))]:
+        del saved[name]
     marker['sealed'] = True
     ctx.write_marker(marker)
 

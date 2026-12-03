@@ -291,6 +291,12 @@ impl Runner {
         self.running.as_ref().is_some_and(|r| !r.done()) || !self.queue.is_empty()
     }
 
+    /// A fired action's stategraph waits to start (its rows are not activated yet).
+    #[must_use]
+    pub fn queued(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
     /// Natives the script called that this stage does not support, `"<native> in <graph>/<state>"`, once each, and
     /// the script errors that stopped a stategraph.
     #[must_use]
@@ -616,13 +622,18 @@ mod tests {
 
     /// Answers every prompt the script raises (Yes to a popup) and plays every group, until the runner is idle.
     fn run_to_idle(runner: &mut Runner, rules: &mut Rules, globals: &mut Value, d: &CareerData) -> Vec<Effect> {
+        run_answering(runner, rules, globals, d, true)
+    }
+
+    /// As [`run_to_idle`], a popup answered Yes (`yes`) or No.
+    fn run_answering(runner: &mut Runner, rules: &mut Rules, globals: &mut Value, d: &CareerData, yes: bool) -> Vec<Effect> {
         let mut all = Vec::new();
         for _ in 0..10_000 {
             let mut effects = runner.tick(rules, globals, d);
             while let Some(effect) = effects.pop() {
                 let reply = match &effect {
                     Effect::Show101 { .. } => Some("hudcomplete"),
-                    Effect::YesNo { .. } => Some("hudyes"),
+                    Effect::YesNo { .. } => Some(if yes { "hudyes" } else { "hudno" }),
                     Effect::Events { deferred: false, .. } => Some("presentationeventgroupfinished"),
                     Effect::CareerPhoto(true) => Some(super::super::core::PHOTO_LOADED),
                     _ => None,
@@ -696,6 +707,104 @@ mod tests {
             effects.extend(run_to_idle(&mut runner, &mut rules, &mut globals, d));
         }
         (rules, runner, effects)
+    }
+
+    const LESSONS: [&str; 5] = ["tut_sksc_01", "tut_sksc_02", "tut_sksc_06", "tut_sksc_03", "tut_sksc_04"];
+
+    /// A new career rooted, then `rows` owned in order, every popup answered `yes`: the state and each row's effects.
+    fn own_answering(d: &CareerData, rows: &[&str], yes: bool) -> (Rules, Value, Runner, Vec<Vec<Effect>>) {
+        let (mut rules, mut globals, mut runner) = (Rules::default(), json!({}), Runner::new());
+        for fired in rules.root(d) {
+            runner.queue(fired);
+        }
+        run_answering(&mut runner, &mut rules, &mut globals, d, yes);
+        let mut each = Vec::new();
+        for row in rows {
+            assert!(rules.active.iter().any(|a| a == row), "{row} is not active: {:?}", rules.active);
+            for fired in rules.record(d, row, super::super::rules::Outcome::Owned).1 {
+                runner.queue(fired);
+            }
+            each.push(run_answering(&mut runner, &mut rules, &mut globals, d, yes));
+        }
+        (rules, globals, runner, each)
+    }
+
+    fn shown_101<'a>(d: &'a CareerData, effects: &'a [Effect]) -> Vec<&'a str> {
+        effects.iter().filter_map(|e| if let Effect::Show101 { title, .. } = e { Some(d.text(title)) } else { None }).collect()
+    }
+
+    /// stage1_school 1 / spec 12.4: owning each lesson in retail order shows its own Skate 101 ('Riding On 4 Wheels',
+    /// 'Ollie Timing', 'Flipping Wood', 'Grinding'), and closing it (hudcomplete) sets the next lesson's auto sign-up,
+    /// the next lesson active.
+    #[test]
+    #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
+    fn completing_each_lesson_shows_its_101_then_signs_up_the_next() {
+        let d = export();
+        let (rules, _, _, each) = own_answering(&d, &LESSONS[..4], true);
+        for (i, title) in ["Riding On 4 Wheels", "Ollie Timing", "Flipping Wood", "Grinding"].into_iter().enumerate() {
+            let effects = &each[i];
+            assert_eq!(shown_101(&d, effects), [title], "{}: {effects:?}", LESSONS[i]);
+            let shown = effects.iter().position(|e| matches!(e, Effect::Show101 { .. })).unwrap();
+            let signup = effects.iter().position(|e| *e == Effect::AutoSignUp(LESSONS[i + 1].into()));
+            assert!(signup.is_some_and(|s| s > shown), "{}: the next auto sign-up after the 101: {effects:?}", LESSONS[i]);
+            assert!(!effects.iter().any(|e| matches!(e, Effect::YesNo { .. })), "no popup before the basics are done");
+        }
+        assert!(rules.active.iter().any(|a| a == "tut_sksc_04"));
+    }
+
+    /// stage1_traces 7 / spec 12.4: tut_sksc_04's completion fires skateschool_complete_04 and _basic in one walk; the
+    /// 'Sessioning' 101 shows first, the "Done the basics!" popup only after it, and no lesson is signed up next.
+    #[test]
+    #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
+    fn completing_tut_sksc_04_shows_sessioning_then_done_the_basics() {
+        let d = export();
+        let (_, _, _, each) = own_answering(&d, &LESSONS, true);
+        let effects = &each[4];
+        assert_eq!(shown_101(&d, effects), ["Sessioning"], "{effects:?}");
+        let shown = effects.iter().position(|e| matches!(e, Effect::Show101 { .. })).unwrap();
+        let popups: Vec<(usize, &str)> = effects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| if let Effect::YesNo { title, .. } = e { Some((i, title.as_str())) } else { None })
+            .collect();
+        assert_eq!(popups.iter().map(|p| p.1).collect::<Vec<_>>(), ["ID_SKATE_SCHOOL_COMPLETED_BASICS_TITLE"]);
+        assert!(popups[0].0 > shown, "the popup waits for the 101: {effects:?}");
+    }
+
+    /// progression.lua prompt_skateschool_exit: Yes teleports to ftl_univ_02's Location in its World and sets its auto
+    /// sign-up (the first of the six whose global is false); the basics are done.
+    #[test]
+    #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
+    fn done_the_basics_yes_teleports_to_ftl_univ_02_and_signs_it_up() {
+        let d = export();
+        let (_, globals, _, each) = own_answering(&d, &LESSONS, true);
+        let effects = &each[4];
+        let popup = effects.iter().position(|e| matches!(e, Effect::YesNo { .. })).unwrap();
+        let ftl = d.row("ftl_univ_02").unwrap();
+        let teleport = Effect::Teleport { location: ftl.location.clone(), world: ftl.world.clone() };
+        assert_eq!((ftl.location.as_str(), ftl.world.as_str()), ("ftl_univ_02_challengelocator_01", "dist_university"));
+        // Both come from the Yes handler (the harness answers a batch last effect first, so their order here says nothing).
+        let at = effects.iter().position(|e| *e == teleport).expect("the teleport");
+        let signup = effects.iter().position(|e| *e == Effect::AutoSignUp("ftl_univ_02".into())).expect("the auto sign-up");
+        assert!(popup < at && popup < signup, "{effects:?}");
+        assert_eq!(globals["CompletedBasicSchool"], true);
+    }
+
+    /// No: nothing moves and nothing is signed up; CompletedBasicSchool is set, so the popup never returns (its graph run
+    /// again goes straight to complete).
+    #[test]
+    #[ignore = "requires the skate3-career export (SKATE3_CAREER_DIR)"]
+    fn done_the_basics_no_stays_and_never_returns() {
+        let d = export();
+        let (mut rules, mut globals, mut runner, each) = own_answering(&d, &LESSONS, false);
+        let effects = &each[4];
+        let popup = effects.iter().position(|e| matches!(e, Effect::YesNo { .. })).expect("the popup");
+        assert!(!effects[popup..].iter().any(|e| matches!(e, Effect::Teleport { .. } | Effect::AutoSignUp(_))), "{effects:?}");
+        assert_eq!(globals["CompletedBasicSchool"], true);
+        let basic = d.action("skateschool_complete_basic").unwrap();
+        runner.queue(Fired { action: basic.name.clone(), stategraph: basic.stategraph.clone() });
+        let again = run_answering(&mut runner, &mut rules, &mut globals, &d, false);
+        assert!(!again.iter().any(|e| matches!(e, Effect::YesNo { .. })), "{again:?}");
     }
 
     #[test]

@@ -21,9 +21,15 @@ pub const MTU: usize = 1200;
 /// Skate 1 / 2 modes take Skate 3's turn rules (S1 `skateroffboard` / `UsedSessionMarker`, S2 `Outcome::OffBoard`, the
 /// token's first player): a 16 build would play the old rules in the same match. 18 (11-01): 150-character chat lines,
 /// the spectate eye and the Skate 1 trick state's id / switch, which a 17 build's relay drops with their events.
-pub const MAGIC: &[u8; 8] = b"SK8NET18";
+/// 19 (11-04): a look's META says whether it is an imported model (37 bytes) and a receiver may turn one down and ask
+/// again (blob WANT); an 18 build would drop every 37-byte META, so no look would reach it.
+pub const MAGIC: &[u8; 8] = b"SK8NET19";
 /// The pose row holding the sender's camera (engine space, world), never a skeleton bone.
 pub const CAMERA: u16 = 255;
+/// Audit 11-24 (G-6): the farthest a received POSE bone (model space, so its distance from the skater's root) is drawn;
+/// one past it is held at it. Generous: the board's bones ride in the POSE and a bailed board flies and rolls on while
+/// the root stays with the skater (~3 s at 30 m/s).
+const MAX_REACH: f32 = 100.;
 /// MAGIC, session, actor, kind, sequence, then the link token (bytes 29..37).
 pub const HEADER: usize = 37;
 pub const BODY: u8 = 1;
@@ -294,10 +300,14 @@ impl Packed {
             if bones.iter().any(|b: &Bone| b.index == index) {
                 return None;
             }
-            bones.push(Bone {
-                index,
-                pose: read_pose(&mut r, [0.; 3])?,
-            });
+            let mut pose = read_pose(&mut r, [0.; 3])?;
+            // Audit 11-24 (G-6): bones are model space (from the root); one far off stretched the skater's mesh. Held to
+            // MAX_REACH along its direction, not refused (that froze the whole skater in a long honest bail).
+            let reach = pose.p.iter().map(|v| v * v).sum::<f32>().sqrt();
+            if index != CAMERA && reach > MAX_REACH {
+                pose.p = pose.p.map(|v| v * (MAX_REACH / reach));
+            }
+            bones.push(Bone { index, pose });
             if !r.0.is_empty() {
                 return None;
             }
@@ -598,5 +608,25 @@ mod tests {
             bad[n] ^= 0x80;
             let _ = apply(&bad, Some(&p));
         }
+    }
+    /// Audit 11-24 (G-6): a POSE's bones (model space: from the skater's root) were only checked finite and within
+    /// 100 km, so a modified build stretched its skater's mesh across the map. A bone past MAX_REACH from the root is
+    /// held at MAX_REACH along its direction (the pose still plays); a board flung 50 m in a bail is untouched, and the
+    /// camera row (world space) may be anywhere.
+    #[test]
+    fn a_bone_far_from_its_skater_is_held_within_reach() {
+        let at = |p: [f32; 3]| Pose { p, q: [0., 0., 0., 1.] };
+        let pose = |far: f32| {
+            let mut bones: Vec<_> = (0..29).map(|i| crate::Bone { index: i, pose: at([0., i as f32 * 0.06, 0.]) }).collect();
+            bones.push(crate::Bone { index: 29, pose: at([far, 0., 0.]) });
+            bones.push(crate::Bone { index: CAMERA, pose: at([5_000., 2., 5_000.]) });
+            Packed::pose(&PoseState { root: at([5_000., 0., 5_000.]), bones }).unwrap()
+        };
+        let bones = |far: f32| apply(&delta(1, 2, POSE, 1, &pose(far), None), None).and_then(|p| p.unpack_pose()).map(|p| p.bones);
+        let near = bones(50.).expect("a board 50 m off in a bail");
+        assert!((near[29].pose.p[0] - 50.).abs() < 1e-3, "untouched: {:?}", near[29].pose.p);
+        let far = bones(5_000.).expect("still played");
+        assert!((far[29].pose.p[0] - MAX_REACH).abs() < 1e-2 && far[29].pose.p[1].abs() < 1e-3, "held at reach: {:?}", far[29].pose.p);
+        assert!((far[30].pose.p[0] - 5_000.).abs() < 1., "the camera stays where it is");
     }
 }

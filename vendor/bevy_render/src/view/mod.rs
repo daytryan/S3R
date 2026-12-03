@@ -104,6 +104,8 @@ impl Plugin for ViewPlugin {
             // NOTE: windows.is_changed() handles cases where a window was resized
             .add_plugins((
                 ExtractComponentPlugin::<Hdr>::default(),
+                // Skate 3 patch (vendor/README.md, APT-GAMMA).
+                ExtractComponentPlugin::<GammaBlend>::default(),
                 ExtractComponentPlugin::<Msaa>::default(),
                 ExtractComponentPlugin::<OcclusionCulling>::default(),
                 RenderVisibilityRangePlugin,
@@ -200,6 +202,18 @@ impl Msaa {
 )]
 #[reflect(Component, Default, PartialEq, Hash, Debug)]
 pub struct Hdr;
+
+/// Skate 3 patch (vendor/README.md, APT-GAMMA): the camera blends in gamma space, as the console draws its UI onto the
+/// gamma-encoded frame buffer. [`GammaBlend::Main`]: a non-HDR main texture is the non-sRGB format itself, so every
+/// pass of the camera blends there (the game's APT canvases; their target images are non-sRGB too, so the upscale is
+/// a plain copy). [`GammaBlend::Ui`]: the main texture keeps its sRGB format for the camera's other passes and the
+/// upscale, and bevy_ui_render draws the UI pass through its non-sRGB view (every non-HDR sRGB main texture lists that
+/// view format, as cameras sharing a target share the texture).
+#[derive(Component, Copy, Clone, ExtractComponent, PartialEq, Eq, Hash, Debug)]
+pub enum GammaBlend {
+    Main,
+    Ui,
+}
 
 /// An identifier for a view that is stable across frames.
 ///
@@ -1102,11 +1116,12 @@ pub fn prepare_view_targets(
         &ExtractedView,
         &CameraMainTextureUsages,
         &Msaa,
+        Option<&GammaBlend>,
     )>,
     view_target_attachments: Res<ViewTargetAttachments>,
 ) {
     let mut textures = <HashMap<_, _>>::default();
-    for (entity, camera, view, texture_usage, msaa) in cameras.iter() {
+    for (entity, camera, view, texture_usage, msaa, gamma) in cameras.iter() {
         let (Some(target_size), Some(out_attachment)) = (
             camera.physical_target_size,
             camera
@@ -1124,6 +1139,8 @@ pub fn prepare_view_targets(
 
         let main_texture_format = if view.hdr {
             ViewTarget::hdr_format() // Skate 3 patch (perf 10-19)
+        } else if gamma == Some(&GammaBlend::Main) {
+            TextureFormat::bevy_default().remove_srgb_suffix() // Skate 3 patch (APT-GAMMA)
         } else {
             TextureFormat::bevy_default()
         };
@@ -1135,7 +1152,7 @@ pub fn prepare_view_targets(
         };
 
         let (a, b, sampled, main_texture) = textures
-            .entry((camera.target.clone(), texture_usage.0, view.hdr, msaa))
+            .entry((camera.target.clone(), texture_usage.0, view.hdr, msaa, main_texture_format))
             .or_insert_with(|| {
                 let descriptor = TextureDescriptor {
                     label: None,
@@ -1148,6 +1165,9 @@ pub fn prepare_view_targets(
                     view_formats: match main_texture_format {
                         TextureFormat::Bgra8Unorm => &[TextureFormat::Bgra8UnormSrgb],
                         TextureFormat::Rgba8Unorm => &[TextureFormat::Rgba8UnormSrgb],
+                        // Skate 3 patch (APT-GAMMA): GammaBlend::Ui's view.
+                        TextureFormat::Bgra8UnormSrgb => &[TextureFormat::Bgra8Unorm],
+                        TextureFormat::Rgba8UnormSrgb => &[TextureFormat::Rgba8Unorm],
                         _ => &[],
                     },
                 };

@@ -188,6 +188,22 @@ impl BoardRuntime {
         copy_pose(&hook, &mut self.hook.body.rates);
     }
 
+    /// 0x82D9C8C8: one part's pose alone (0x82BD4318 on its body; the others stay where they are). Its activation
+    /// call 0x82ADF7B8 has no counterpart here: these bodies never sleep.
+    pub fn set_body_transform(&mut self, id: BodyId, target: RetailAffineTransform) {
+        let i = id.index();
+        let mut part = PartPose {
+            transform: pose_words(self.part_transforms()[i]),
+            local_mass_frame: Some(mass_frame_words(self.mass_frames[i])),
+            body: Some(body_pose_words(self.bodies[i].rates)),
+            inertia: Some(inertia_words(self.bodies[i].inertia)),
+        };
+        set_part_transform(&mut part, pose_words(target));
+        let body = &mut self.bodies[i];
+        copy_pose(&part, &mut body.rates);
+        body.rates.world_inverse_inertia = world_inverse_inertia(body.rates.basis, body.inertia.inverse_tensor);
+    }
+
     /// Gameplay may publish actual velocities/accumulators or physical mode
     /// changes here. Rendering should use the immutable view or part poses.
     pub fn bodies_mut(&mut self) -> &mut [BodySnapshot; BODY_COUNT] {

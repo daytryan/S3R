@@ -197,21 +197,22 @@ def phonelist(c, language):
     """Skate 2's phone list (hud2/hudphonelist) open on its main page, flattened into the session-marker overlay
     format (tools/extract_session_marker.py) the engine shows while the marker button is held. Rows as its
     UpdateMainMenu fills them: header ID_PHONELIST_TITLE, Go To Marker (D-pad up), Place Marker (D-pad down); the
-    Contacts row is career-only, so its slot becomes the B row as Player List (role "players", in `player_list`, which
-    the engine shows only online, as Skate 3's). The imported Button Item placeholders get the Skate 2 button art
-    (their clip actions picked the button at runtime), centred on each placeholder."""
+    Contacts row (Y, INPUT_OPTIONS_RELEASED) is career-only, so its slot becomes the Player List (role "players", in
+    `player_list`, which the engine shows only online, as Skate 3's). Without it the engine shows `main2`, the page
+    SetState 2 plays (mQuickOpen frame 10: the Contacts row hidden, the phone collapsed). The imported Button Item
+    placeholders get the Skate 2 button art (their clip actions picked the button at runtime), centred on each."""
     from vendor.skate3_ui.scene_graph import transform_point
     from vendor.skate3_ui.bitmap_font import measure_bitmap_text
     name = PHONELIST
     frames = {0: 23, 76: 42, 75: 0, 47: 0, 48: 0}  # root after hudintro, mcQuickMenu maximized, main page, rows enabled
+    MAIN2 = 10  # mQuickOpen's main2 label; frames 11-27 change nothing until its stop()
     texts = {'/mcTextHeader/': 'ID_PHONELIST_TITLE', '/mTextHelp0/': 'ID_PHONELIST_GOTO_MARKER', '/mTextHelp1/': 'ID_PHONELIST_PLACE_MARKER',
              '/mTextHelp2/': '#Player List'}
     buttons = {'/depth_44/': 'button_L_Bumper.Texture', '/mButton0/': 'button_DPad_Up.Texture', '/mButton1/': 'button_DPad_Down.Texture',
-               '/depth_28/': 'button_B.Texture'}
+               '/depth_28/': 'button_Y.Texture'}
     players_row = ('/mTextHelp2/', '/depth_28/')
-    players = []
 
-    def state(path, owner, ch):
+    def state(path, owner, ch, frames=frames):
         if ch['type_name'] == 'text':
             key = next((k for k in texts if k in path), None)
             return {'text': texts[key]} if key else {}
@@ -222,12 +223,9 @@ def phonelist(c, language):
                 return {'frame': 0}
         return {}
 
-    flat = SceneFlattener(c, state).flatten(name, 0)
-    if flat['unresolved']:
-        raise ValueError(f'phone list: {flat["unresolved"]}')
     out = OUT/'session-marker'
     out.mkdir(parents=True, exist_ok=True)
-    textures, ids, meshes = [], {}, []
+    textures, ids = [], {}
 
     def texture(path, width, height):
         if path not in ids:
@@ -240,64 +238,75 @@ def phonelist(c, language):
 
     bank = Path('assets/data/fe/source/images/buttons/xbox360/buttons')
     art = {t['name']: t for t in json.loads((WORK/bank/'manifest.json').read_text())['textures']}
-    for p in flat['primitives']:
-        path = p['path']
-        if not p.get('texture') and 'mButtonRender' not in path:
-            continue  # a solid debug rect at the root
-        vertices = [dict(position=v['position'], uv=v.get('uv', [0, 0])) for tri in p['triangles'] for v in tri]
-        index = texture(p['texture']['rgba'], p['texture']['width'], p['texture']['height']) if p.get('texture') else None
-        role = 'art'
-        if 'mButtonRender' in path:
-            key = next(k for k in buttons if k in path)
-            item = art[buttons[key]]
-            index = texture(bank/item['rgba_file'], item['width'], item['height'])
-            # As Skate 3's RenderButton: the whole texture, centred on the placeholder.
-            xs, ys = [v['position'][0] for v in vertices], [v['position'][1] for v in vertices]
-            cx, cy = (min(xs) + max(xs))/2, (min(ys) + max(ys))/2
-            x0, y0, x1, y1 = cx - item['width']/2, cy - item['height']/2, cx + item['width']/2, cy + item['height']/2
-            q = [((x0, y0), (0, 0)), ((x1, y0), (1, 0)), ((x1, y1), (1, 1)), ((x0, y1), (0, 1))]
-            vertices = [dict(position=list(q[i][0]), uv=list(q[i][1])) for i in (0, 1, 2, 0, 2, 3)]
-            p['color'] = [1, 1, 1, p['color'][3]]
-            role = {'/mButton0/': 'return', '/mButton1/': 'place'}.get(key, 'art')
-        row = any(d in path for d in players_row)
-        (players if row else meshes).append({'texture': index, 'role': 'players' if row else role, 'color': p['color'],
-                                             'vertices': vertices, 'order': p['draw_order'], 'source': path})
-    for t in flat['text']:
-        value = language.get(t['value'], t['value']).lstrip('#')
-        font = t['font_asset']
-        d = font['definition']
-        size = d['textures'][0]
-        index = texture(font['texture'], size['width'], size['height'])
-        glyphs = {g['glyph_index']: g for g in d['glyphs']}
-        metrics = measure_bitmap_text(d, value, t['font_height'])
-        vertices = []
-        for used in metrics['glyphs']:
-            g = glyphs[used['glyph_index']]
-            s = metrics['scale']
-            x = t['bounds'][0] + 2 + used['left']
-            y = t['bounds'][1] + 2 + t['font_height'] - g['y_offset'] * s
-            w, h = g['width'] * s, g['height'] * s
-            a, b, cc, dd = g['atlas_bounds']
-            corners = [(x, y, a, b), (x + w, y, cc, b), (x + w, y + h, cc, dd), (x, y + h, a, dd)]
-            for i in (0, 1, 2, 0, 2, 3):
-                px, py, u, v = corners[i]
-                vertices.append({'position': transform_point(t['matrix'], [px, py]), 'uv': [u/size['width'], v/size['height']]})
-        argb = int(t['color_argb'].lstrip('#'), 16)
-        colour = [((argb >> n) & 255)/255 for n in (16, 8, 0)] + [t['alpha']*((argb >> 24) & 255)/255]
-        role = 'return' if '/mTextHelp0/' in t['path'] else 'place' if '/mTextHelp1/' in t['path'] else 'art'
-        row = any(d in t['path'] for d in players_row)
-        (players if row else meshes).append({'texture': index, 'role': 'players' if row else role, 'color': colour, 'vertices': vertices,
-                                             'order': t['draw_order'], 'source': t['path']})
+
+    def page(frames):
+        """One page of the phone flattened: (meshes, Contacts-row meshes)."""
+        meshes, players = [], []
+        flat = SceneFlattener(c, lambda *a: state(*a, frames=frames)).flatten(name, 0)
+        if flat['unresolved']:
+            raise ValueError(f'phone list: {flat["unresolved"]}')
+        for p in flat['primitives']:
+            path = p['path']
+            if not p.get('texture') and 'mButtonRender' not in path:
+                continue  # a solid debug rect at the root
+            vertices = [dict(position=v['position'], uv=v.get('uv', [0, 0])) for tri in p['triangles'] for v in tri]
+            index = texture(p['texture']['rgba'], p['texture']['width'], p['texture']['height']) if p.get('texture') else None
+            role = 'art'
+            if 'mButtonRender' in path:
+                key = next(k for k in buttons if k in path)
+                item = art[buttons[key]]
+                index = texture(bank/item['rgba_file'], item['width'], item['height'])
+                # As Skate 3's RenderButton: the whole texture, centred on the placeholder.
+                xs, ys = [v['position'][0] for v in vertices], [v['position'][1] for v in vertices]
+                cx, cy = (min(xs) + max(xs))/2, (min(ys) + max(ys))/2
+                x0, y0, x1, y1 = cx - item['width']/2, cy - item['height']/2, cx + item['width']/2, cy + item['height']/2
+                q = [((x0, y0), (0, 0)), ((x1, y0), (1, 0)), ((x1, y1), (1, 1)), ((x0, y1), (0, 1))]
+                vertices = [dict(position=list(q[i][0]), uv=list(q[i][1])) for i in (0, 1, 2, 0, 2, 3)]
+                p['color'] = [1, 1, 1, p['color'][3]]
+                role = {'/mButton0/': 'return', '/mButton1/': 'place'}.get(key, 'art')
+            row = any(d in path for d in players_row)
+            (players if row else meshes).append({'texture': index, 'role': 'players' if row else role, 'color': p['color'],
+                                                 'vertices': vertices, 'order': p['draw_order'], 'source': path})
+        for t in flat['text']:
+            value = language.get(t['value'], t['value']).lstrip('#')
+            font = t['font_asset']
+            d = font['definition']
+            size = d['textures'][0]
+            index = texture(font['texture'], size['width'], size['height'])
+            glyphs = {g['glyph_index']: g for g in d['glyphs']}
+            metrics = measure_bitmap_text(d, value, t['font_height'])
+            vertices = []
+            for used in metrics['glyphs']:
+                g = glyphs[used['glyph_index']]
+                s = metrics['scale']
+                x = t['bounds'][0] + 2 + used['left']
+                y = t['bounds'][1] + 2 + t['font_height'] - g['y_offset'] * s
+                w, h = g['width'] * s, g['height'] * s
+                a, b, cc, dd = g['atlas_bounds']
+                corners = [(x, y, a, b), (x + w, y, cc, b), (x + w, y + h, cc, dd), (x, y + h, a, dd)]
+                for i in (0, 1, 2, 0, 2, 3):
+                    px, py, u, v = corners[i]
+                    vertices.append({'position': transform_point(t['matrix'], [px, py]), 'uv': [u/size['width'], v/size['height']]})
+            argb = int(t['color_argb'].lstrip('#'), 16)
+            colour = [((argb >> n) & 255)/255 for n in (16, 8, 0)] + [t['alpha']*((argb >> 24) & 255)/255]
+            role = 'return' if '/mTextHelp0/' in t['path'] else 'place' if '/mTextHelp1/' in t['path'] else 'art'
+            row = any(d in t['path'] for d in players_row)
+            (players if row else meshes).append({'texture': index, 'role': 'players' if row else role, 'color': colour, 'vertices': vertices,
+                                                 'order': t['draw_order'], 'source': t['path']})
+        return meshes, players
+
+    meshes, players = page(frames)
+    main2 = page(frames | {75: MAIN2})[0]
     if not any(m['texture'] is not None for m in players):
         raise ValueError('phone list: the Contacts row (the Player List slot) drew nothing')
-    for m in meshes + players:
+    for m in meshes + players + main2:
         for v in m['vertices']:
             v['position'] = [v['position'][0] * PHONE_SCALE, v['position'][1] * PHONE_SCALE]
     manifest = {'version': 1, 'canvas': [1280, 720], 'authored_scale': PHONE_SCALE, 'textures': textures, 'meshes': sorted(meshes, key=lambda m: m['order']),
-                'player_list': sorted(players, key=lambda m: m['order']),
+                'player_list': sorted(players, key=lambda m: m['order']), 'main2': sorted(main2, key=lambda m: m['order']),
                 'notes': "Skate 2's hudphonelist main page, flattened by skate2port/old_hud.py."}
     (out/'hud.json').write_text(json.dumps(manifest, indent=1) + '\n', encoding='utf-8')
-    print('phone list', len(meshes), 'meshes,', len(textures), 'textures ->', out/'hud.json')
+    print('phone list', len(meshes), 'meshes,', len(main2), 'main2 meshes,', len(textures), 'textures ->', out/'hud.json')
 
 
 def install(manifests):

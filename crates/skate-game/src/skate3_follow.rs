@@ -83,7 +83,9 @@ pub(crate) struct Row {
 
 impl Row {
     /// ftl_univ_02 / ftl_univ_03 as retail has them. INFERRED: ResetObjectivesOnPlayerUseSessionMarker unset (not in
-    /// the row's data), the failed text's id `ID_CHALLENGE_CHALLENGEFAILED` (stage1_univ 2.4 names it CHALLENGEFAILED).
+    /// the row's data); the failed text's id ID_CHALLENGE_CENTRAL_MESSAGE_OBJECTIVE_CHALLENGEFAILED ('Challenge
+    /// Failed!', stage1_univ 2.4's CHALLENGEFAILED): every exported row of the templates under objectives_shared, race
+    /// and skate (the online rules.json files, 80 rows) has this one, so the base template's.
     pub fn stage1(id: &str) -> Option<Row> {
         let (start, max, end_volume, push_hint, speech) = match id {
             "ftl_univ_02" => ("ftl_univ_02_startlocator_01", 100., "DIST_University|ftl_univ_02_spotvolume_01", true, SPEECH_02),
@@ -101,7 +103,7 @@ impl Row {
             allow_failure: Some(false),
             reset_ai_on_marker: true,
             marker_resets: None,
-            failed_msg: "ID_CHALLENGE_CHALLENGEFAILED",
+            failed_msg: "ID_CHALLENGE_CENTRAL_MESSAGE_OBJECTIVE_CHALLENGEFAILED",
             push_hint,
             speech,
         })
@@ -240,6 +242,11 @@ impl FollowLeader {
             central_delay: None,
             replay_wait: None,
         }
+    }
+
+    /// The `<row>_0` objective's status while its group exists (MakeObjectivesFromGroup to DeleteObjectiveGroup).
+    pub fn status(&self) -> Option<u8> {
+        self.objective.map(|o| o.status)
     }
 
     /// FilmAIID[1] = LocalPlayerID + 1.
@@ -618,6 +625,8 @@ impl Graph for FollowLeader {
                 if self.flow == Flow::Win {
                     rt.show(Component::OwnedItHUD, false);
                 }
+                // L1077: Pause.PauseSimulation, until hudcontinue / hudretry (1108d P11).
+                rt.sim_pause(true);
                 rt.change(St::HighlightReel);
             }
             // [highlight_reel] (1097-1142): the group is empty (RequiresHighlight false), so nothing plays (18.9):
@@ -646,11 +655,13 @@ impl Graph for FollowLeader {
             // [end_options] hudretry (1204-1212) / hudcontinue (1215-1230).
             (St::EndOptions, Msg::HudRetry) => {
                 rt.dialog = false;
+                rt.sim_pause(false);
                 rt.pin(me, true);
                 rt.change(St::Restarted);
             }
             (St::EndOptions, Msg::HudContinue) => {
                 rt.dialog = false;
+                rt.sim_pause(false);
                 self.complete_result = if self.flow == Flow::Win { OWNED } else { ABANDONED };
                 if self.flow != Flow::Win {
                     self.say("AudioPlayerQuitChallenge");
@@ -779,6 +790,37 @@ mod tests {
         assert_eq!(g.result, Some(OWNED));
     }
 
+    /// 1108d P11 (killed_it L1077, hudretry L1206, hudcontinue L1216): once Owned It's 3.1 s are over,
+    /// Pause.PauseSimulation holds the world through the (empty) reel and the won dialog; hudcontinue and hudretry lift
+    /// it; a lost run (its 1.5 s central message) never pauses.
+    #[test]
+    fn the_world_pauses_from_owned_it_until_continue_or_retry() {
+        for retry in [false, true] {
+            let (mut g, mut rt) = running("ftl_univ_03");
+            let now = rt.now;
+            g.tick(&mut rt, 10., false);
+            g.tick(&mut rt, 10., true);
+            advance(&mut g, &mut rt, now);
+            g.tick(&mut rt, 120., true);
+            advance(&mut g, &mut rt, now + 0.5);
+            assert_eq!(rt.state, St::KilledIt);
+            advance(&mut g, &mut rt, now + 3.5);
+            assert!(!rt.sim_paused && rt.state == St::KilledIt, "Owned It still up");
+            advance(&mut g, &mut rt, now + 4.);
+            assert_eq!(rt.state, St::EndOptions);
+            assert!(rt.sim_paused, "paused at Owned It's end");
+            dispatch(&mut g, &mut rt, if retry { Msg::HudRetry } else { Msg::HudContinue });
+            assert!(!rt.sim_paused, "retry {retry}");
+        }
+        let (mut g, mut rt) = running("ftl_univ_02");
+        let now = rt.now;
+        g.tick(&mut rt, 100., false);
+        advance(&mut g, &mut rt, now);
+        advance(&mut g, &mut rt, now + 2.);
+        assert_eq!(rt.state, St::EndOptions);
+        assert!(!rt.sim_paused, "lost: no pause");
+    }
+
     fn sixty(g: &mut FollowLeader, rt: &mut Rt<St>, d: f32) -> Vec<(&'static str, i64)> {
         g.speech.clear();
         for _ in 0..60 {
@@ -866,6 +908,8 @@ AI.SpawnAIAtLocation = function(id, loc) log_line("spawn " .. id .. " " .. tostr
 AI.StartPath = function(id) log_line("startpath " .. id) end
 AI.UnspawnAI = function(id) log_line("unspawn " .. id) end
 AI.UnloadPaths = function() log_line("unloadpaths") end
+Pause.PauseSimulation = function() log_line("sim true") end
+Pause.UnpauseSimulation = function() log_line("sim false") end
 function ACTOR() return ME end
 function DELIVER(kind, v, w)
   local g = math.floor(w)

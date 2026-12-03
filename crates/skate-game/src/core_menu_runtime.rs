@@ -233,12 +233,14 @@ pub(crate) fn common_call<H: ScreenHost>(
         let Some(child) = h.movie().attach(vm, object, &linkage.text(), &name.text(), depth.number() as i32)? else {
             return Ok(Some(Value::Undefined));
         };
-        // attachMovie's initObject: properties land on the clip before its constructor.
+        // attachMovie's initObject: properties land on the clip before its constructor, as a script's stores do
+        // (Vm::script_set: a non-finite transform is ignored). User preview 11-08 P7: the single-player end dialog
+        // (33) builds its panel with contentHeight unset (FillTable returns with no results players), and its bottom
+        // edge pieces came in at _y NaN, which stopped the whole dialog.
         if let Some(Value::Object(init)) = args.get(3) {
             let fields: Vec<(String, Value)> = vm.objects[*init].fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             for (key, value) in fields {
-                vm.set(child, key.as_str(), value)?;
-                screen_property_changed(h.movie(), vm, child, &key)?;
+                vm.script_set(h, child, key.as_str(), value)?;
             }
         }
         // The caller configures the returned clip immediately; construct it first.
@@ -312,13 +314,16 @@ pub(crate) fn common_call<H: ScreenHost>(
             ("FELanguage", "GetLocalizedFormatNumberString") => Value::Text(thousands(arg(0).number())),
             ("FELanguage", "GetLocalizedFormatStringCustom") => {
                 let mut text = h.movie().text_assets.localize(&arg(0).text());
-                for value in arg(1).text().split(',') {
+                let values: Vec<String> = arg(1).text().split(',').map(str::to_owned).collect();
+                for value in &values {
                     if let Some(at) = text.find('%') {
                         let end = text[at + 1..].find(|c: char| c.is_ascii_alphabetic()).map_or(text.len(), |e| at + 2 + e);
                         text.replace_range(at..end, value);
                     }
                 }
-                Value::Text(text)
+                // SI9: the {i} / {i:d} form too (ID_CROSSBAR_BOARD_SALES_MILESTONE "Board Sales Milestone {0:d}/{1:d}").
+                let values: Vec<serde_json::Value> = values.into_iter().map(serde_json::Value::from).collect();
+                Value::Text(crate::apt_screen::fill(text, &values))
             }
         _ => return Ok(None),
     };
@@ -508,12 +513,29 @@ pub(crate) fn boot_probe<A>(action: A) -> Vec<Category<A>> {
 pub(crate) struct Booted<T> {
     booted: std::sync::Arc<T>,
     spare: Option<std::thread::JoinHandle<T>>,
+    /// The spare is a [`Self::reload`]'s fresh load: the next copies are of it.
+    reloaded: bool,
 }
 impl<T: Clone + Send + Sync + 'static> Booted<T> {
     pub fn new(booted: T) -> Self {
-        let mut ready = Self { booted: std::sync::Arc::new(booted), spare: None };
+        let mut ready = Self { booted: std::sync::Arc::new(booted), spare: None, reloaded: false };
         ready.prepare();
         ready
+    }
+    /// SI9: a fresh load, as what its constructor read changed (the Start menu's progression panel), made on the worker
+    /// in place of the next copy and copied from after. A load that fails keeps the last one.
+    pub fn reload(&mut self, load: impl FnOnce() -> Result<T, String> + Send + 'static) {
+        let last = self.booted.clone();
+        self.spare = std::thread::Builder::new()
+            .name("screen-reload".into())
+            .spawn(move || {
+                load().unwrap_or_else(|e| {
+                    bevy::log::warn!("Screen reload failed ({e}); the last load stays");
+                    (*last).clone()
+                })
+            })
+            .ok();
+        self.reloaded = self.spare.is_some();
     }
     fn prepare(&mut self) {
         let booted = self.booted.clone();
@@ -522,6 +544,9 @@ impl<T: Clone + Send + Sync + 'static> Booted<T> {
     /// A copy of the fresh load; waits only while the worker is still making it.
     pub fn take(&mut self) -> T {
         let copy = self.spare.take().and_then(|spare| spare.join().ok()).unwrap_or_else(|| (*self.booted).clone());
+        if std::mem::take(&mut self.reloaded) {
+            self.booted = std::sync::Arc::new(copy.clone());
+        }
         self.prepare();
         copy
     }
@@ -592,6 +617,12 @@ fn check<A>(categories: &[Category<A>]) -> Result<(), String> {
 }
 impl<A: Clone> Runtime<A> {
     pub fn load(json: &serde_json::Value, categories: Vec<Category<A>>, title: String) -> Result<Self, String> {
+        Self::load_with(json, categories, title, NO_PROGRESSION)
+    }
+    /// SI9: [`Self::load`] answering `coremenu.GetProgressionData` with `progression` from the start: core_menu's
+    /// constructor reads it once, into its progression panel (welcome below 0, board-sales milestone m+1 for 0-5, finish
+    /// after), as retail's Start menu does on each fresh load.
+    pub fn load_with(json: &serde_json::Value, categories: Vec<Category<A>>, title: String, progression: [f64; 6]) -> Result<Self, String> {
         check(&categories)?;
         let mut vm = native_vm(&["coremenu"])?;
         for (name, value) in MODES {
@@ -613,7 +644,7 @@ impl<A: Clone> Runtime<A> {
             random: 0x9e3779b9,
             intro_complete: false,
             outro_complete: false,
-            progression: NO_PROGRESSION,
+            progression,
         };
         let screen = boot_screen(json, &mut vm, &mut bindings)?;
         Ok(Self { vm, bindings, screen, sounds: Vec::new() })
@@ -985,6 +1016,12 @@ pub(crate) mod tests {
     }
     /// Software rasterizer for offline screen checks (no GPU/window).
     pub(crate) fn raster_draws(draws: &[crate::apt_scene::Draw], root: &std::path::Path, out: &std::path::Path) {
+        raster_image(draws, root, false).save(out).unwrap();
+    }
+    /// The raster with retail's blend (gamma: the texels and the colour transform as stored, mixed as stored) or, with
+    /// `linear` (APT-GAMMA, measure only), the GPU's: hud_render.wgsl samples the sRGB atlas as linear, applies the
+    /// transform there and blends into an sRGB target in linear light, 8 bits a channel after each draw.
+    pub(crate) fn raster_image(draws: &[crate::apt_scene::Draw], root: &std::path::Path, linear: bool) -> image::RgbaImage {
         let mut canvas = image::RgbaImage::from_pixel(1280, 720, image::Rgba([70, 80, 90, 255]));
         let mut cache = std::collections::HashMap::<String, Vec<u8>>::new();
         for draw in draws {
@@ -1007,13 +1044,10 @@ pub(crate) mod tests {
                 let (y0, y1) = (p.iter().map(|q| q[1]).fold(f32::MAX, f32::min).max(0.) as u32, p.iter().map(|q| q[1]).fold(f32::MIN, f32::max).min(719.) as u32);
                 for y in y0..=y1 {
                     for x in x0..=x1 {
-                        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                        let w0 = ((p[1][0] - px) * (p[2][1] - py) - (p[2][0] - px) * (p[1][1] - py)) / area;
-                        let w1 = ((p[2][0] - px) * (p[0][1] - py) - (p[0][0] - px) * (p[2][1] - py)) / area;
-                        let w2 = 1. - w0 - w1;
-                        if w0 < 0. || w1 < 0. || w2 < 0. {
+                        // One triangle per pixel centre on a shared edge, as the GPU: no seam down a quad's diagonal.
+                        let Some([w0, w1, w2]) = crate::apt_scene::coverage([p[0], p[1], p[2]], [x as f32 + 0.5, y as f32 + 0.5]) else {
                             continue;
-                        }
+                        };
                         let u = w0 * tri[0].uv[0] + w1 * tri[1].uv[0] + w2 * tri[2].uv[0];
                         let v = w0 * tri[0].uv[1] + w1 * tri[1].uv[1] + w2 * tri[2].uv[1];
                         let (tx, ty) = (((u * w as f32) as i64).clamp(0, w as i64 - 1) as usize, ((v * h as f32) as i64).clamp(0, h as i64 - 1) as usize);
@@ -1021,13 +1055,83 @@ pub(crate) mod tests {
                         let c: [f32; 4] = std::array::from_fn(|i| ((t[i] as f32 / 255.) * draw.multiply[i] + draw.add[i]).clamp(0., 1.));
                         let dst = canvas.get_pixel_mut(x, y);
                         for i in 0..3 {
-                            dst[i] = (c[i] * 255. * c[3] + dst[i] as f32 * (1. - c[3])) as u8;
+                            dst[i] = if linear {
+                                let src = (srgb_linear(t[i]) * draw.multiply[i] + draw.add[i]).clamp(0., 1.);
+                                (linear_srgb(src * c[3] + srgb_linear(dst[i]) * (1. - c[3])) * 255.).round() as u8
+                            } else {
+                                (c[i] * 255. * c[3] + dst[i] as f32 * (1. - c[3])) as u8
+                            };
                         }
                     }
                 }
             }
         }
-        canvas.save(out).unwrap();
+        canvas
+    }
+    fn srgb_linear(v: u8) -> f32 {
+        let x = f32::from(v) / 255.;
+        if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+    }
+    fn linear_srgb(x: f32) -> f32 {
+        if x <= 0.003_130_8 { x * 12.92 } else { 1.055 * x.powf(1. / 2.4) - 0.055 }
+    }
+
+    /// APT-GAMMA (lead 11-08, measure only): `draws` with both blends of [`raster_image`] over the bounds of what they
+    /// draw (visible draws, within the frame): prints the max and the mean of each pixel's largest channel difference and
+    /// the count over 8 / 255, and saves gamma (left) | linear (right) as `out`.
+    pub(crate) fn gamma_compare(draws: &[crate::apt_scene::Draw], root: &std::path::Path, name: &str, out: &std::path::Path) -> (u8, f64, usize) {
+        let (gamma, linear) = (raster_image(draws, root, false), raster_image(draws, root, true));
+        let (mut x0, mut y0, mut x1, mut y1) = (1280_f32, 720_f32, 0_f32, 0_f32);
+        for v in draws.iter().filter(|d| d.multiply[3] > 0.01 || d.add[3] > 0.01).flat_map(|d| &d.vertices) {
+            (x0, y0, x1, y1) = (x0.min(v.position[0]), y0.min(v.position[1]), x1.max(v.position[0]), y1.max(v.position[1]));
+        }
+        let (x0, y0, x1, y1) = (x0.max(0.) as u32, y0.max(0.) as u32, x1.clamp(0., 1280.) as u32, y1.clamp(0., 720.) as u32);
+        assert!(x1 > x0 && y1 > y0, "{name}: nothing drawn");
+        let mut diffs = Vec::new();
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut side = image::RgbaImage::from_pixel(w * 2 + 8, h, image::Rgba([0, 0, 0, 255]));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (a, b) = (gamma.get_pixel(x, y), linear.get_pixel(x, y));
+                diffs.push((0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0));
+                side.put_pixel(x - x0, y - y0, *a);
+                side.put_pixel(w + 8 + x - x0, y - y0, *b);
+            }
+        }
+        let max = diffs.iter().copied().max().unwrap_or(0);
+        let mean = diffs.iter().map(|&d| f64::from(d)).sum::<f64>() / diffs.len() as f64;
+        let over = diffs.iter().filter(|&&d| d > 8).count();
+        eprintln!("APT-GAMMA {name}: {x0}..{x1} x {y0}..{y1} ({} px): max {max}, mean {mean:.2}, {over} px over 8 / 255", diffs.len());
+        side.save(out).unwrap();
+        // APT-GAMMA (11-09): with APT_GAMMA_GPU set, the same draws on the GPU as the game shows a screen
+        // (apt_gamma_tests::gpu_render), cropped the same: apt-gamma-gpu-<name>.png beside `out`.
+        if std::env::var_os("APT_GAMMA_GPU").is_some() {
+            let gpu = crate::apt_gamma_tests::gpu_render(draws, root);
+            image::imageops::crop_imm(&gpu, x0, y0, w, h).to_image().save(out.with_file_name(format!("apt-gamma-gpu-{}.png", name.replace(['\\', '/'], "-")))).unwrap();
+            let (x, y) = crate::apt_gamma_tests::widest_flat_difference(&gamma, &linear);
+            let at = |i: &image::RgbaImage| i.get_pixel(x, y).0;
+            eprintln!("APT-GAMMA {name} GPU at {x}, {y}: gamma {:?}, linear {:?}, GPU {:?}", at(&gamma), at(&linear), at(&gpu));
+        }
+        (max, mean, over)
+    }
+
+    /// APT-GAMMA (lead 11-08, measure only): the Start menu's main page (SKATE_CORE_MENU_ROOT), both blends.
+    #[test]
+    #[ignore = "requires the prepared original core menu"]
+    fn apt_gamma_start_menu() {
+        let root = std::path::PathBuf::from(std::env::var("SKATE_CORE_MENU_ROOT").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("SKATE_CORE_MENU_OUT").unwrap_or_else(|_| ".".into()));
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("runtime/core_menu.json")).unwrap()).unwrap();
+        let mut rt = Runtime::load(&json, categories(), "University".into()).unwrap();
+        for _ in 0..30 {
+            rt.advance().unwrap();
+        }
+        rt.show().unwrap();
+        for _ in 0..40 {
+            rt.advance().unwrap();
+        }
+        let draws = crate::apt_scene::draw(&rt.bindings.movie, &rt.vm, &rt.bindings.shapes).unwrap();
+        gamma_compare(&draws, &root, "start-menu", &out.join("apt-gamma-start-menu.png"));
     }
 
     #[test]
@@ -1102,6 +1206,60 @@ pub(crate) mod tests {
             }
         }
     }
+    /// SI9 (coremenu.GetProgressionData 0x825B73D8): core_menu's constructor reads the six values once, into its
+    /// progression panel: below 0 the welcome panel; 0-5 "Board Sales Milestone m+1/6" with the total, the milestone's
+    /// start and goal. A Start menu loaded with one shows its panel; a booted copy reloaded with another (the Crossbar,
+    /// when the career's changes) shows the new one, and so do the copies after. These are fixture rows ("<name> help
+    /// text"): the shots of the game's own page are core_menu's the_careers_start_menu_shows_retails_row_help_under_its_panel.
+    #[test]
+    #[ignore = "requires the prepared original core menu"]
+    fn the_progression_panel_shows_what_the_menu_was_loaded_with() {
+        let root = std::path::PathBuf::from(std::env::var("SKATE_CORE_MENU_ROOT").unwrap());
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("runtime/core_menu.json")).unwrap()).unwrap();
+        let texts = |rt: &Runtime<u32>| -> Vec<String> {
+            (rt.bindings.movie.instances.keys())
+                .filter_map(|&id| match rt.vm.get(id, "_displayText") {
+                    Value::Text(t) if !t.is_empty() => Some(t),
+                    _ => None,
+                })
+                .collect()
+        };
+        let open = |rt: Runtime<u32>| {
+            let mut rt = rt.with(categories(), "University".into()).unwrap();
+            for _ in 0..30 {
+                rt.advance().unwrap();
+            }
+            rt.show().unwrap();
+            for _ in 0..40 {
+                rt.advance().unwrap();
+            }
+            rt
+        };
+        // photo_univ_05 Killed from not done: 7,500 + 1,875 (the other panels' authored placeholders are 7,500 / 15,000).
+        let welcome = [-2., 6., 0., 15_000., 0., 0.];
+        let sales = [0., 6., 0., 15_000., 9_375., 0.];
+        let rt = open(Runtime::load_with(&json, boot_probe(0), String::new(), welcome).unwrap());
+        let shown = texts(&rt);
+        let milestone = "Board Sales Milestone 1/6".to_owned();
+        assert!(!shown.contains(&milestone) && !shown.iter().any(|t| t.contains("9,375")), "welcome: {shown:?}");
+        let mut booted = Booted::new(Runtime::load(&json, boot_probe(0), String::new()).unwrap());
+        let source = json.clone();
+        booted.reload(move || Runtime::load_with(&source, boot_probe(0), String::new(), sales));
+        let rt = open(booted.take());
+        let shown = texts(&rt);
+        assert!(shown.contains(&milestone) && shown.iter().any(|t| t.contains("9,375")), "{shown:?}");
+        // The bar fills 9,375 / 15,000 of mFill's placed width (an 8 px clip at 57.75x: core_menu.MAX_FILL 462).
+        let clip = |o: usize, k: &str| match rt.vm.get(o, k) {
+            Value::Object(o) => o,
+            v => panic!("{k}: {v:?}"),
+        };
+        let bar = clip(clip(clip(clip(rt.vm.global, "core_menu"), "mScreen"), "mProgressionPanel"), "mBar");
+        let fill = rt.vm.get(clip(bar, "mFill"), "_width").number();
+        assert!((fill - 9_375. / 15_000. * 462.).abs() < 0.5, "fill {fill} px");
+        let next = open(booted.take());
+        assert!(texts(&next).contains(&milestone), "the copies after are of the reload");
+    }
+
     /// Visual check against the owned, prepared menu (SKATE_CORE_MENU_ROOT = private/core-menu).
     #[test]
     #[ignore = "requires the prepared original core menu"]

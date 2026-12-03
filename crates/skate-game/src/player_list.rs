@@ -77,6 +77,9 @@ pub(crate) enum PlayerAction {
     /// This player's Graphic Creator designs, on this machine only.
     HideGraphics,
     ShowGraphics,
+    /// Custom models (user 11-04): this player's imported model, on this machine only, for this session.
+    HideModel,
+    ShowModel,
     /// Host only: a co-host moves the session, kicks and sets the world, but makes no co-hosts or host.
     MakeCoHost,
     RemoveCoHost,
@@ -244,7 +247,8 @@ pub(crate) fn actions(ctx: &Context, person: &Person) -> Vec<(PlayerAction, bool
     let session = ctx.kind == ListKind::Session;
     let host = session && ctx.host;
     let steam = ctx.presence && person.steam != 0;
-    let hidden = person.actor.map(crate::custom_graphic::hidden);
+    let hidden = person.actor.map(|_| ctx.shield.has(&ctx.shield.graphics, person));
+    let model_hidden = person.actor.is_some() && ctx.shield.has(&ctx.shield.models_hidden, person);
     let their_cohost = person.actor.is_some_and(|a| ctx.cohosts.contains(&a));
     // A co-host kicks guests only; the host checks again.
     let kick = host || session && ctx.cohost && !person.host && !their_cohost;
@@ -276,6 +280,8 @@ pub(crate) fn actions(ctx: &Context, person: &Person) -> Vec<(PlayerAction, bool
         (Unblock, blocked, true),
         (HideGraphics, session && hidden == Some(false), true),
         (ShowGraphics, session && hidden == Some(true), true),
+        (HideModel, session && person.actor.is_some() && !model_hidden, true),
+        (ShowModel, session && model_hidden, true),
         (InviteToTeam, true, false),
         (ViewTeamProfile, true, false),
         (SwitchTeam, host && ctx.teams && person.actor.is_some(), true),
@@ -303,6 +309,8 @@ pub(crate) fn label(a: PlayerAction) -> &'static str {
         SendMessage => "ID_PLAYER_LIST_SEND_MESSAGE",
         HideGraphics => "#Hide Graphics",
         ShowGraphics => "#Show Graphics",
+        HideModel => "#Hide Model",
+        ShowModel => "#Show Model",
         MakeCoHost => "#Make Co-Host",
         RemoveCoHost => "#Remove Co-Host",
         SwitchTeam => "ID_ONLINE_HUB_SWITCH_TEAM",
@@ -587,11 +595,13 @@ pub(crate) static VOICE: AtomicBool = AtomicBool::new(true);
 pub(crate) static VOICE_FRIENDS: AtomicBool = AtomicBool::new(false);
 
 /// A player as Mute and Hide remember them: by Steam ID when known (a rejoin under a new actor id stays muted), else
-/// by this session's actor id.
+/// by this session's actor id; in a Direct session by their link endpoint once known (audit 11-24 S-T9: a rejoin shed
+/// an actor's).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Who {
     Steam(u64),
     Actor(u64),
+    Link(u64),
 }
 fn who(steam: u64, actor: Option<u64>) -> Option<Who> {
     if steam != 0 { Some(Who::Steam(steam)) } else { actor.map(Who::Actor) }
@@ -623,14 +633,26 @@ pub(crate) struct Shield {
     pub blocked: Blocked,
     /// Voice Volume picks, 0-200 % (100 unless picked); a Steam player's is also in `voice`.
     pub volumes: BTreeMap<Who, u16>,
+    /// Hide Model picks (user 11-04): their imported model isn't downloaded or shown. Audit 11-24 (G-4): by `Who`, as
+    /// Hide Player (by actor id it came undone on a rejoin).
+    pub models_hidden: BTreeSet<Who>,
+    /// Hide Graphics picks: their creator designs aren't drawn (custom_graphic asks [`plain`]).
+    pub graphics: BTreeSet<Who>,
     /// What voice-players.json holds ([`VoicePlayers`]).
     pub voice: VoicePlayers,
+    /// A Direct session's players' link endpoints, by actor (no Steam ids there; [`guard`] keeps it).
+    pub links: BTreeMap<u64, u64>,
     /// What [`Shield::judge`] made of the session's players, by actor: muted or blocked, hidden or blocked, friends,
     /// and the voices heard (neither muted nor blocked) at their volumes.
     quiet: BTreeSet<u64>,
     ghosts: BTreeSet<u64>,
     friends: BTreeSet<u64>,
     voices: BTreeMap<u64, u16>,
+    /// The blocked ones (by the id they report or the proven one): our voice doesn't go to them (audit 11-09).
+    barred: BTreeSet<u64>,
+    /// Hide Model and Hide Graphics verdicts, by actor.
+    modelless: BTreeSet<u64>,
+    plain: BTreeSet<u64>,
 }
 impl Shield {
     const EMPTY: Self = Self {
@@ -638,52 +660,93 @@ impl Shield {
         hidden: BTreeSet::new(),
         blocked: Blocked { players: Vec::new() },
         volumes: BTreeMap::new(),
+        models_hidden: BTreeSet::new(),
+        graphics: BTreeSet::new(),
         voice: VoicePlayers { players: Vec::new() },
+        links: BTreeMap::new(),
         quiet: BTreeSet::new(),
         ghosts: BTreeSet::new(),
         friends: BTreeSet::new(),
         voices: BTreeMap::new(),
+        barred: BTreeSet::new(),
+        modelless: BTreeSet::new(),
+        plain: BTreeSet::new(),
     };
     pub fn has(&self, set: &BTreeSet<Who>, p: &Person) -> bool {
-        who(p.steam, p.actor).is_some_and(|w| set.contains(&w))
+        [who(p.steam, p.actor), self.link(p.actor)].iter().flatten().any(|w| set.contains(w))
+    }
+    /// A Direct session player's link endpoint ([`Shield::links`]).
+    fn link(&self, actor: Option<u64>) -> Option<Who> {
+        actor.and_then(|a| self.links.get(&a)).map(|&e| Who::Link(e))
     }
     pub fn is_blocked(&self, steam: u64) -> bool {
         steam != 0 && self.blocked.players.iter().any(|p| p.steam == steam)
     }
-    /// The verdicts for the session's players (`local` is us).
-    pub fn judge(&mut self, members: &[Member], local: u64, friends: &[Friend]) {
+    /// The verdicts for the session's players (`local` is us). `verified`: the Steam id an actor's own connection comes
+    /// from, when the session can vouch for one.
+    pub fn judge(&mut self, members: &[Member], local: u64, friends: &[Friend], verified: impl Fn(u64) -> Option<u64>) {
         let (mut quiet, mut ghosts, mut friendly, mut voices) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
+        let (mut barred, mut modelless, mut plain) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for m in members.iter().filter(|m| m.actor != local) {
-            let w = who(m.steam, Some(m.actor));
-            let blocked = self.is_blocked(m.steam);
-            if blocked || w.is_some_and(|w| self.muted.contains(&w)) {
+            // Online safety 11-07 (audit I2): the id a player reports is theirs to choose (a friend's can be copied from a
+            // profile); the one their own connection comes from is not. Friends go by that one; a block holds by either.
+            let real = verified(m.actor).filter(|s| *s != 0);
+            let steam = real.unwrap_or(m.steam);
+            // Review 11-07 (C1): Mute, Hide Player and Voice Volume are saved under the id the Player List shows (the
+            // reported one), so they hold by it; and by the proven one, so a player muted before can't shed it by
+            // reporting another id.
+            let ids = [who(m.steam, Some(m.actor)), real.map(Who::Steam), self.link(Some(m.actor))];
+            let has = |set: &BTreeSet<Who>| ids.iter().flatten().any(|w| set.contains(w));
+            let blocked = self.is_blocked(steam) || self.is_blocked(m.steam);
+            if blocked || has(&self.muted) {
                 quiet.insert(m.actor);
             } else {
-                voices.insert(m.actor, w.and_then(|w| self.volumes.get(&w).copied()).unwrap_or(100));
+                let volume = ids.iter().flatten().find_map(|w| self.volumes.get(w).copied());
+                voices.insert(m.actor, volume.unwrap_or(100));
             }
-            if blocked || w.is_some_and(|w| self.hidden.contains(&w)) {
+            if blocked || has(&self.hidden) {
                 ghosts.insert(m.actor);
             }
-            if m.steam != 0 && friends.iter().any(|f| f.id == m.steam) {
+            if blocked {
+                barred.insert(m.actor);
+            }
+            if has(&self.models_hidden) {
+                modelless.insert(m.actor);
+            }
+            if has(&self.graphics) {
+                plain.insert(m.actor);
+            }
+            if real.is_some_and(|s| friends.iter().any(|f| f.id == s)) {
                 friendly.insert(m.actor);
             }
         }
-        (self.quiet, self.ghosts, self.friends, self.voices) = (quiet, ghosts, friendly, voices);
+        (self.quiet, self.ghosts, self.friends, self.voices, self.barred) = (quiet, ghosts, friendly, voices, barred);
+        (self.modelless, self.plain) = (modelless, plain);
     }
     /// A Player List pick; true if a saved list changed (the block list; voice-players.json for a Steam player's Mute).
     pub fn pick(&mut self, action: PlayerAction, p: &Person) -> bool {
         let Some(w) = who(p.steam, p.actor) else { return false };
+        // A Direct player is kept by their link once known; Unmute and the Shows take back every form.
+        let all = [Some(w), self.link(p.actor)];
+        let w = if matches!(w, Who::Actor(_)) { all[1].unwrap_or(w) } else { w };
+        let forget = |set: &mut BTreeSet<Who>| all.iter().flatten().for_each(|w| {
+            set.remove(w);
+        });
         match action {
             PlayerAction::Mute => {
                 self.muted.insert(w);
                 return self.note_voice(p);
             }
             PlayerAction::Unmute => {
-                self.muted.remove(&w);
+                forget(&mut self.muted);
                 return self.note_voice(p);
             }
             PlayerAction::HidePlayer => drop(self.hidden.insert(w)),
-            PlayerAction::ShowPlayer => drop(self.hidden.remove(&w)),
+            PlayerAction::HideModel => drop(self.models_hidden.insert(w)),
+            PlayerAction::ShowModel => forget(&mut self.models_hidden),
+            PlayerAction::HideGraphics => drop(self.graphics.insert(w)),
+            PlayerAction::ShowGraphics => forget(&mut self.graphics),
+            PlayerAction::ShowPlayer => forget(&mut self.hidden),
             PlayerAction::Block if p.steam != 0 && !self.is_blocked(p.steam) => {
                 self.blocked.players.push(RecentPlayer { name: p.name.clone(), steam: p.steam });
                 return true;
@@ -701,6 +764,8 @@ impl Shield {
         self.muted.retain(|w| matches!(w, Who::Steam(_)));
         self.hidden.retain(|w| matches!(w, Who::Steam(_)));
         self.volumes.retain(|w, _| matches!(w, Who::Steam(_)));
+        self.models_hidden.retain(|w| matches!(w, Who::Steam(_)));
+        self.graphics.retain(|w| matches!(w, Who::Steam(_)));
     }
     /// Their skater sounds (and chat) are dropped.
     pub fn quiet(&self, actor: u64) -> bool {
@@ -717,7 +782,7 @@ impl Shield {
     }
     /// Their imported or native model shows (`setting`: a [`CUSTOM_MODELS`] value); else their stock skater.
     pub fn models(&self, actor: u64, setting: u8) -> bool {
-        !self.ghost(actor) && match setting {
+        !self.ghost(actor) && !self.modelless.contains(&actor) && match setting {
             0 => true,
             1 => self.friends.contains(&actor),
             _ => false,
@@ -798,9 +863,17 @@ pub(crate) fn quiet(actor: u64) -> bool {
 pub(crate) fn ghost(actor: u64) -> bool {
     shield().ghost(actor)
 }
+/// Hide Graphics: their creator designs aren't drawn (custom_graphic::hidden).
+pub(crate) fn plain(actor: u64) -> bool {
+    shield().plain.contains(&actor)
+}
 /// On the block list (by Steam ID; online_roster kicks them from a lobby we host).
 pub(crate) fn blocked(steam: u64) -> bool {
     shield().is_blocked(steam)
+}
+/// This session's player is on the block list, by the id they report or the one their connection proves.
+pub(crate) fn barred(actor: u64) -> bool {
+    shield().barred.contains(&actor)
 }
 /// C4: a Steam friend in this session (their chat line and name tag are marked).
 pub(crate) fn friend(actor: u64) -> bool {
@@ -887,7 +960,16 @@ pub(crate) fn guard(
         *session = key;
         shield.new_session();
     }
-    shield.judge(&roster.members, roster.local_actor, &presence.friends);
+    // A Steam session's endpoints are Steam ids, each the player's own link (lobby.rs); other sessions can't vouch.
+    let steam = net.is_steam();
+    let lobby = net.session();
+    // Audit 11-24 (S-T9): a Direct session has no Steam ids; its players' link endpoints stand in.
+    shield.links = lobby.filter(|_| !steam).map_or_else(BTreeMap::new, |s| {
+        roster.members.iter().filter_map(|m| Some((m.actor, s.endpoint(m.actor)?))).collect()
+    });
+    shield.judge(&roster.members, roster.local_actor, &presence.friends, |actor| {
+        lobby.filter(|_| steam).and_then(|s| s.endpoint(actor))
+    });
 }
 
 #[cfg(test)]
@@ -901,13 +983,151 @@ mod tests {
     fn ctx(kind: ListKind, host: bool, steam_session: bool, presence: bool) -> Context {
         Context { kind, host, steam_session, presence, cohost: false, cohosts: vec![], teams: false, shield: Shield::default() }
     }
+    /// Every member's own connection vouching for the Steam id it reports (a Steam session, all links up).
+    fn vouched(members: &[Member]) -> impl Fn(u64) -> Option<u64> + '_ {
+        move |actor| members.iter().find(|m| m.actor == actor).map(|m| m.steam).filter(|s| *s != 0)
+    }
+    /// Online safety 11-07 (audit I2): a player is a friend by the Steam id their own connection comes from, never the id
+    /// they report (anyone can copy a friend's from a profile); a block holds by either.
+    #[test]
+    fn a_friend_is_known_by_their_connection_not_the_id_they_report() {
+        let members = vec![
+            Member { actor: 1, name: "Ann".into(), steam: 5, host: true },
+            Member { actor: 2, name: "Copy".into(), steam: 5, host: false },
+            Member { actor: 3, name: "Bo".into(), steam: 7, host: false },
+            Member { actor: 4, name: "Cy".into(), steam: 8, host: false },
+        ];
+        let friends = [5, 7].map(|id| Friend { id, name: String::new(), online: true, connect: None });
+        let real = |actor: u64| match actor {
+            1 => Some(5),
+            2 => Some(6),
+            4 => Some(9),
+            _ => None,
+        };
+        let mut shield = Shield::default();
+        shield.pick(PlayerAction::Block, &p("Dee", 9, None, false));
+        shield.judge(&members, 99, &friends, real);
+        assert!(shield.models(1, 1), "Ann's own connection: a friend");
+        assert!(!shield.models(2, 1), "a copied id is no friend");
+        assert!(!shield.models(3, 1), "nothing vouches for Bo yet");
+        assert!(shield.ghost(4), "blocked by the id their connection comes from, whatever they report");
+    }
+    /// Review 11-07 (C1): Mute, Hide Player and Voice Volume are saved under the id the Player List shows (the one a
+    /// player reports), so they hold whatever id that player's connection proves.
+    #[test]
+    fn mute_hide_and_volume_hold_against_a_player_reporting_another_id() {
+        let members = vec![
+            Member { actor: 2, name: "Zero".into(), steam: 0, host: false },
+            Member { actor: 3, name: "Fake".into(), steam: 7, host: false },
+            Member { actor: 4, name: "Loud".into(), steam: 8, host: false },
+            Member { actor: 5, name: "Dodger".into(), steam: 20, host: false },
+        ];
+        let real = |actor: u64| match actor {
+            2 => Some(11),
+            3 => Some(12),
+            4 => Some(13),
+            5 => Some(21),
+            _ => None,
+        };
+        let mut shield = Shield::default();
+        // Dodger was muted while reporting their own id (21); now they report another.
+        for person in [p("Zero", 0, Some(2), false), p("Fake", 7, Some(3), false), p("Dodger", 21, Some(5), false)] {
+            shield.pick(PlayerAction::Mute, &person);
+            shield.pick(PlayerAction::HidePlayer, &person);
+        }
+        shield.set_volume(&p("Loud", 8, Some(4), false), 150);
+        shield.judge(&members, 99, &[], real);
+        assert!(shield.quiet(2) && shield.ghost(2), "reports no id: muted and hidden by their connection's actor");
+        assert!(shield.quiet(3) && shield.ghost(3), "reports another id: muted and hidden by the id the list shows");
+        assert_eq!(shield.hears(4, true, false), Some(150), "their Voice Volume holds");
+        assert!(shield.quiet(5) && shield.ghost(5), "a new reported id doesn't shed a mute made under the proven one");
+    }
     #[test]
     fn session_actions_in_retail_order_for_the_host() {
         let a = actions(&ctx(ListKind::Session, true, true, true), &p("Ann", 7, Some(2), false));
         use PlayerAction::*;
         assert_eq!(a, vec![(ViewSkateProfile, false), (ViewSteamProfile, true), (SendFriendInvite, true), (SendInvite, false),
                            (Kick, true), (MakeHost, true), (MakeCoHost, true), (Mute, true), (VoiceVolume, true), (HidePlayer, true), (Block, true), (HideGraphics, true),
-                           (InviteToTeam, false), (ViewTeamProfile, false), (SendMessage, true)]);
+                           (HideModel, true), (InviteToTeam, false), (ViewTeamProfile, false), (SendMessage, true)]);
+    }
+    #[test]
+    fn hide_model_rows_sit_after_hide_graphics_and_toggle() {
+        use PlayerAction::*;
+        let mut c = ctx(ListKind::Session, false, true, true);
+        let ann = p("Ann", 7, Some(2), false);
+        let rows: Vec<_> = actions(&c, &ann).into_iter().map(|(a, _)| a).collect();
+        let at = rows.iter().position(|a| *a == HideGraphics).unwrap();
+        assert_eq!(rows[at + 1], HideModel);
+        c.shield.pick(HideModel, &ann);
+        let rows: Vec<_> = actions(&c, &ann).into_iter().map(|(a, _)| a).collect();
+        assert!(rows.contains(&ShowModel) && !rows.contains(&HideModel));
+        c.shield.pick(ShowModel, &ann);
+        assert!(actions(&c, &ann).iter().any(|(a, _)| *a == HideModel));
+        assert!(!actions(&ctx(ListKind::Friends, false, true, true), &ann).iter().any(|(a, _)| *a == HideModel), "in a session only");
+    }
+    #[test]
+    fn hide_model_makes_models_false_for_that_actor_only() {
+        // No Steam id (a Direct player): by actor id. Audit 11-24 (G-4): the verdict comes from judge, as Hide Player's.
+        let members = [m(1, "Me", 0, true), m(2, "Ann", 0, false), m(3, "Bo", 0, false)];
+        let mut s = Shield::default();
+        s.pick(PlayerAction::HideModel, &p("Ann", 0, Some(2), false));
+        s.judge(&members, 1, &[], |_| None);
+        assert!(!s.models(2, 0) && s.models(3, 0));
+        s.new_session();
+        s.judge(&members, 1, &[], |_| None);
+        assert!(s.models(2, 0), "actor ids end with the session");
+    }
+    /// G-4's graphics half: Hide Graphics was kept by actor id (custom_graphic), so a player who rejoined (a new actor
+    /// id) showed their designs again. It is a Shield pick held as Hide Player is.
+    #[test]
+    fn hide_graphics_holds_through_a_rejoin() {
+        use PlayerAction::*;
+        let members = |actor| [m(1, "Me", 0, true), m(actor, "Ann", 7, false)];
+        let mut s = Shield::default();
+        s.pick(HideGraphics, &p("Ann", 7, Some(2), false));
+        s.judge(&members(9), 1, &[], vouched(&members(9)));
+        assert!(s.plain.contains(&9), "rejoined as actor 9: their designs stay hidden");
+        s.new_session();
+        s.judge(&members(9), 1, &[], vouched(&members(9)));
+        assert!(s.plain.contains(&9), "and in their next session");
+        let shielded = Context { shield: s.clone(), ..ctx(ListKind::Session, false, true, true) };
+        assert!(actions(&shielded, &p("Ann", 7, Some(9), false)).contains(&(ShowGraphics, true)), "the list offers Show Graphics");
+        s.pick(ShowGraphics, &p("Ann", 7, Some(9), false));
+        s.judge(&members(9), 1, &[], vouched(&members(9)));
+        assert!(!s.plain.contains(&9), "shown again");
+    }
+    /// Audit 11-24 (G-4): Hide Model held by actor id, so a player who rejoined (a new actor id) showed their model
+    /// again. It holds by their Steam id as Hide Player does (by the actor id where there is none).
+    #[test]
+    fn hide_model_holds_through_a_rejoin() {
+        let members = |actor| [m(1, "Me", 0, true), m(actor, "Ann", 7, false)];
+        let mut s = Shield::default();
+        s.pick(PlayerAction::HideModel, &p("Ann", 7, Some(2), false));
+        s.judge(&members(2), 1, &[], vouched(&members(2)));
+        assert!(!s.models(2, 0));
+        s.judge(&members(9), 1, &[], vouched(&members(9)));
+        assert!(!s.models(9, 0), "rejoined as actor 9");
+        s.new_session();
+        s.judge(&members(9), 1, &[], vouched(&members(9)));
+        assert!(!s.models(9, 0), "and in their next session");
+        let shielded = Context { shield: s.clone(), ..ctx(ListKind::Session, false, true, true) };
+        assert!(actions(&shielded, &p("Ann", 7, Some(9), false)).iter().any(|(a, _)| *a == PlayerAction::ShowModel), "the list offers Show Model");
+    }
+    /// Audit 11-24 (S-T9): in a Direct session (no Steam ids) Mute and Hide Player held by actor id, so a rejoin (a new
+    /// actor id) shed them. There they hold by the player's link endpoint.
+    #[test]
+    fn a_direct_players_mute_and_hide_hold_through_a_rejoin() {
+        use PlayerAction::*;
+        let mut s = Shield::default();
+        s.links = [(2, 500)].into();
+        let dee = p("Dee", 0, Some(2), false);
+        s.pick(Mute, &dee);
+        s.pick(HidePlayer, &dee);
+        // Dee rejoins from the same address under actor 3.
+        s.links = [(3, 500)].into();
+        s.judge(&[m(1, "Me", 0, true), m(3, "Dee", 0, false)], 1, &[], |_| None);
+        assert!(s.quiet(3) && s.ghost(3), "muted and hidden by their link");
+        assert!(s.has(&s.muted, &p("Dee", 0, Some(3), false)), "the list offers Unmute");
     }
     #[test]
     fn cohosts_kick_guests_only_and_make_no_hosts() {
@@ -1237,17 +1457,17 @@ mod tests {
         let mut s = Shield::default();
         assert!(s.pick(Mute, &person(&members[1])), "a Steam player's Mute is saved (voice-players.json)");
         assert!(!s.pick(HidePlayer, &person(&members[2])));
-        s.judge(&members, 1, &friends);
+        s.judge(&members, 1, &friends, vouched(&members));
         assert!(s.quiet(2) && !s.ghost(2) && s.ghost(3) && !s.quiet(3) && !s.quiet(4));
         assert!(!s.reads(2, true, false) && s.reads(3, true, false) && !s.reads(3, false, false), "muted; Text Chat off");
         assert!(s.reads(4, true, true) && !s.reads(3, true, true) && !s.reads(99, true, true), "Chat From: friends");
         assert!(s.models(2, 0) && !s.models(3, 0) && s.models(4, 1) && !s.models(2, 1) && !s.models(4, 2) && !s.models(99, 1));
         s.new_session();
-        s.judge(&members, 1, &friends);
+        s.judge(&members, 1, &friends, vouched(&members));
         assert!(s.quiet(2) && !s.ghost(3), "a Steam mute stays, an actor's ends with the session");
         assert!(s.pick(Block, &person(&members[3])) && !s.pick(Block, &person(&members[3])));
         assert!(!s.pick(Block, &person(&members[2])), "no Steam ID, nothing to block");
-        s.judge(&members, 1, &friends);
+        s.judge(&members, 1, &friends, vouched(&members));
         assert!(s.quiet(4) && s.ghost(4) && !s.models(4, 0));
         let ctx = Context { shield: s.clone(), ..ctx(ListKind::Session, false, true, true) };
         let a = actions(&ctx, &person(&members[3]));
@@ -1259,7 +1479,7 @@ mod tests {
         let back: Blocked = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(back.players, [RecentPlayer { name: "Bo".into(), steam: 8 }]);
         assert!(s.pick(Unblock, &person(&members[3])));
-        s.judge(&members, 1, &friends);
+        s.judge(&members, 1, &friends, vouched(&members));
         assert!(!s.quiet(4) && !s.ghost(4));
         assert_eq!(blocked_path(Path::new("C:/x/assets")), Path::new("C:/x/settings/blocked-players.json"));
     }
@@ -1309,7 +1529,7 @@ mod tests {
         s.set_volume(&person(&members[3]), 40);
         s.pick(Mute, &person(&members[1]));
         s.pick(Block, &person(&members[2]));
-        s.judge(&members, 1, &[]);
+        s.judge(&members, 1, &[], vouched(&members));
         assert_eq!([2, 3, 4, 99].map(|a| s.hears(a, true, false)), [None, None, Some(40), None], "a stranger to the roster too");
         let shielded = Context { shield: s.clone(), ..ctx(ListKind::Session, false, true, true) };
         assert!(actions(&shielded, &person(&members[1])).contains(&(VoiceVolume, false)), "greyed while muted");
@@ -1323,7 +1543,7 @@ mod tests {
         let members = [m(1, "Me", 0, true), m(2, "Ann", 7, false), m(3, "Bo", 8, false)];
         let friends = [Friend { id: 8, name: "Bo".into(), online: true, connect: None }];
         let mut s = Shield::default();
-        s.judge(&members, 1, &friends);
+        s.judge(&members, 1, &friends, vouched(&members));
         assert_eq!([2, 3].map(|a| s.hears(a, true, true)), [None, Some(100)]);
         assert_eq!([2, 3].map(|a| s.hears(a, true, false)), [Some(100), Some(100)]);
         assert_eq!([2, 3].map(|a| s.hears(a, false, false)), [None, None], "Voice Chat off");
@@ -1334,7 +1554,7 @@ mod tests {
         let members = [m(1, "Me", 0, true), m(2, "Ann", 7, false)];
         let mut s = Shield::default();
         s.pick(PlayerAction::HidePlayer, &p("Ann", 7, Some(2), false));
-        s.judge(&members, 1, &[]);
+        s.judge(&members, 1, &[], vouched(&members));
         assert!(s.ghost(2));
         assert_eq!(s.hears(2, true, false), Some(100));
     }

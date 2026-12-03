@@ -796,6 +796,9 @@ mod tests {
         for fine in ["Hostile Hank", "Ghostface", "Friendly Fred", "Create", "Reactor Joe"] {
             assert_eq!(named(fine), fine);
         }
+        // Audit 11-24 (S-T8): the blank braille cell is a space, so it neither hides a mark nor makes a gap.
+        assert_eq!(named("Ann\u{2800}Host"), "The Legend");
+        assert_eq!(named("\u{2800}Ann\u{2800}Lee\u{2800}"), "Ann Lee");
         assert_eq!(
             Player::decode(&[0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe]),
             None,

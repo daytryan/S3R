@@ -106,7 +106,10 @@ fn page_of(editor: &Editor, thumbs: &Thumbs) -> Page {
                     Row { description, thumbnail: thumbnail.unwrap_or_default(), ..row(format!("#{name}"), "none") }
                 })
                 .collect();
-            Page { title: format!("#{}", tab.name()), mode: CasMode::ThumbsCustom, rows, index: editor.picker_index(), accept: "#Add".into(), back: "#Cancel".into() }
+            // LB / RB change the tab: said beside its name, as on the game-filtered grids (nothing else showed Text and
+            // Logos were there).
+            let title = format!("#{}   {}", tab.name(), crate::create_skater_runtime::GAME_PROMPT);
+            Page { title, mode: CasMode::ThumbsCustom, rows, index: editor.picker_index(), accept: "#Add".into(), back: "#Cancel".into() }
         }
         Mode::Options | Mode::Menu => {
             let (title, rows, selected) = if editor.mode == Mode::Options {
@@ -366,7 +369,7 @@ mod tests {
         let mut e = tee();
         apply(&mut e, Outcome::Accept(0));
         let p = page(&e, &Thumbs::default());
-        assert_eq!((p.mode, p.title.as_str(), p.rows.len()), (CasMode::ThumbsCustom, "#Shapes", crate::custom_graphic::SHAPES.len()));
+        assert_eq!((p.mode, p.title.as_str(), p.rows.len()), (CasMode::ThumbsCustom, "#Shapes   LB / RB", crate::custom_graphic::SHAPES.len()));
         apply(&mut e, Outcome::Hilight(2));
         assert_eq!(e.doc().layers[0].art, Art::Shape(2));
         apply(&mut e, Outcome::Accept(2));

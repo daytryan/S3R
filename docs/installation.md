@@ -5,7 +5,10 @@ The launcher builds the game on your PC from your own copies of the games.**
 
 ## What you need
 
-- Windows 10 or 11, 64-bit, with a graphics card that has at least 4 GB of video memory.
+- Windows 10 or 11, 64-bit, with a graphics card that has at least 4 GB of video memory. On a 4 GB card the
+  biggest maps (New San Vanelona, Skate 1's San Vanelona) only just fit: close web browsers first, or lower
+  Anti-aliasing or Texture Quality in Settings. A map that loads while the card is full runs at 15-30 FPS until
+  the game is restarted.
 - About **50 GB of free disk space** for the first build (the finished game takes about 14 GB). If your game files
   are on another drive than the game, some packages are copied instead of linked, so keep more space free.
 - An **internet connection** for the first build. It downloads the build tools (Java, unluac, vgmstream and
@@ -13,9 +16,8 @@ The launcher builds the game on your PC from your own copies of the games.**
   files are downloaded.
 - Windows **long file paths** turned on (see below).
 - An XInput controller, for example an Xbox controller.
-- Your own copies of **all 18 game files**: the Skate 3 disc, Skate 3 Title Update 3, the nine Skate 3 DLC packs,
-  the Skate 2 disc (European), the three Skate 2 DLC packs, the Skate disc (European) and two community mods
-  (RPCS3 New San Van and Skate1Map). The
+- Your own copies of **all 16 game files**: the Skate 3 disc, Skate 3 Title Update 3, the nine Skate 3 DLC packs,
+  the Skate 2 disc (European), the three Skate 2 DLC packs and the Skate disc (European). The
   [game files guide](https://github.com/daytryan/S3R/blob/main/docs/source-files-guide.md) explains
   each one.
 
@@ -25,7 +27,6 @@ The launcher builds the game on your PC from your own copies of the games.**
   `default.xex` on its own is not accepted.
 - **Skate 1 and Skate 2 must be the European discs.** US discs show as "Not usable".
 - DLC packs and the title update are Xbox 360 content packages, copied from the console unchanged.
-- Mods are folders. Keep them exactly as they were released.
 - File names and folders don't matter: the launcher recognises each file by what is inside it. Subfolders are fine.
 
 ## Install
@@ -58,8 +59,7 @@ permission once. On a standard user account, ask someone with an admin account t
   disc instead.
 - **Cut short:** a package that was not copied in full shows as Not usable ("incomplete"). Copy it again.
 - **Files differ:** when the build starts, every file is checked in full. A message like "N files differ" means a
-  disc image is damaged or a mod is not the release the build expects. Make the ISO again, or get the mod release
-  the game files guide describes.
+  disc image is damaged. Make the ISO again.
 
 ## Playing online
 

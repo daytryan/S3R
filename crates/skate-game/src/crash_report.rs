@@ -9,9 +9,19 @@ use std::{
 };
 
 const CHILD: &str = "SKATE_REPORT_CHILD";
-/// Not retail (user 10-27: Performance Mode takes a restart): the game prints this, then ends cleanly, to be started
-/// again by the supervisor ([`entry`]), which the launcher keeps watching throughout.
-pub(crate) const RESTART: &str = "REPORT_RESTART";
+/// Audit 11-24 (S-T1): the supervisor's random token for this run, handed to the game it starts.
+const TOKEN: &str = "SKATE_REPORT_TOKEN";
+const MARKER: &str = "REPORT_RESTART";
+static RUN_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Not retail (user 10-27: Performance Mode takes a restart): the game prints this (`REPORT_RESTART <token>`), then ends
+/// cleanly, to be started again by the supervisor ([`entry`]), which the launcher keeps watching throughout.
+pub(crate) const RESTART: Restart = Restart;
+pub(crate) struct Restart;
+impl std::fmt::Display for Restart {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{MARKER} {}", RUN_TOKEN.get().map_or("", String::as_str))
+    }
+}
 const LINE_LIMIT: usize = 4096;
 const LOG_LIMIT: usize = 256;
 #[cfg(windows)]
@@ -26,10 +36,14 @@ struct Capture {
     panic: VecDeque<String>,
     /// The game printed [`RESTART`].
     restart: bool,
+    /// This run's restart token (the supervisor's, handed to the game it starts).
+    token: String,
 }
 impl Capture {
     fn line(&mut self, stream: &str, line: &[u8], elapsed: f64) {
-        self.restart |= line.trim_ascii_end() == RESTART.as_bytes();
+        // Only with this run's token: another player's text in a log line can't make the marker (audit 11-24).
+        let token = line.trim_ascii_end().strip_prefix(MARKER.as_bytes()).and_then(|rest| rest.strip_prefix(b" "));
+        self.restart |= !self.token.is_empty() && token == Some(self.token.as_bytes());
         let line = sanitize(&String::from_utf8_lossy(line));
         // Advanced capture status must reach the launch console even while the
         // supervisor keeps normal logs bounded and private. Sanitize first.
@@ -195,8 +209,10 @@ pub(crate) fn entry() -> Option<i32> {
     if std::env::var_os(CHILD).is_some() {
         // Entry runs before game threads. Do not let setup/relay descendants
         // accidentally pass the supervisor bypass marker to a later game launch.
+        let _ = RUN_TOKEN.set(std::env::var(TOKEN).unwrap_or_default());
         unsafe {
             std::env::remove_var(CHILD);
+            std::env::remove_var(TOKEN);
         }
         #[cfg(windows)]
         native::install();
@@ -208,12 +224,19 @@ pub(crate) fn entry() -> Option<i32> {
         present("Skate 3 diagnostic UI preview\nSynthetic report only; no game was started.\n");
         return Some(0);
     }
-    let capture = Arc::new(Mutex::new(Capture::default()));
+    // No random source: no token, so no restart (an unforgeable marker matters more than Performance Mode's restart).
+    let mut random = [0u8; 16];
+    let token: String = match ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random) {
+        Ok(()) => random.iter().map(|b| format!("{b:02x}")).collect(),
+        Err(_) => String::new(),
+    };
+    let capture = Arc::new(Mutex::new(Capture { token: token.clone(), ..Capture::default() }));
     let start = Instant::now();
     let result = std::env::current_exe().and_then(|exe| {
         Command::new(exe)
             .args(std::env::args_os().skip(1))
             .env(CHILD, "1")
+            .env(TOKEN, &token)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -291,14 +314,20 @@ pub(crate) fn take_last_panic() -> Option<String> {
 fn install_panic_hook() {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     std::panic::set_hook(Box::new(|info| {
-        // A panic within a second of the last one is part of its burst: a lost GPU device panics every render system.
-        let first = LAST.lock().map_or(true, |mut at| at.replace(Instant::now()).is_none_or(|t| t.elapsed() > Duration::from_secs(1)));
         let payload = info
             .payload()
             .downcast_ref::<String>()
             .map(String::as_str)
             .or_else(|| info.payload().downcast_ref::<&str>().copied())
             .unwrap_or("non-string panic payload");
+        // Audit 11-24 (S-M9): the voice thread catches a bad packet's decoder panic and goes on (skate-voice codec.rs):
+        // a log line, never a backtrace, a wait on the saves, or a real panic's place in the report.
+        if std::thread::current().name() == Some("voice") {
+            eprintln!("Voice decoder panic: {}", sanitize(payload));
+            return;
+        }
+        // A panic within a second of the last one is part of its burst: a lost GPU device panics every render system.
+        let first = LAST.lock().map_or(true, |mut at| at.replace(Instant::now()).is_none_or(|t| t.elapsed() > Duration::from_secs(1)));
         eprintln!("REPORT_PANIC {}", sanitize(payload));
         let mut last = payload.to_owned();
         if let Some(location) = info.location() {
@@ -613,14 +642,28 @@ mod tests {
     #[test]
     fn a_clean_exit_after_the_restart_line_starts_the_game_again() {
         let exit = |code: &str| Command::new("cmd").args(["/C", "exit", code]).status();
-        let mut asked = Capture::default();
-        asked.line("stderr", RESTART.as_bytes(), 1.);
+        let run = || Capture { token: "ab12".into(), ..Capture::default() };
+        let mut asked = run();
+        asked.line("stderr", b"REPORT_RESTART ab12", 1.);
         assert!(restarting(&asked, &exit("0")));
         assert!(!restarting(&asked, &exit("1")), "a crash after the line is a crash");
-        assert!(!restarting(&Capture::default(), &exit("0")), "Quit");
-        let mut said = Capture::default();
-        said.line("stderr", format!("INFO {RESTART} mentioned").as_bytes(), 1.);
+        assert!(!restarting(&run(), &exit("0")), "Quit");
+        let mut said = run();
+        said.line("stderr", b"INFO REPORT_RESTART ab12 mentioned", 1.);
         assert!(!restarting(&said, &exit("0")), "only the line itself");
+    }
+
+    /// Online audit 11-24 (S-T1): another player's text reached a log line, and a line of just the marker made the game
+    /// start again when its player next quit. Only the marker with this run's token counts.
+    #[test]
+    fn a_restart_line_without_this_runs_token_is_ignored() {
+        let mut capture = Capture { token: "5f1e0c".into(), ..Capture::default() };
+        for forged in ["REPORT_RESTART", "REPORT_RESTART ", "REPORT_RESTART 000000", "REPORT_RESTART 5f1e0c0", " REPORT_RESTART 5f1e0c"] {
+            capture.line("stderr", forged.as_bytes(), 1.);
+            assert!(!capture.restart, "{forged:?}");
+        }
+        capture.line("stderr", b"REPORT_RESTART 5f1e0c\r", 1.);
+        assert!(capture.restart, "the game's own line");
     }
 
     #[cfg(windows)]

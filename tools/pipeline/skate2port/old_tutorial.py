@@ -14,7 +14,7 @@ Writes assets/private/skate2-tutorial/:
   strings.json          every ID_ label the above references (English)
   scene/camera/<scene>.json  the scene's ICE camera (scene.big data/scene/ice_000.bin) and camera shake
                         (ICELite.bin) evaluated as default.xex does, sampled at CAMERA_HZ:
-                        {space, samples: [t, eye xyz, look xyz, roll, fov, time scale, fisheye, tonemap, bloom threshold, bloom intensity, sun xyz], overlay?: [[t, id]]}
+                        {space, samples: [t, eye xyz, look xyz, roll, fov, time scale, fisheye, tonemap, bloom threshold, bloom intensity, sun xyz], overlay?: [[t, id]], grade?, lens?: [[t, fisheye h, v]] (Skate 1)}
   movies/<name>.vp6 + <name>.wav   movies as-is, English audio (vgmstream subsong 1, 48 kHz 6ch) downmixed to stereo
   reference/RECOVERY.md tutorial_recovery.md (evidence) + the generated walkthrough of every step
 
@@ -682,6 +682,9 @@ def ice_value(take, name, u, left=False, keys=None):
     return ((a * s + b) * s + m0) * s + p0
 
 
+LENS_MULTIPLIER = 0.21  # Skate 2's lens multiplier that FISHEYE_MULTIPLIER replaces (0x8259ffd0: x 1 / 0.21)
+
+
 def ice_frame(take, u, left=False, shake=True):
     """[eye xyz, look xyz, roll, fov, time scale, fisheye, tonemap, bloom threshold, bloom intensity,
     sun xyz] in engine axes. ICE is Z up: (x, y, z) -> engine (y, z, x).
@@ -691,7 +694,10 @@ def ice_frame(take, u, left=False, shake=True):
     track 1) swaps in the aux lens; fov is 2 atan(15.96 / lens), as the exe's.
     fisheye scales the screen fisheye's edge warp. With FISHEYE_OVERRIDE, 0x8259ffd0 sets the lens multiplier to
     FISHEYE_MULTIPLIER x 4.7619 (1 / 0.21; the default is 1) and scales the lens's two strength settings (0.3, 0.26)
-    by it, leaving its centre scale (0.9) alone. FISHEYE_HORIZONTAL/VERTICAL are 1, the defaults, in every take.
+    by it, leaving its centre scale (0.9) alone. Skate 1 (0x824B6398) scales its scene lens by FISHEYE_MULTIPLIER over
+    its own warp multiplier (LENS_MULTIPLIER, s1ice.use) and also replaces the lens's h/v ratios with
+    FISHEYE_HORIZONTAL/VERTICAL (not 1 in a few Skate 1 takes): the row ends with them (1, 1 without the override or
+    in a table without them), after the NIS grade (ice_grade).
     tonemap is TONEMAP_VALUE under TONEMAP_OVERRIDE (0x8259ec28 -> render settings +0x88): while > 0 the exposure
     meter is set to it (0x8232c53c). bloom is BLOOM_THRESHOLD, BLOOM_INTENSITY under BLOOM_OVERRIDE (0x8259f460 ->
     +0x94, +0x98). sun is SUN_DIRECTION under SUN_DIRECTION_OVERRIDE (ice_sun), in the sky data's own axes as the
@@ -708,18 +714,57 @@ def ice_frame(take, u, left=False, shake=True):
     a = v('DUTCH') * 2 * math.pi
     rows = np.array([f, math.cos(a) * left_ + math.sin(a) * up, -math.sin(a) * left_ + math.cos(a) * up])
     distance = np.linalg.norm(look - eye)
-    if shake and (moved := ice_shake(take, u, left, fov)):
+    # Equal eye and look keys, each in its own space (photo_generic_mid: the scene's origin looking at the avatar, scene_camera's
+    # look_space): the direction is known only once both are placed, so the look goes out as its key, rolled by DUTCH alone, unshaken.
+    if shake and distance and (moved := ice_shake(take, u, left, fov)):
         turn, move = moved
         eye, rows = eye + move @ rows, turn @ rows
     engine = lambda x: np.array([x[1], x[2], x[0]])
     eye, f, up = engine(eye), unit(engine(rows[0])), engine(rows[2])
     right0 = unit(cross([0., 1., 0.], -f))
-    roll = math.atan2(-(up @ right0), up @ cross(-f, right0))
-    fisheye = v('FISHEYE_MULTIPLIER') / 0.21 if v('FISHEYE_OVERRIDE') else 1.
+    roll = math.atan2(-(up @ right0), up @ cross(-f, right0)) if distance else -a
+    fisheye = v('FISHEYE_MULTIPLIER') / LENS_MULTIPLIER if v('FISHEYE_OVERRIDE') else 1.
     tonemap = v('TONEMAP_VALUE') if v('TONEMAP_OVERRIDE') else 0.
     bloom = (v('BLOOM_THRESHOLD'), v('BLOOM_INTENSITY')) if v('BLOOM_OVERRIDE') else (0., 0.)
     sun = ice_sun(v('SUN_DIRECTION_X'), v('SUN_DIRECTION_Y'), v('SUN_DIRECTION_Z')) if v('SUN_DIRECTION_OVERRIDE') else (0., 0., 0.)
-    return [float(x) for x in (*eye, *(eye + f * distance), roll, fov, v('TIME_SCALE') / 100, fisheye, tonemap, *bloom, *sun)]
+    hv = (v('FISHEYE_HORIZONTAL'), v('FISHEYE_VERTICAL')) if v('FISHEYE_OVERRIDE') and 'FISHEYE_HORIZONTAL' in ICE else (1., 1.)
+    return [float(x) for x in (*eye, *(eye + f * distance if distance else engine(look)), roll, fov, v('TIME_SCALE') / 100, fisheye, tonemap, *bloom, *sun,
+                               *ice_grade(v), *hv)]
+
+
+# PostfxPresentation::SetDefaults (0x827eff00, port nis/manager.rs): brightness 0, contrast 1 about 0.5, saturate 0,
+# white colour, per side; nisFarStart 150, nisFarEnd 40.
+GRADE_DEFAULT = [0., 1., .5, 0., 1., 1., 1.] * 2 + [150., 40.]
+
+
+def ice_grade(v):
+    """The NIS grade channels (ICEUserChannelBrightness/Contrast/Saturate/Tint/NearFar UpdateFrameEnd, port
+    skate2-formats ice_camera.rs): per side (near, far) brightness, contrast, midpoint, saturateIntensity and
+    saturateColour rgb (TINT_*_COLOR x, y, z through ICE::XYZ2HSV / HSV2RGB), then nisFarStart, nisFarEnd; the
+    defaults where a channel's override is off."""
+    out = list(GRADE_DEFAULT)
+    for k, side in enumerate(('NEAR', 'FAR')):
+        o = 7 * k
+        if v('BRIGHTNESS_OVERRIDE'):
+            out[o] = v('BRIGHTNESS_' + side)
+        if v('CONTRAST_OVERRIDE'):
+            out[o + 1:o + 3] = v('CONTRAST_' + side), v(f'CONTRAST_{side}_MIDPOINT')
+        if v('SATURATE_OVERRIDE'):
+            out[o + 3] = v('SATURATE_' + side)
+        if v('TINT_OVERRIDE'):
+            out[o + 4:o + 7] = ice_tint(*(v(f'TINT_{side}_COLOR_{a}') for a in 'XYZ'))
+    if v('NEAR_FAR_OVERRIDE'):
+        out[14:16] = v('INTERPOLATION_NEAR'), v('INTERPOLATION_FAR')
+    return out
+
+
+def ice_tint(x, y, z):
+    """ICE::XYZ2HSV (0x82a34040: hue in turns from atan2(y, x), saturation |xy| held to 1, value z) then ICE::HSV2RGB
+    (0x82a54200)."""
+    h, sat = (math.atan2(y, x) / (2 * math.pi)) % 1., min(math.hypot(x, y), 1.)
+    f, sextant = math.modf(h * 6)
+    p, q, t = (1 - sat) * z, (1 - f * sat) * z, (1 - (1 - f) * sat) * z
+    return [(z, t, p), (q, z, p), (p, z, t), (p, q, z), (t, p, z), (z, p, q)][int(sextant) % 6]
 
 
 def cross(a, b):
@@ -853,7 +898,13 @@ def scene_camera(takes):
     # vfunc +4 rows and +8 position via 0x82c1be28); only Skate 1's photo-win cameras look in it.
     eye, look = ({x for t in used for x in t['values'][k]} for k in ('SPACE_EYE', 'SPACE_LOOK'))
     assert len(eye) == len(look) == 1 and eye | look <= {0, 1, 2, 3}, (eye, look)
-    out = {'space': eye.pop(), 'samples': [[round(x, 5) for x in row] for row in rows]}
+    # The NIS grade columns go to their own table, only where a take grades (most leave every channel at its default).
+    out = {'space': eye.pop(), 'samples': [[round(x, 5) for x in row[:17]] for row in rows]}
+    if any(row[17:33] != GRADE_DEFAULT for row in rows):
+        out['grade'] = [[round(x, 5) for x in (row[0], *row[17:33])] for row in rows]
+    # Skate 1's fisheye h/v ratios (ice_frame's last two), only where a shot sets them.
+    if any(row[33:35] != [1., 1.] for row in rows):
+        out['lens'] = [[round(x, 5) for x in (row[0], *row[33:35])] for row in rows]
     # The look's own space where it differs (m_1a_06's photo cameras: eye in the world, look on the avatar).
     if look != {out['space']}:
         out['look_space'] = look.pop()

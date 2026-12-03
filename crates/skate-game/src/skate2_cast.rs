@@ -48,6 +48,13 @@ fn scene_only(key: &str, material: &str) -> bool {
     (hides_board(key) && material == "Retail_SkateBoard") || (model == "giovanni_reda" && material == "Retail_Accessory")
 }
 
+/// Whether a member's mesh in `material` shows only while a cutscene holds it ([`scene_only`]). A riding member (a
+/// rider: a cSkater with its board, stage 1 Task 32's Reda leading Follow the Leader) shows its board: Hide_Skateboard
+/// leaves the board out of Skate 2's pedestrian rows only. Every Skate 2 / Skate 1 rider is a model without the rule.
+fn hidden_outside_scenes(key: &str, material: &str, riding: bool) -> bool {
+    scene_only(key, material) && !(riding && material == "Retail_SkateBoard")
+}
+
 /// Moves the board's bones (`board`, `root` among them) so `root` sits at `prop`, children keeping their offsets.
 fn carry_board(pose: &mut [Mat4], board: &[usize], root: usize, prop: Mat4) {
     let carry = prop * pose[root].inverse();
@@ -189,10 +196,8 @@ fn place(
             // ponytail: grounded once at spawn; a member spawned before the map collision keeps its locator height.
             let placed = if cast.riding.contains(key) { locator_transform(at) } else { stand(at, ground) };
             let root = commands.spawn((Name::new(format!("Skate 2 cast: {key}")), placed, Visibility::Hidden)).id();
-            if cast.folder.is_empty() {
-                // Lit like the player's skater (retail_character::bind): Skate 2's marquee models are character.* shaders.
-                let model = skate2_model(key.split('#').next().unwrap_or(key.as_str()));
-                commands.entity(root).insert(crate::custom_models::NativeModelRoot(format!("skate2-tutorial/{model}")));
+            if let Some(native) = native_key(cast.folder, key) {
+                commands.entity(root).insert(crate::custom_models::NativeModelRoot(native));
             }
             let path = model_path(cast.folder, key);
             let scene = commands
@@ -225,7 +230,7 @@ fn place(
                     if parents.iter_ancestors(e).any(|p| p == m.root) {
                         // Same layers as the other skaters (28 = character lighting/shadow pass).
                         commands.entity(e).insert((NoFrustumCulling, RenderLayers::from_layers(&[0, 28])));
-                        if materials.get(e).is_ok_and(|n| scene_only(key, &n.0)) {
+                        if materials.get(e).is_ok_and(|n| hidden_outside_scenes(key, &n.0, cast.riding.contains(key))) {
                             m.board.push(e);
                         }
                     }
@@ -249,6 +254,18 @@ fn model_path(folder: &str, key: &str) -> String {
     let (folder, model) = if folder.is_empty() { ("private/skate2-tutorial", skate2_model(model)) } else { (folder, model) };
     format!("{folder}/cast/{model}.glb")
 }
+/// The key retail_character::load files a member's lighting rows under (lit like the player's skater: the marquee models
+/// are character.* shaders), or None for a folder with no rows (Skate 1's people keep their glTF materials). The Skate 3
+/// career's cast (skate3_career::follow_run CAST_FOLDER) has its export's rows (User preview 11-08 P2).
+fn native_key(folder: &str, key: &str) -> Option<String> {
+    let model = key.split('#').next().unwrap_or(key);
+    match folder {
+        "" => Some(format!("skate2-tutorial/{}", skate2_model(model))),
+        "private/skate3-career" => Some(format!("skate3-career/{model}")),
+        _ => None,
+    }
+}
+
 /// The model a member loads: Atiba's livingworld_models row names attiba_jefferson_prop (field 0x62F7C585686F3371),
 /// whose Accessory is his camera (skinned to Right_Prop); Reda's scenes name giovanni_reda_prop (his video camera,
 /// shown only in scenes: [`scene_only`]).
@@ -391,6 +408,17 @@ mod tests {
         assert!(cast.folder.is_empty() && cast.poses.is_empty());
     }
 
+    /// User preview 11-08 P2: the Skate 3 career's cast (the FTL leaders) is lit like the player, from its own rows;
+    /// Skate 2's keys are unchanged and Skate 1's people get none.
+    #[test]
+    fn the_career_cast_is_lit_like_the_player() {
+        assert_eq!(native_key("", "giovanni_reda#2").as_deref(), Some("skate2-tutorial/giovanni_reda_prop"));
+        assert_eq!(native_key("", "slappy").as_deref(), Some("skate2-tutorial/slappy"));
+        assert_eq!(native_key("private/skate3-career", "giovanni_reda").as_deref(), Some("skate3-career/giovanni_reda"));
+        assert_eq!(native_key("private/skate3-career", "shingo#1").as_deref(), Some("skate3-career/shingo"));
+        assert_eq!(native_key("private/challenges-skate1", "IP_shingo#s1ai1"), None);
+    }
+
     /// User 10-13 (bug 3): retail's placement locators sit 0.3-0.8 m above the ground (round2-research R1); a standing
     /// member's root goes down onto the ground under its locator, keeping the locator's facing. A miss keeps the locator.
     #[test]
@@ -412,6 +440,16 @@ mod tests {
         assert_eq!(idle_clip("giovanni_reda"), Some(("IP_WNDR_STND_IDLE1_0_CYC", false)));
         assert_eq!(idle_clip("attiba_jefferson"), Some(("PHOT_STAND_IDLE_N_0_CYC", false)));
         assert_eq!(idle_clip("ai_skater_01"), None);
+    }
+
+    /// Stage 1 Task 32: Reda leading Follow the Leader rides his board; standing (Skate 2's Hide_Skateboard row) he shows
+    /// it only in scenes; his video camera stays scene-only either way.
+    #[test]
+    fn a_riding_member_shows_its_board() {
+        assert!(!hidden_outside_scenes("giovanni_reda#ftl", "Retail_SkateBoard", true));
+        assert!(hidden_outside_scenes("giovanni_reda", "Retail_SkateBoard", false));
+        assert!(hidden_outside_scenes("giovanni_reda#ftl", "Retail_Accessory", true));
+        assert!(!hidden_outside_scenes("slappy#ai1", "Retail_SkateBoard", true));
     }
 
     /// The board's bones follow the hand prop: SKATEBOARD_ROOT lands on it, its children keep their offsets.

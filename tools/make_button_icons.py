@@ -18,6 +18,8 @@ PS_FACE = {"A": (124, 178, 232), "B": (255, 102, 102), "X": (226, 147, 216), "Y"
 # A direction icon's unpressed arms: grey enough to show the whole cross at the menu's ~20 px.
 ARM = (104, 108, 115, 255)
 DIRS = {"DPadUp": (0, -1), "DPadDown": (0, 1), "DPadLeft": (-1, 0), "DPadRight": (1, 0)}
+# P13b-GLYPHS (lead 11-09): retail's pair prompts (DPad_UpDown, DPad_Arrows; apt_scene::lit_arm), both arms lit.
+PAIRS = {"DPadUpDown": ("DPadUp", "DPadDown"), "DPadLeftRight": ("DPadLeft", "DPadRight")}
 # Voice chat (user 10-26): a talker's mic lit, white on green; a silent one's grey on the sticks' dark disc.
 MIC_LIT = (36, 160, 72)
 
@@ -110,12 +112,11 @@ def icon(name, w, h, ps=False):
             a, b = 0.62 * k, 0.2 * k
             # A direction (DPadUp ...): the same cross, its other arms grey and the pressed arm's end lit white (user
             # 10-25: "filled in the end of the d-pad direction white to show which direction to click").
-            arm = DIRS.get(name)
-            cross = ARM if arm else INK
+            arms = [DIRS[n] for n in PAIRS.get(name, (name,)) if n in DIRS]
+            cross = ARM if arms else INK
             d.rounded_rectangle((cx - a, cy - b, cx + a, cy + b), radius=SS, fill=cross)
             d.rounded_rectangle((cx - b, cy - a, cx + b, cy + a), radius=SS, fill=cross)
-            if arm:
-                dx, dy = arm
+            for dx, dy in arms:
                 ends = sorted((dx * b, dx * a)) if dx else (-b, b)
                 ys = sorted((dy * b, dy * a)) if dy else (-b, b)
                 d.rounded_rectangle((cx + ends[0], cy + ys[0], cx + ends[1], cy + ys[1]), radius=SS, fill=INK)
@@ -129,7 +130,7 @@ PLAIN = ["A", "B", "Back", "DPad", "L_Bumper", "L_Trigger", "R_Bumper", "R_Trigg
          "L3_Click", "R3_Click"]
 # Bug 10-25 #21: D-pad directions (Skate 2 Gestures rows; retail's DPad_Up .. names via apt_scene::lit_arm). Voice
 # chat's mics (name tags, the roster grid, the Player List, our own; button_icons::EXTRA_GLYPHS).
-S3 = PLAIN + list(DIRS) + ["MicOn", "MicOff"]
+S3 = PLAIN + list(DIRS) + list(PAIRS) + ["MicOn", "MicOff"]
 # Skate 2's plain buttons only: its direction variants (DPad_Up, Stick_Left_L, ...) carry arrows past the button.
 S2 = PLAIN
 
